@@ -99,6 +99,7 @@
 //!   a malicious proposal before it can take effect.
 
 #![no_std]
+mod fees;
 
 #[cfg(test)]
 extern crate std;
