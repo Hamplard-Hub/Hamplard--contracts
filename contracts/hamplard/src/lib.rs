@@ -1084,7 +1084,7 @@ impl HamplardContract {
     /// ≈ 10 days at 5s/ledger). Bounds `update_refund_window()` so an
     /// excessively long window cannot leave instructor earnings exposed
     /// indefinitely or allow refunds long after a course was consumed.
-    /// `init()` and `update_refund_window()` must reject values above this.
+    /// `__constructor` and `update_refund_window()` must reject values above this.
     pub(crate) const MAX_REFUND_WINDOW_LEDGERS: u32 = 172_800;
     /// Default refund window used when storage has no value (~1 day at 5s/ledger).
     pub(crate) const DEFAULT_REFUND_WINDOW_LEDGERS: u32 = 17_280;
@@ -1255,28 +1255,6 @@ impl HamplardContract {
                 max_courses_per_instructor,
                 refund_window_ledgers,
             ),
-        );
-    }
-
-    pub fn init(
-        env: Env,
-        admin: Address,
-        secondary_admin: Address,
-        treasury: Address,
-        default_fee_pct: u32,
-        max_courses_per_instructor: u32,
-        refund_window_ledgers: u32,
-        revocation_challenge_period: u32,
-    ) {
-        Self::__constructor(
-            env,
-            admin,
-            secondary_admin,
-            treasury,
-            default_fee_pct,
-            max_courses_per_instructor,
-            refund_window_ledgers,
-            revocation_challenge_period,
         );
     }
 
@@ -9161,7 +9139,7 @@ impl HamplardContract {
 
     /// Returns `true` if the platform is currently paused, `false` otherwise.
     ///
-    /// `PlatformPaused` is set at `init()` and toggled by `pause_platform()` /
+    /// `PlatformPaused` is set by `__constructor` and toggled by `pause_platform()` /
     /// `unpause_platform()`. This view lets callers discover the paused state
     /// without attempting an enrollment or reading raw storage.
     pub fn is_platform_paused(env: Env) -> bool {

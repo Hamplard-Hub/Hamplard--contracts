@@ -248,15 +248,21 @@ fn test_init_rejects_zero_max_courses_per_instructor() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let contract_id = env.register(HamplardContract, ());
-    let client = HamplardContractClient::new(&env, &contract_id);
-
     let admin = Address::generate(&env);
     let sec_admin = Address::generate(&env);
     let treasury = Address::generate(&env);
 
-    client.init(
-        &admin, &sec_admin, &treasury, &20u32, &0u32, &1000u32, &17_280u32,
+    env.register(
+        HamplardContract,
+        (
+            &admin,
+            &sec_admin,
+            &treasury,
+            &20u32,
+            &0u32,
+            &1000u32,
+            &17_280u32,
+        ),
     );
 }
 
@@ -3178,7 +3184,8 @@ fn test_init_cannot_be_called_twice() {
         1000u32.into_val(&env),
         17_280u32.into_val(&env),
     ];
-    // Neither `init` nor `__constructor` can be invoked after deployment.
+    // Neither the removed `init` entrypoint nor `__constructor` can be
+    // invoked after deployment.
     let init_res = env.try_invoke_contract::<(), soroban_sdk::Error>(
         &contract_id,
         &Symbol::new(&env, "init"),
@@ -3191,6 +3198,28 @@ fn test_init_cannot_be_called_twice() {
         args,
     );
     assert!(ctor_res.is_err());
+}
+
+#[test]
+#[should_panic]
+fn test_constructor_requires_auth_during_deployment() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let sec_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    env.register(
+        HamplardContract,
+        (
+            &admin,
+            &sec_admin,
+            &treasury,
+            &20u32,
+            &50u32,
+            &1000u32,
+            &17_280u32,
+        ),
+    );
 }
 
 // ============================================================
@@ -9566,8 +9595,8 @@ fn test_multiple_certificates_share_same_issued_by() {
 
 #[test]
 fn test_init_sets_refund_window() {
-    // Verifies that the refund_window_ledgers passed to init() is stored and
-    // readable immediately — no separate update_refund_window() call needed.
+    // Verifies that the refund_window_ledgers passed to the constructor is
+    // stored and readable immediately — no separate update_refund_window() call needed.
     let env = Env::default();
     env.mock_all_auths();
 
@@ -9600,7 +9629,7 @@ fn test_refund_request_within_window_succeeds() {
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
 
-    // Window is 1000 ledgers (set by setup() via init)
+    // Window is 1000 ledgers (set by setup() via the constructor)
     register_and_approve_course(
         &env,
         &client,
@@ -20037,92 +20066,6 @@ fn test_targeted_auth_enroll_requires_only_student() {
 }
 
 #[test]
-fn test_targeted_auth_init_requires_both_admins() {
-    let env = Env::default();
-    let contract_id = env.register(HamplardContract, ());
-    let client = HamplardContractClient::new(&env, &contract_id);
-    let admin = Address::generate(&env);
-    let secondary_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-
-    let args = (
-        admin.clone(),
-        secondary_admin.clone(),
-        treasury.clone(),
-        20u32,
-        50u32,
-        1000u32,
-        17_280u32,
-    );
-    let invoke = MockAuthInvoke {
-        contract: &contract_id,
-        fn_name: "init",
-        args: args.into_val(&env),
-        sub_invokes: &[],
-    };
-    let admin_auth = MockAuth {
-        address: &admin,
-        invoke: &invoke,
-    };
-    let sec_admin_auth = MockAuth {
-        address: &secondary_admin,
-        invoke: &invoke,
-    };
-
-    client.mock_auths(&[admin_auth, sec_admin_auth]).init(
-        &admin,
-        &secondary_admin,
-        &treasury,
-        &20u32,
-        &50u32,
-        &1000u32,
-        &17_280u32,
-    );
-
-    assert_only_auths(&env, &[admin.clone(), secondary_admin.clone()]);
-}
-
-#[test]
-#[should_panic]
-fn test_init_rejects_missing_secondary_admin_auth() {
-    let env = Env::default();
-    let contract_id = env.register(HamplardContract, ());
-    let client = HamplardContractClient::new(&env, &contract_id);
-    let admin = Address::generate(&env);
-    let secondary_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-
-    let args = (
-        admin.clone(),
-        secondary_admin.clone(),
-        treasury.clone(),
-        20u32,
-        50u32,
-        1000u32,
-        17_280u32,
-    );
-    let invoke = MockAuthInvoke {
-        contract: &contract_id,
-        fn_name: "init",
-        args: args.into_val(&env),
-        sub_invokes: &[],
-    };
-    let admin_auth = MockAuth {
-        address: &admin,
-        invoke: &invoke,
-    };
-
-    client.mock_auths(&[admin_auth]).init(
-        &admin,
-        &secondary_admin,
-        &treasury,
-        &20u32,
-        &50u32,
-        &1000u32,
-        &17_280u32,
-    );
-}
-
 #[test]
 fn test_targeted_auth_course_lifecycle_entrypoints() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();

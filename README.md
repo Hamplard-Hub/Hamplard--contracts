@@ -285,7 +285,7 @@ __constructor(admin, secondary_admin, treasury, default_fee_pct,
               revocation_challenge_period)
 ```
 
-Initialises the contract atomically at deployment time. The admin must sign.
+The only initialization path: initializes the contract atomically at deployment time. The admin and secondary admin must sign. There is no post-deployment `init` entrypoint.
 
 ### Course management
 
