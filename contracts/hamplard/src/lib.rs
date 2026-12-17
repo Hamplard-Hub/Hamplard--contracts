@@ -2729,14 +2729,6 @@ impl HamplardContract {
 
         // One authorization path and one frozen-instructor guard (#639).
         Self::require_admin_or_instructor(&env, &caller, &course);
-        let is_admin = Self::is_admin(&env, &caller);
-        let is_instructor = caller == course.instructor;
-
-        if !is_admin && !is_instructor {
-            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
-        }
-
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
         if !Self::is_admin(&env, &caller)
             && Self::is_instructor_frozen_internal(&env, &course.instructor)
         {
@@ -2841,14 +2833,6 @@ impl HamplardContract {
 
         // One authorization path and one frozen-instructor guard (#639).
         Self::require_admin_or_instructor(&env, &caller, &course);
-        let is_admin = Self::is_admin(&env, &caller);
-        let is_instructor = caller == course.instructor;
-
-        if !is_admin && !is_instructor {
-            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
-        }
-
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
         if !Self::is_admin(&env, &caller)
             && Self::is_instructor_frozen_internal(&env, &course.instructor)
         {
