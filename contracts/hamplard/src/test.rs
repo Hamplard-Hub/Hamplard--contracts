@@ -13197,7 +13197,17 @@ fn test_risk_fee_applied_event_emitted_on_enroll() {
         }
         applied_events += 1;
         let applied: RiskFeeApplied = data.try_into_val(&env).unwrap();
-        assert_eq!(applied, quote, "the event must carry the charged breakdown");
+        assert_eq!(applied.payment_amount, quote.payment_amount);
+        assert_eq!(applied.base_fee_bps, quote.base_fee_bps);
+        assert_eq!(applied.risk_surcharge_bps, quote.risk_surcharge_bps);
+        assert_eq!(applied.effective_fee_bps, quote.effective_fee_bps);
+        assert_eq!(applied.platform_fee, quote.platform_fee);
+        assert_eq!(applied.student, quote.student, "event carries the student");
+        assert_eq!(
+            applied.course_id,
+            "COURSE-RISK-EVENT",
+            "event carries the course id"
+        );
         assert_eq!(applied.risk_surcharge_bps, 500);
     }
 

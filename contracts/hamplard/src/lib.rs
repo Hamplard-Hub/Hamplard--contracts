@@ -3312,6 +3312,8 @@ impl HamplardContract {
             &course.token,
             course.price,
             Self::course_fee_override_bps(&env, &course_id),
+            Some(course_id.clone()),
+            student.clone(),
             is_new_customer,
             is_btc_eth,
         );
@@ -3839,6 +3841,8 @@ impl HamplardContract {
             &course.token,
             course.price,
             course_fee_override_bps,
+            Some(course_id.clone()),
+            student.clone(),
             false,
             false,
         );
@@ -4035,6 +4039,8 @@ impl HamplardContract {
             &course.token,
             course.price,
             None,
+            Some(course_id.clone()),
+            student.clone(),
             is_new_customer,
             is_btc_eth,
         );
@@ -9341,6 +9347,8 @@ impl HamplardContract {
             &token,
             payment_amount,
             None,
+            None,
+            student,
             is_new_customer,
             is_btc_eth,
         )
@@ -9404,6 +9412,8 @@ impl HamplardContract {
         token: &Address,
         payment_amount: i128,
         course_fee_override_bps: Option<u32>,
+        course_id: Option<String>,
+        student: Address,
         is_new_customer: bool,
         is_btc_eth: bool,
     ) -> RiskFeeApplied {
@@ -9416,6 +9426,8 @@ impl HamplardContract {
                 risk_surcharge_bps: 0,
                 effective_fee_bps: base_fee_bps,
                 platform_fee: 0,
+                course_id: course_id.unwrap_or_default(),
+                student,
             };
         }
 
@@ -9440,6 +9452,8 @@ impl HamplardContract {
             risk_surcharge_bps,
             effective_fee_bps,
             platform_fee,
+            course_id: course_id.unwrap_or_default(),
+            student,
         }
     }
 
@@ -9473,6 +9487,8 @@ impl HamplardContract {
         token: &Address,
         amount: i128,
         course_fee_override_bps: Option<u32>,
+        course_id: Option<String>,
+        student: Address,
         is_new_customer: bool,
         is_btc_eth: bool,
     ) -> (i128, i128) {
@@ -9481,6 +9497,8 @@ impl HamplardContract {
             token,
             amount,
             course_fee_override_bps,
+            course_id,
+            student,
             is_new_customer,
             is_btc_eth,
         );
@@ -9501,6 +9519,8 @@ impl HamplardContract {
         token: &Address,
         amount: i128,
         course_fee_override_bps: Option<u32>,
+        course_id: Option<String>,
+        student: Address,
         is_new_customer: bool,
         is_btc_eth: bool,
     ) -> (i128, i128, Option<RiskFeeApplied>) {
@@ -9513,6 +9533,8 @@ impl HamplardContract {
             token,
             amount,
             course_fee_override_bps,
+            course_id,
+            student,
             is_new_customer,
             is_btc_eth,
         );
