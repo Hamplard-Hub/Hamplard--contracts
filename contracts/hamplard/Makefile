@@ -5,7 +5,7 @@ CONTRACT_NAME = hamplard
 WASM_PATH     = target/wasm32v1-none/release/$(CONTRACT_NAME).wasm
 WASM_OPT      = target/wasm32v1-none/release/$(CONTRACT_NAME).optimized.wasm
 
-.PHONY: test build optimize deploy-testnet deploy-and-init-testnet clean fmt fmt-check check lint snapshots
+.PHONY: test build optimize deploy-testnet deploy-and-init-testnet clean fmt fmt-check check lint deny snapshots
 
 test:
 	cargo test
@@ -42,6 +42,9 @@ check:
 
 lint:
 	cargo clippy --all-targets -- -D warnings
+
+deny:
+	cargo deny --manifest-path ../../Cargo.toml --locked check
 
 snapshots:
 	cargo clean
