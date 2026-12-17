@@ -825,9 +825,15 @@ pub enum DataKey {
     /// Withdrawals do not reduce this counter; refunds do. Keeping the key
     /// token-scoped prevents mixing amounts denominated in different tokens.
     InstructorLifetimeEarnings(Address, Address),
-    /// Number of courses registered by an instructor
+    /// First-generation legacy instance-storage counters. Retained only for
+    /// compatibility with deployments that used these keys before the
+    /// DataKey2 legacy aliases were introduced. The authoritative counters
+    /// are DataKey2::InstructorCourseCountPersistent and
+    /// DataKey2::InstructorPendingCountPersistent; access them through the
+    /// shared read helpers.
     InstructorCourseCount(Address),
-    /// Number of currently pending courses for an instructor
+    /// First-generation legacy instance-storage pending counter. See
+    /// InstructorCourseCount for the compatibility and authority rules.
     InstructorPendingCourseCount(Address),
     /// Ordered list of course IDs registered by a specific instructor
     /// (append-only — course status changes never remove an entry).
@@ -927,19 +933,19 @@ pub enum DataKey2 {
     ApprovedTokenList,
     /// Lifetime enrollment count per student (new-customer risk flag).
     StudentEnrollmentCount(Address),
-    /// Legacy instance-storage key for the per-instructor course count.
-    /// Retained only so the migration helper can read and clear the old
-    /// instance entry; new writes go to `InstructorCourseCountPersistent`.
+    /// Second-generation legacy instance key for the per-instructor course
+    /// count. Read only as a fallback after the authoritative persistent key
+    /// and before the original DataKey::InstructorCourseCount key.
     InstructorCourseCountLegacy(Address),
-    /// Legacy instance-storage key for the per-instructor pending count.
-    /// Retained only so the migration helper can read and clear the old
-    /// instance entry; new writes go to `InstructorPendingCountPersistent`.
+    /// Second-generation legacy instance key for the per-instructor pending
+    /// count. Read only as a fallback after the authoritative persistent key
+    /// and before DataKey::InstructorPendingCourseCount.
     InstructorPendingCountLegacy(Address),
-    /// Persistent per-instructor course count (migrated out of instance
-    /// storage so instance size no longer grows with the instructor count).
+    /// AUTHORITATIVE per-instructor course count. All reads must go through
+    /// read_instructor_course_count so legacy deployments remain supported.
     InstructorCourseCountPersistent(Address),
-    /// Persistent per-instructor pending course count (migrated out of
-    /// instance storage so instance size no longer grows with the instructor count).
+    /// AUTHORITATIVE per-instructor pending course count. All reads must go
+    /// through read_instructor_pending_course_count.
     InstructorPendingCountPersistent(Address),
     /// Threshold price (in stroops) above which a course is "high-value"
     /// and requires co-signature from two different admins to approve
@@ -1565,7 +1571,7 @@ impl HamplardContract {
         // migration of a legacy InstructorCourseList Vec so the next course
         // is appended at the correct index (#396).
         let instructor_course_count = Self::instructor_course_index_count(&env, &instructor);
-        let course_count_key = DataKey::InstructorCourseCountPersistent(instructor.clone());
+        let course_count_key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
 
         if instructor_course_count >= max_courses {
             soroban_sdk::panic_with_error!(&env, Error::InstructorCourseLimitReached);
@@ -2202,7 +2208,7 @@ impl HamplardContract {
             .get(&DataKey::MaxCoursesPerInstructor)
             .unwrap_or(50);
 
-        let new_count_key = DataKey::InstructorCourseCountPersistent(new_instructor.clone());
+        let new_count_key = DataKey2::InstructorCourseCountPersistent(new_instructor.clone());
         let new_count = Self::instructor_course_index_count(&env, &new_instructor);
         if new_count >= max_courses {
             soroban_sdk::panic_with_error!(&env, Error::InstructorCourseLimitReached);
@@ -7223,7 +7229,7 @@ impl HamplardContract {
         offset: u32,
         limit: u32,
     ) -> Vec<String> {
-        let count_key = DataKey::InstructorCourseCountPersistent(instructor.clone());
+        let count_key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
         Self::extend_persistent_ttl_if_exists(&env, &count_key);
         let total = Self::instructor_course_index_count(&env, &instructor);
 
@@ -8045,14 +8051,8 @@ impl HamplardContract {
                     &course_id,
                 );
             }
-            let count_key = DataKey::InstructorCourseCountPersistent(instructor.clone());
-            if env
-                .storage()
-                .persistent()
-                .get::<DataKey, u32>(&count_key)
-                .unwrap_or(0)
-                < legacy.len()
-            {
+            let count_key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
+            if Self::read_instructor_course_count(env, instructor) < legacy.len() {
                 Self::persist(env, &count_key, &legacy.len());
             }
             env.storage().persistent().remove(&legacy_key);
@@ -8721,49 +8721,61 @@ impl HamplardContract {
 
     /// Read an instructor's total course count.
     ///
-    /// Reads the persistent counter, falling back to the legacy instance
-    /// entry for instructors whose counters were written before the
-    /// storage-layout migration. See `migrate_instructor_counters`.
+    /// Reads the authoritative persistent counter first. For pre-migration
+    /// deployments, falls back to the second-generation DataKey2 legacy key,
+    /// then the original DataKey key. New writes must target the persistent
+    /// key only. See `migrate_instructor_counters`.
     fn read_instructor_course_count(env: &Env, instructor: &Address) -> u32 {
         let key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
         if let Some(count) = env.storage().persistent().get::<DataKey2, u32>(&key) {
             return count;
         }
-        env.storage()
+        if let Some(count) = env
+            .storage()
             .instance()
             .get::<DataKey2, u32>(&DataKey2::InstructorCourseCountLegacy(instructor.clone()))
+        {
+            return count;
+        }
+        env.storage()
+            .instance()
+            .get::<DataKey, u32>(&DataKey::InstructorCourseCount(instructor.clone()))
             .unwrap_or(0)
     }
 
     /// Read an instructor's pending course count.
     ///
-    /// Reads the persistent counter, falling back to the legacy instance
-    /// entry for instructors whose counters were written before the
-    /// storage-layout migration. See `migrate_instructor_counters`.
+    /// Reads the authoritative persistent counter first. For pre-migration
+    /// deployments, falls back to the second-generation DataKey2 legacy key,
+    /// then the original DataKey key. New writes must target the persistent
+    /// key only. See `migrate_instructor_counters`.
     fn read_instructor_pending_course_count(env: &Env, instructor: &Address) -> u32 {
         let key = DataKey2::InstructorPendingCountPersistent(instructor.clone());
         if let Some(count) = env.storage().persistent().get::<DataKey2, u32>(&key) {
             return count;
         }
-        env.storage()
+        if let Some(count) = env
+            .storage()
             .instance()
             .get::<DataKey2, u32>(&DataKey2::InstructorPendingCountLegacy(instructor.clone()))
+        {
+            return count;
+        }
+        env.storage()
+            .instance()
+            .get::<DataKey, u32>(&DataKey::InstructorPendingCourseCount(instructor.clone()))
             .unwrap_or(0)
     }
 
-    /// Migration helper: move a batch of instructors' course counters from
-    /// instance storage into persistent storage.
+    /// Reconcile both generations of legacy instructor counters into the
+    /// authoritative persistent keys. Persistent values always win; when a
+    /// persistent value is absent, the second-generation DataKey2 legacy key
+    /// takes precedence over the original DataKey key.
     ///
-    /// Must be called by the admin after upgrading to the version that
-    /// introduced `InstructorCourseCountPersistent` /
-    /// `InstructorPendingCountPersistent`. For each instructor in
-    /// `instructors`, the legacy instance entries are copied to persistent
-    /// storage (if not already present) and then removed from instance
-    /// storage, so the instance entry stops growing with the instructor
-    /// count. Callers should pass every address from `get_instructor_registry`
-    /// (in batches) until the migration is complete.
-    ///
-    /// Idempotent: re-running over an already-migrated instructor is a no-op.
+    /// Run as admin after upgrading, passing every address returned by
+    /// `get_all_instructors` in simulated, transaction-safe batches. Legacy
+    /// entries are removed only after the persistent value has been preserved.
+    /// Re-running the migration is safe and does not overwrite persistent data.
     pub fn migrate_instructor_counters(env: Env, admin: Address, instructors: Vec<Address>) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "migrate_instructor_counters");
@@ -8771,8 +8783,13 @@ impl HamplardContract {
         for instructor in instructors.iter() {
             let course_key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
             if !env.storage().persistent().has(&course_key) {
-                let legacy_key = DataKey2::InstructorCourseCountLegacy(instructor.clone());
-                if let Some(count) = env.storage().instance().get::<DataKey2, u32>(&legacy_key) {
+                let second_generation = DataKey2::InstructorCourseCountLegacy(instructor.clone());
+                let legacy_count = env.storage().instance()
+                    .get::<DataKey2, u32>(&second_generation)
+                    .or_else(|| env.storage().instance().get::<DataKey, u32>(
+                        &DataKey::InstructorCourseCount(instructor.clone()),
+                    ));
+                if let Some(count) = legacy_count {
                     env.storage().persistent().set(&course_key, &count);
                     env.storage().persistent().extend_ttl(
                         &course_key,
@@ -8781,14 +8798,20 @@ impl HamplardContract {
                     );
                 }
             }
-            env.storage()
-                .instance()
+            env.storage().instance()
                 .remove(&DataKey2::InstructorCourseCountLegacy(instructor.clone()));
+            env.storage().instance()
+                .remove(&DataKey::InstructorCourseCount(instructor.clone()));
 
             let pending_key = DataKey2::InstructorPendingCountPersistent(instructor.clone());
             if !env.storage().persistent().has(&pending_key) {
-                let legacy_key = DataKey2::InstructorPendingCountLegacy(instructor.clone());
-                if let Some(count) = env.storage().instance().get::<DataKey2, u32>(&legacy_key) {
+                let second_generation = DataKey2::InstructorPendingCountLegacy(instructor.clone());
+                let legacy_count = env.storage().instance()
+                    .get::<DataKey2, u32>(&second_generation)
+                    .or_else(|| env.storage().instance().get::<DataKey, u32>(
+                        &DataKey::InstructorPendingCourseCount(instructor.clone()),
+                    ));
+                if let Some(count) = legacy_count {
                     env.storage().persistent().set(&pending_key, &count);
                     env.storage().persistent().extend_ttl(
                         &pending_key,
@@ -8797,9 +8820,10 @@ impl HamplardContract {
                     );
                 }
             }
-            env.storage()
-                .instance()
+            env.storage().instance()
                 .remove(&DataKey2::InstructorPendingCountLegacy(instructor.clone()));
+            env.storage().instance()
+                .remove(&DataKey::InstructorPendingCourseCount(instructor.clone()));
         }
     }
 
@@ -9955,3 +9979,6 @@ mod test;
 
 #[cfg(test)]
 mod course_storage_migration_tests;
+
+#[cfg(test)]
+mod instructor_counter_migration_tests;
