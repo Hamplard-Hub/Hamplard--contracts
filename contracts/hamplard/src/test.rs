@@ -23362,7 +23362,7 @@ fn test_refund_reserve_rejects_unapproved_before_token_call() {
     assert_eq!(
         client.try_fund_refund_reserve(&funder, &unapproved, &1),
         Err(Ok(soroban_sdk::Error::from_contract_error(
-            HamplardError::TokenNotApproved as u32,
+            Error::TokenNotApproved as u32,
         )))
     );
     assert_eq!(client.get_refund_reserve(&unapproved), 0);
@@ -23378,7 +23378,7 @@ fn test_refund_reserve_removed_token_preserves_balances() {
     assert_eq!(
         client.try_fund_refund_reserve(&funder, &token_id, &600),
         Err(Ok(soroban_sdk::Error::from_contract_error(
-            HamplardError::TokenNotApproved as u32,
+            Error::TokenNotApproved as u32,
         )))
     );
     assert_eq!(client.get_refund_reserve(&token_id), 400);

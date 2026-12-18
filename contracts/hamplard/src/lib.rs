@@ -185,13 +185,6 @@ mod events;
 soroban_sdk::contractmeta!(key = "version", val = "0.1.0");
 soroban_sdk::contractmeta!(key = "repo", val = "https://github.com/Hamplard-Hub/Hamplard--contracts");
 
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
-#[repr(u32)]
-pub enum HamplardError {
-    CourseNotActive = 1,
-    TokenNotApproved = 2,
-}
 /// Number of ledgers to extend the instance TTL by on user activity.
 const INSTANCE_TTL_EXTEND: u32 = 100_000;
 /// Threshold below which the instance TTL is extended.
@@ -7073,7 +7066,7 @@ impl HamplardContract {
         }
 
         if !Self::is_token_approved(env.clone(), token.clone()) {
-            soroban_sdk::panic_with_error!(&env, HamplardError::TokenNotApproved);
+            soroban_sdk::panic_with_error!(&env, Error::TokenNotApproved);
         }
 
         let token_client = token::Client::new(&env, &token);
@@ -9565,7 +9558,7 @@ impl HamplardContract {
             && course.status != CourseStatus::Paused
             && course.status != CourseStatus::Archived
         {
-            soroban_sdk::panic_with_error!(&env, HamplardError::CourseNotActive);
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotActive);
         }
 
         if !env
@@ -9573,7 +9566,7 @@ impl HamplardContract {
             .instance()
             .has(&DataKey::ApprovedToken(course.token.clone()))
         {
-            soroban_sdk::panic_with_error!(&env, HamplardError::TokenNotApproved);
+            soroban_sdk::panic_with_error!(&env, Error::TokenNotApproved);
         }
 
         // Reject duplicate open cases for the same (caller, course_id) pair.
