@@ -74,6 +74,7 @@
 //! off-chain concerns are not enforced by this contract.
 #![allow(clippy::too_many_arguments)]
 #![no_std]
+mod fees;
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, token, Address, Bytes, BytesN, Env,
@@ -9026,6 +9027,16 @@ impl HamplardContract {
                     total_certificates: 0,
                 });
         f(&mut stats);
+refactor/867-move-fees-to-fees-rs
+        env.storage().persistent().set(&key, &stats);
+        env.storage().persistent().extend_ttl(
+            &key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+       );
+    }
+ 
+
         Self::persist(&env, &key, &stats);
     }
 
@@ -9522,6 +9533,7 @@ impl HamplardContract {
         (net_amount, platform_fee, Some(breakdown))
     }
 
+main
     /// Escalate a dispute to arbitration. The caller must pay the
     /// arbitration fee (set via `set_arbitration_fee_config`).
     /// The fee is transferred from the caller to the contract and held
@@ -9702,6 +9714,14 @@ impl HamplardContract {
             case.status = DisputeStatus::ResolvedForInstructor;
         }
 
+refactor/867-move-fees-to-fees-rs
+env.storage().persistent().set(&case_key, &case);
+env.storage().persistent().extend_ttl(
+    &case_key,
+    Self::PERSISTENT_TTL_THRESHOLD,
+    Self::PERSISTENT_TTL_EXTEND_TO,
+);
+
         Self::persist(&env, &case_key, &case);
 
         // Decrement total outstanding arbitration fees for this token
@@ -9713,12 +9733,15 @@ impl HamplardContract {
         } else {
             env.storage().instance().set(&arb_key, &new_arb);
         }
+main
 
         env.events().publish(
             (Symbol::new(&env, "arbitration_resolved"), course_id.clone()),
             (caller, course_id, for_student, admin),
         );
     }
+
+refactor/867-move-fees-to-fees-rs
 
     /// Preview effective payment fee calculation with risk assessment.
     ///
@@ -9748,6 +9771,7 @@ impl HamplardContract {
         Self::get_effective_fee_for_payment(env, student, token, payment_amount)
     }
 
+main
     // ----------------------------------------------------------
     // WAITLIST MANAGEMENT
     // ----------------------------------------------------------
