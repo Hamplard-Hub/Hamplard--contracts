@@ -3,10 +3,10 @@ use super::*;
 #[test]
 fn legacy_course_record_is_migrated_with_defaults() {
     let env = Env::default();
-    let contract_id = Address::generate(&env);
+    let contract_id = <soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env);
     let course_id = String::from_str(&env, "LEGACY-COURSE");
-    let instructor = Address::generate(&env);
-    let token = Address::generate(&env);
+    let instructor = <soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env);
+    let token = <soroban_sdk::Address as soroban_sdk::testutils::Address>::generate(&env);
 
     let course = Course {
         id: course_id.clone(),
