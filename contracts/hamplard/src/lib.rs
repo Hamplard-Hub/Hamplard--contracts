@@ -5512,21 +5512,9 @@ impl HamplardContract {
         );
 
         env.events().publish(
-            (Symbol::new(&env, "arbitration_resolved"), course_id.clone()),
+         Complete   (Symbol::new(&env, "arbitration_resolved"), course_id.clone()),
             (caller, course_id, for_student, admin),
         );
-    }
-
-    /// Complete a payment with a risk assessment.
-    /// This is a helper that calculates the fee breakdown for a given
-    /// payment and returns the `RiskFeeApplied` result.
-    pub fn do_complete_payment(
-        env: Env,
-        student: Address,
-        token: Address,
-        payment_amount: i128,
-    ) -> RiskFeeApplied {
-        Self::get_effective_fee_for_payment(env, student, token, payment_amount)
     }
 
     // ----------------------------------------------------------
