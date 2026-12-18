@@ -2760,7 +2760,6 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
         if !Self::is_admin(&env, &caller)
             && Self::is_instructor_frozen_internal(&env, &course.instructor)
         {
@@ -2872,7 +2871,6 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
         if !Self::is_admin(&env, &caller)
             && Self::is_instructor_frozen_internal(&env, &course.instructor)
         {
@@ -9347,9 +9345,9 @@ impl HamplardContract {
     }
 
     /// Single source of truth for the `(is_new_customer, is_btc_eth)` risk
-    /// flags applied to a student's payment in `token`. Used by both the fee
-    /// previews and enroll()/re_enroll(), so a quote can never diverge from
-    /// the actual charge.
+    /// flags applied to a student's payment in `token`. Used by both
+    /// `get_effective_fee_for_payment` and enroll()/re_enroll(), so a quote
+    /// can never diverge from the actual charge.
     ///
     fn resolve_risk_flags(env: &Env, student: &Address, token: &Address) -> (bool, bool) {
         (
@@ -9720,33 +9718,6 @@ impl HamplardContract {
         );
     }
 
-    /// Preview effective payment fee calculation with risk assessment.
-    ///
-    /// NOTE: This function is read-only and DOES NOT perform any token transfer
-    /// or mutate contract state. It calculates the fee breakdown (base fee,
-    /// dynamic discount, risk fee, final payment amount) identical to
-    /// `get_effective_fee_for_payment`.
-    pub fn preview_payment_fee(
-        env: Env,
-        student: Address,
-        token: Address,
-        payment_amount: i128,
-    ) -> RiskFeeApplied {
-        Self::get_effective_fee_for_payment(env, student, token, payment_amount)
-    }
-
-    /// Read-only fee preview calculation.
-    ///
-    /// NOTE: Despite the name, this function DOES NOT transfer tokens or mutate state.
-    /// It is a read-only helper identical to `preview_payment_fee` / `get_effective_fee_for_payment`.
-    pub fn do_complete_payment(
-        env: Env,
-        student: Address,
-        token: Address,
-        payment_amount: i128,
-    ) -> RiskFeeApplied {
-        Self::get_effective_fee_for_payment(env, student, token, payment_amount)
-    }
 
     // ----------------------------------------------------------
     // WAITLIST MANAGEMENT
