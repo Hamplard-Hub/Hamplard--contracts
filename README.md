@@ -676,6 +676,24 @@ and a final `test result: ok.` summary (300+ tests).
 
 ---
 
+## Dependency Checks
+
+`deny.toml` at the repo root configures [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny),
+which checks dependencies for security advisories, yanked crates, disallowed
+licenses, duplicate versions and unknown sources. CI runs the same target on
+every pull request, on pushes to `main`, and weekly.
+
+```bash
+# +stable because building cargo-deny needs a newer Rust than this repo pins
+cargo +stable install --locked cargo-deny@0.22.3
+make -C contracts/hamplard deny
+```
+
+If it reports something, update the crate with `cargo update -p <crate>`. Only
+when no compatible fix exists, add an entry with a `reason` to `deny.toml`.
+
+---
+
 ## Building
 
 The Makefile lives in `contracts/hamplard`:
