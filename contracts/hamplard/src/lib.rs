@@ -1376,6 +1376,7 @@ impl HamplardContract {
         course_id: String,
         enrollment_start_ledger: Option<u32>,
     ) {
+        Self::require_not_paused(&env);
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
@@ -1462,6 +1463,7 @@ impl HamplardContract {
         content_hash: BytesN<32>,
         categories: Vec<String>,
     ) -> String {
+        Self::require_not_paused(&env);
         instructor.require_auth();
         let course_id = Self::validate_course_id(&env, &course_id);
 
@@ -1941,6 +1943,7 @@ impl HamplardContract {
     /// - `instructor` — must be the course owner and must sign
     /// - `course_id`  — the previously-rejected course to resubmit
     pub fn resubmit_course(env: Env, instructor: Address, course_id: String) {
+        Self::require_not_paused(&env);
         instructor.require_auth();
         env.storage()
             .instance()
@@ -2018,6 +2021,7 @@ impl HamplardContract {
     /// Existing enrollments are unaffected — students can still access content.
     /// New enrollments are blocked until the course is unpaused.
     pub fn pause_course(env: Env, caller: Address, course_id: String) {
+        Self::require_not_paused(&env);
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
@@ -2073,6 +2077,7 @@ impl HamplardContract {
 
     /// Instructor, admin, or moderator unpauses a Paused course, restoring it to Active.
     pub fn unpause_course(env: Env, caller: Address, course_id: String) {
+        Self::require_not_paused(&env);
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
@@ -2565,6 +2570,7 @@ impl HamplardContract {
         new_max_capacity: Option<Option<u32>>,
         new_capacity_mode: Option<CapacityMode>,
     ) -> u32 {
+        Self::require_not_paused(&env);
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
@@ -2683,6 +2689,7 @@ impl HamplardContract {
     /// Remove the capacity cap on a course, making it unlimited.
     /// Can be called by the course instructor or an admin.
     pub fn clear_course_max_capacity(env: Env, caller: Address, course_id: String) {
+        Self::require_not_paused(&env);
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
@@ -2746,6 +2753,7 @@ impl HamplardContract {
         course_id: String,
         expiry_ledgers: Option<u32>,
     ) {
+        Self::require_not_paused(&env);
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
@@ -2760,7 +2768,6 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
         if !Self::is_admin(&env, &caller)
             && Self::is_instructor_frozen_internal(&env, &course.instructor)
         {
@@ -2797,6 +2804,7 @@ impl HamplardContract {
         course_id: String,
         expires_at_ledger: Option<u32>,
     ) {
+        Self::require_not_paused(&env);
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
@@ -2858,6 +2866,7 @@ impl HamplardContract {
         course_id: String,
         prerequisite_course_ids: Vec<String>,
     ) {
+        Self::require_not_paused(&env);
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
@@ -2872,7 +2881,6 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
         if !Self::is_admin(&env, &caller)
             && Self::is_instructor_frozen_internal(&env, &course.instructor)
         {
@@ -2951,6 +2959,7 @@ impl HamplardContract {
         course_id: String,
         content_hash: BytesN<32>,
     ) {
+        Self::require_not_paused(&env);
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
@@ -3006,6 +3015,7 @@ impl HamplardContract {
         course_id: String,
         max_certs: Option<u32>,
     ) {
+        Self::require_not_paused(&env);
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
@@ -3080,6 +3090,7 @@ impl HamplardContract {
         co_instructor_addresses: Vec<Address>,
         co_instructor_shares_bps: Vec<u32>,
     ) {
+        Self::require_not_paused(&env);
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
@@ -3235,6 +3246,7 @@ impl HamplardContract {
     /// # Panics
     /// - If there is no pending invitation for `(course_id, co_instructor)`.
     pub fn accept_co_instructor(env: Env, co_instructor: Address, course_id: String) {
+        Self::require_not_paused(&env);
         co_instructor.require_auth();
 
         let inv_key = DataKey2::PendingCoInstructor(course_id.clone(), co_instructor.clone());
@@ -3331,6 +3343,7 @@ impl HamplardContract {
     /// - `student`   — student's Stellar address (must sign)
     /// - `course_id` — the course to enroll in
     pub fn enroll(env: Env, student: Address, course_id: String, max_price: i128) -> bool {
+        Self::require_not_paused(&env);
         student.require_auth();
         Self::enroll_internal(&env, &student, &course_id, max_price)
     }
@@ -3359,6 +3372,7 @@ impl HamplardContract {
         course_ids: Vec<String>,
         max_price: i128,
     ) -> i128 {
+        Self::require_not_paused(&env);
         student.require_auth();
 
         if course_ids.is_empty() {
@@ -3436,16 +3450,6 @@ impl HamplardContract {
         course: &Course,
         require_not_enrolled: bool,
     ) {
-        if env
-            .storage()
-            .instance()
-            .get(&DataKey::PlatformPaused)
-            .unwrap_or(false)
-        {
-            Self::emit_enrollment_failed(env, student, course_id, "PLATFORM_PAUSED");
-            soroban_sdk::panic_with_error!(&env, Error::PlatformPaused);
-        }
-
         // #706 — `course` is supplied by the caller; do not read it again.
 
         if Self::is_student_blocked_internal(env, student) {
@@ -3804,9 +3808,6 @@ impl HamplardContract {
     /// Callers must ensure `validate_enrollment()` was already called for
     /// this `(student, course_id)` pair in the same transaction. Direct
     /// external callers must use `enroll_internal()` instead.
-    fn enroll_internal_validated(env: &Env, student: &Address, course_id: &String) -> i128 {
-        let mut course = Self::get_course_internal(env, course_id)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
     fn enroll_internal_validated(
         env: &Env,
         student: &Address,
@@ -4091,6 +4092,7 @@ impl HamplardContract {
     /// - `student`   — student's Stellar address (must sign)
     /// - `course_id` — the course to re-enroll in
     pub fn re_enroll(env: Env, student: Address, course_id: String, max_price: i128) -> bool {
+        Self::require_not_paused(&env);
         student.require_auth();
 
         let course = Self::get_course_internal(&env, &course_id)
@@ -4266,6 +4268,7 @@ impl HamplardContract {
         amount: i128,
         destination: Option<Address>,
     ) {
+        Self::require_not_paused(&env);
         instructor.require_auth();
 
         if Self::is_instructor_frozen_internal(&env, &instructor) {
@@ -4295,6 +4298,7 @@ impl HamplardContract {
         token: Address,
         destination: Option<Address>,
     ) {
+        Self::require_not_paused(&env);
         instructor.require_auth();
 
         if Self::is_instructor_frozen_internal(&env, &instructor) {
@@ -4618,6 +4622,7 @@ impl HamplardContract {
     /// Refunds are explicitly out of scope: this function only releases the
     /// active-enrollment counters.
     pub fn expire_enrollment(env: Env, student: Address, course_id: String) {
+        Self::require_not_paused(&env);
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -5228,6 +5233,7 @@ impl HamplardContract {
     /// - `student`        — must be the certificate holder
     /// - `certificate_id` — the certificate to challenge
     pub fn challenge_revocation(env: Env, student: Address, certificate_id: String) {
+        Self::require_not_paused(&env);
         student.require_auth();
 
         let cert = env
@@ -5812,6 +5818,7 @@ impl HamplardContract {
     /// # Returns
     /// The current effective treasury address after the call.
     pub fn finalize_treasury_update(env: Env) -> Address {
+        Self::require_not_paused(&env);
         Self::read_treasury(&env)
     }
 
@@ -7075,6 +7082,7 @@ impl HamplardContract {
     /// `process_refund()` and `archive_course()` then pay from the reserve
     /// and need no treasury authorisation.
     pub fn fund_refund_reserve(env: Env, funder: Address, token: Address, amount: i128) {
+        Self::require_not_paused(&env);
         funder.require_auth();
         if amount <= 0 {
             soroban_sdk::panic_with_error!(&env, Error::InvalidRefundReserve);
@@ -7127,6 +7135,7 @@ impl HamplardContract {
     ///
     /// Panics if there are no fees to sweep (to avoid a no-op transfer).
     pub fn sweep_platform_fees(env: Env, caller: Address, token: Address) {
+        Self::require_not_paused(&env);
         caller.require_auth();
         env.storage()
             .instance()
@@ -7825,6 +7834,7 @@ impl HamplardContract {
     /// Panics with `Error::CertificateError` if the certificate does not exist
     /// in live persistent storage.
     pub fn extend_certificate_ttl(env: Env, certificate_id: String) {
+        Self::require_not_paused(&env);
         let key = DataKey::Certificate(certificate_id.clone());
         let challenge_key = DataKey2::RevocationChallenge(certificate_id);
         if !env.storage().persistent().has(&key) {
@@ -8334,6 +8344,17 @@ impl HamplardContract {
             if env.ledger().sequence() >= expires_at {
                 soroban_sdk::panic_with_error!(&env, Error::AdminExpired);
             }
+        }
+    }
+
+    fn require_not_paused(env: &Env) {
+        if env
+            .storage()
+            .instance()
+            .get(&DataKey::PlatformPaused)
+            .unwrap_or(false)
+        {
+            soroban_sdk::panic_with_error!(env, Error::PlatformPaused);
         }
     }
 
@@ -9530,6 +9551,7 @@ impl HamplardContract {
     /// instructor may escalate disputes while a course is Active, Paused,
     /// or Archived.
     pub fn escalate_to_arbitration(env: Env, caller: Address, course_id: String) {
+        Self::require_not_paused(&env);
         caller.require_auth();
 
         let course = Self::get_course_internal(&env, &course_id)
@@ -9761,6 +9783,7 @@ impl HamplardContract {
     /// - `student`   — student's address (must sign)
     /// - `course_id` — the course to join waitlist for
     pub fn join_waitlist(env: Env, student: Address, course_id: String) {
+        Self::require_not_paused(&env);
         student.require_auth();
 
         let course = Self::get_course_internal(&env, &course_id)
@@ -9837,6 +9860,7 @@ impl HamplardContract {
     /// - `student`   — student's address (must sign)
     /// - `course_id` — the course to leave waitlist for
     pub fn leave_waitlist(env: Env, student: Address, course_id: String) {
+        Self::require_not_paused(&env);
         student.require_auth();
 
         let waitlist_key = DataKey::CourseWaitlist(course_id.clone());
