@@ -74,6 +74,31 @@ compliance. The slot layout follows the canonical schema above.
 > carry additional semantic meaning (the ledger at which completion or issuance
 > was recorded). They satisfy the `data.2` ledger-sequence requirement.
 
+### Config updates
+
+All admin setters that change contract configuration emit `config_updated`.
+The configuration key is included in both the event topics and data tuple:
+
+```rust
+env.events().publish(
+    (Symbol::new(&env, "config_updated"), key.clone()),
+    (key, admin, ledger_seq, old_value, new_value),
+);
+```
+
+The data tuple is `(key, admin, ledger_seq, old_value, new_value)`, with numeric
+values represented as `i128` (or `Option<i128>` when a setting is unset) and
+`admin` set to the address that authorized the change. The following keys are
+currently emitted:
+
+| Key | Setter |
+|---|---|
+| `high_value_course_threshold` | `set_high_value_course_threshold` |
+| `max_pending_limit` | `update_max_pending_limit` |
+| `min_review_delay` | `update_min_review_delay` |
+| `min_completion_ledgers` | `update_min_completion_ledgers` |
+| `refund_processing_deadline` | `set_refund_processing_deadline` |
+
 ---
 
 ## Special Case: `freeze_instructor` / `course_paused`

@@ -178,16 +178,6 @@ impl From<Error> for soroban_sdk::Error {
         soroban_sdk::Error::from_contract_error(e as u32)
     }
 }
-mod types;
-mod storage;
-mod events;
-mod errors;
-mod fees;
-mod enrollment;
-mod certificate;
-mod admin;
-
-pub use types::*;
 // Embed version and source metadata into the deployed Wasm so operators can
 // identify which build is live after an upgrade.
 soroban_sdk::contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
@@ -1846,6 +1836,10 @@ impl HamplardContract {
         if threshold <= 0 {
             soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
         }
+        let old_threshold: Option<i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey2::HighValueCourseThreshold);
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -1855,7 +1849,13 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "high_value_threshold_set"), admin.clone()),
-            (admin, threshold, env.ledger().sequence()),
+            (admin.clone(), threshold, env.ledger().sequence()),
+        );
+        let ledger_seq = env.ledger().sequence();
+        let key = Symbol::new(&env, "high_value_course_threshold");
+        env.events().publish(
+            (Symbol::new(&env, "config_updated"), key.clone()),
+            (key, admin, ledger_seq, old_threshold, threshold),
         );
     }
 
@@ -2760,7 +2760,6 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
         if !Self::is_admin(&env, &caller)
             && Self::is_instructor_frozen_internal(&env, &course.instructor)
         {
@@ -2872,7 +2871,6 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
         if !Self::is_admin(&env, &caller)
             && Self::is_instructor_frozen_internal(&env, &course.instructor)
         {
@@ -3804,9 +3802,6 @@ impl HamplardContract {
     /// Callers must ensure `validate_enrollment()` was already called for
     /// this `(student, course_id)` pair in the same transaction. Direct
     /// external callers must use `enroll_internal()` instead.
-    fn enroll_internal_validated(env: &Env, student: &Address, course_id: &String) -> i128 {
-        let mut course = Self::get_course_internal(env, course_id)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
     fn enroll_internal_validated(
         env: &Env,
         student: &Address,
@@ -6080,7 +6075,19 @@ impl HamplardContract {
                 Symbol::new(&env, "max_pending_limit_updated"),
                 admin.clone(),
             ),
-            (admin, old_max, new_max, env.ledger().sequence()),
+            (admin.clone(), old_max, new_max, env.ledger().sequence()),
+        );
+        let ledger_seq = env.ledger().sequence();
+        let key = Symbol::new(&env, "max_pending_limit");
+        env.events().publish(
+            (Symbol::new(&env, "config_updated"), key.clone()),
+            (
+                key,
+                admin,
+                ledger_seq,
+                i128::from(old_max),
+                i128::from(new_max),
+            ),
         );
     }
 
@@ -6522,7 +6529,19 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "min_review_delay_updated"), admin.clone()),
-            (admin, old_delay, delay),
+            (admin.clone(), old_delay, delay),
+        );
+        let ledger_seq = env.ledger().sequence();
+        let key = Symbol::new(&env, "min_review_delay");
+        env.events().publish(
+            (Symbol::new(&env, "config_updated"), key.clone()),
+            (
+                key,
+                admin,
+                ledger_seq,
+                i128::from(old_delay),
+                i128::from(delay),
+            ),
         );
     }
 
@@ -6563,7 +6582,19 @@ impl HamplardContract {
                 Symbol::new(&env, "min_completion_ledgers_updated"),
                 admin.clone(),
             ),
-            (admin, old_ledgers, ledgers),
+            (admin.clone(), old_ledgers, ledgers),
+        );
+        let ledger_seq = env.ledger().sequence();
+        let key = Symbol::new(&env, "min_completion_ledgers");
+        env.events().publish(
+            (Symbol::new(&env, "config_updated"), key.clone()),
+            (
+                key,
+                admin,
+                ledger_seq,
+                i128::from(old_ledgers),
+                i128::from(ledgers),
+            ),
         );
     }
 
@@ -6620,6 +6651,11 @@ impl HamplardContract {
         {
             soroban_sdk::panic_with_error!(&env, Error::InvalidRefundDeadline);
         }
+        let old_ledgers: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::RefundProcessingDeadline)
+            .unwrap_or(Self::DEFAULT_REFUND_PROCESSING_DEADLINE);
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -6632,7 +6668,19 @@ impl HamplardContract {
                 Symbol::new(&env, "refund_processing_deadline_set"),
                 admin.clone(),
             ),
-            (admin, ledgers),
+            (admin.clone(), ledgers),
+        );
+        let ledger_seq = env.ledger().sequence();
+        let key = Symbol::new(&env, "refund_processing_deadline");
+        env.events().publish(
+            (Symbol::new(&env, "config_updated"), key.clone()),
+            (
+                key,
+                admin,
+                ledger_seq,
+                i128::from(old_ledgers),
+                i128::from(ledgers),
+            ),
         );
     }
 
