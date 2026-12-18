@@ -180,7 +180,6 @@ impl From<Error> for soroban_sdk::Error {
 }
 mod types;
 mod storage;
-mod events;
 mod errors;
 mod fees;
 mod enrollment;
