@@ -9021,7 +9021,7 @@ fn test_expire_enrollment_skips_blocked_waitlisted_student_and_clears_when_empty
     client.enroll(&enrolled, &course_id, &i128::MAX);
     client.join_waitlist(&blocked, &course_id);
     client.join_waitlist(&eligible, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &soroban_sdk::String::from_str(&env, "test block"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -9060,7 +9060,7 @@ fn test_expire_enrollment_all_blocked_waitlist_clears_without_promotion() {
 
     client.enroll(&enrolled, &course_id, &i128::MAX);
     client.join_waitlist(&blocked, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &soroban_sdk::String::from_str(&env, "test block"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -13270,7 +13270,7 @@ fn test_resolve_risk_flags_reads_enrollment_and_token_state() {
     env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .set(&DataKey::StudentEnrollmentCount(student.clone()), &1u32);
+            .set(&DataKey2::StudentEnrollmentCount(student.clone()), &1u32);
     });
     assert_eq!(
         env.as_contract(&contract_id, || {
@@ -13390,7 +13390,7 @@ fn test_issue456_quote_and_deduction_panic_identically_on_overflow() {
     }));
     let deduction_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         env.as_contract(&contract_id, || {
-            HamplardContract::deduct_fee(&env, &token_id, overflow_amount, None, false, false)
+            HamplardContract::deduct_fee(&env, &token_id, overflow_amount, None, false, false, soroban_sdk::String::from_str(&env, ""), student.clone())
         })
     }));
 
@@ -13454,6 +13454,8 @@ fn test_issue456_course_override_overflow_uses_shared_guard() {
                 Some(10000u32),
                 false,
                 false,
+                soroban_sdk::String::from_str(&env, ""),
+                admin.clone(),
             )
         })
     }));
@@ -16025,7 +16027,7 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(instructor.clone()))
     });
     let instructor_index_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
@@ -16066,7 +16068,7 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(instructor.clone()))
     });
     let instructor_index_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
@@ -17541,7 +17543,7 @@ fn test_risk_defaults_and_overflow_match_fee_deduction() {
     assert_eq!(default_quote.risk_surcharge_bps, 0);
     assert_eq!(
         env.as_contract(&contract_id, || {
-            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false, soroban_sdk::String::from_str(&env, ""), student.clone())
         }),
         (
             amount - default_quote.platform_fee,
@@ -17558,7 +17560,7 @@ fn test_risk_defaults_and_overflow_match_fee_deduction() {
     assert_eq!(quote.platform_fee, amount);
     assert_eq!(
         env.as_contract(&contract_id, || {
-            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false, soroban_sdk::String::from_str(&env, ""), student.clone())
         }),
         (0, amount)
     );
@@ -19154,7 +19156,7 @@ fn test_concurrent_capacity_with_a_free_seat_rejects_waitlist_join() {
     let student_a = Address::generate(&env);
     let student_b = Address::generate(&env);
     asset_client.mint(&student_a, &1_000_000_000i128);
-    client.enroll(&student_a, &course_id);
+    client.enroll(&student_a, &course_id, &i128::MAX);
     client.mark_completed(
         &admin,
         &student_a,
@@ -23360,7 +23362,7 @@ fn test_refund_reserve_rejects_unapproved_before_token_call() {
     assert_eq!(
         client.try_fund_refund_reserve(&funder, &unapproved, &1),
         Err(Ok(soroban_sdk::Error::from_contract_error(
-            HamplardError::TokenNotApproved as u32,
+            Error::TokenNotApproved as u32,
         )))
     );
     assert_eq!(client.get_refund_reserve(&unapproved), 0);
@@ -23376,7 +23378,7 @@ fn test_refund_reserve_removed_token_preserves_balances() {
     assert_eq!(
         client.try_fund_refund_reserve(&funder, &token_id, &600),
         Err(Ok(soroban_sdk::Error::from_contract_error(
-            HamplardError::TokenNotApproved as u32,
+            Error::TokenNotApproved as u32,
         )))
     );
     assert_eq!(client.get_refund_reserve(&token_id), 400);
