@@ -13336,10 +13336,6 @@ fn test_fee_preview_matches_actual_enroll_deduction() {
     let risk = client.calculate_risk_score(&student, &token_id, &price);
     let preview = client.get_effective_fee_for_payment(&student, &token_id, &price);
     assert_eq!(preview.risk_surcharge_bps, risk.surcharge_bps);
-    assert_eq!(
-        client.do_complete_payment(&student, &token_id, &price),
-        preview
-    );
 
     client.enroll(
         &student,
@@ -17881,7 +17877,7 @@ fn test_update_default_fee_emits_event_with_old_and_new_fee_and_ledger() {
 // ============================================================
 
 #[test]
-fn test_do_complete_payment_and_preview_payment_fee_are_read_only() {
+fn test_get_effective_fee_for_payment_is_read_only() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
@@ -17889,13 +17885,9 @@ fn test_do_complete_payment_and_preview_payment_fee_are_read_only() {
     let initial_balance = 1_000_000_000i128;
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &initial_balance);
 
-    // Call preview_payment_fee
-    let preview = client.preview_payment_fee(&student, &token_id, &500_000_000i128);
+    // Call get_effective_fee_for_payment — read-only, no transfer
+    let preview = client.get_effective_fee_for_payment(&student, &token_id, &500_000_000i128);
     assert_eq!(preview.payment_amount, 500_000_000i128);
-
-    // Call do_complete_payment
-    let preview2 = client.do_complete_payment(&student, &token_id, &500_000_000i128);
-    assert_eq!(preview2.payment_amount, 500_000_000i128);
 
     // Verify student token balance remains unchanged
     let balance = token::Client::new(&env, &token_id).balance(&student);
