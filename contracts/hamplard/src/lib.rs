@@ -5504,7 +5504,8 @@ impl HamplardContract {
             case.status = DisputeStatus::ResolvedForInstructor;
         }
 
-        env.storage().persistent().extend_ttl(
+env.storage().persistent().set(&case_key, &case);
+env.storage().persistent().extend_ttl(
     &case_key,
     Self::PERSISTENT_TTL_THRESHOLD,
     Self::PERSISTENT_TTL_EXTEND_TO,
