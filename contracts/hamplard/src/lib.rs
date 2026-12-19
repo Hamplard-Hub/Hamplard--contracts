@@ -4147,6 +4147,13 @@ impl HamplardContract {
             .persistent()
             .get(&history_key)
             .unwrap_or_else(|| Vec::new(&env));
+        
+        // Cap history at 10 entries to prevent unbounded growth
+        const MAX_HISTORY: u32 = 10;
+        if history.len() >= MAX_HISTORY {
+            history.remove(0);
+        }
+        
         history.push_back(previous_enrollment);
         Self::persist(&env, &history_key, &history);
 
