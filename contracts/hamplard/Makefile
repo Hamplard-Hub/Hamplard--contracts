@@ -7,7 +7,7 @@ WASM_OPT      = target/wasm32v1-none/release/$(CONTRACT_NAME).optimized.wasm
 
 .PHONY: test build optimize deploy-testnet deploy-and-init-testnet clean fmt fmt-check check lint snapshots
 
-test:
+test:		## Run the full test suite (must leave git status clean)
 	cargo test
 
 build:
@@ -43,9 +43,8 @@ check:
 lint:
 	cargo clippy --all-targets -- -D warnings
 
-snapshots:
-	cargo clean
-	cargo test
+snapshots:		## Regenerate test snapshots intentionally (never run on CI)
+	UPDATE_SNAPSHOTS=1 cargo test
 
 clean:
 	cargo clean
