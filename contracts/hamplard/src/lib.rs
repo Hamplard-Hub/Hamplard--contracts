@@ -754,22 +754,6 @@ pub struct InstructorStats {
 /// Hot enrollment and revenue counters for a course, stored separately from
 /// the static `Course` metadata so enrollments do not rewrite the full
 /// `Course` entry.
-/// Lifecycle state of a student's enrollment in a course.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub enum EnrollmentStatus {
-    /// No enrollment record exists for this student/course pair.
-    None,
-    /// Enrolled and currently within the enrollment window.
-    Active,
-    /// Enrolled, not completed, and past the course's enrollment expiry.
-    Expired,
-    /// Enrollment has been marked completed.
-    Completed,
-    /// Enrollment was refunded and archived to enrollment history.
-    Refunded,
-}
-
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct CourseStats {
