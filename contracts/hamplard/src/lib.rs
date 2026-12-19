@@ -5896,12 +5896,12 @@ impl HamplardContract {
         // Maintain the ordered list for get_approved_tokens().
         let mut list: Vec<Address> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&DataKey2::ApprovedTokenList)
             .unwrap_or_else(|| Vec::new(&env));
         list.push_back(token.clone());
         env.storage()
-            .instance()
+            .persistent()
             .set(&DataKey2::ApprovedTokenList, &list);
 
         env.events().publish(
@@ -5962,7 +5962,7 @@ impl HamplardContract {
     pub fn get_approved_tokens(env: Env, admin: Address) -> Vec<Address> {
         let _ = admin;
         env.storage()
-            .instance()
+            .persistent()
             .get(&DataKey2::ApprovedTokenList)
             .unwrap_or_else(|| Vec::new(&env))
     }
@@ -6003,7 +6003,7 @@ impl HamplardContract {
         // Remove the token from the ordered list maintained for get_approved_tokens().
         let list: Vec<Address> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&DataKey2::ApprovedTokenList)
             .unwrap_or_else(|| Vec::new(&env));
         let mut updated = Vec::new(&env);
@@ -6014,7 +6014,7 @@ impl HamplardContract {
             }
         }
         env.storage()
-            .instance()
+            .persistent()
             .set(&DataKey2::ApprovedTokenList, &updated);
 
         env.events().publish(
