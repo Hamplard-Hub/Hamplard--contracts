@@ -27,7 +27,7 @@ jobs:
           key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run test suite
-        run: cargo test
+        run: cargo test -p hamplard --no-fail-fast
 
       - name: Fail if test run modified test snapshots
         run: |
