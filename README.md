@@ -277,6 +277,17 @@ Freezing an instructor automatically pauses their Active courses. Unfreezing res
 
 ## Contract Functions
 
+See the [complete contract API reference](docs/api.md) for every public declaration, signature, and documented authorization and errors. This section is a quick overview.
+
+The reference is generated from the contract source. Run these commands from the repository root (Python 3.9+; no Rust build required):
+
+```bash
+python3 scripts/generate-api-docs.py         # regenerate docs/api.md
+python3 scripts/generate-api-docs.py --check # check the committed reference
+```
+
+When you add or change a public entry point, update its Rustdoc and regenerate the reference in the same PR.
+
 ### `__constructor`
 
 ```rust
