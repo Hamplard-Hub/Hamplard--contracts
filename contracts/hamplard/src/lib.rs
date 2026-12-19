@@ -9941,7 +9941,7 @@ impl HamplardContract {
     }
 }
 
-mod test;
+mod tests;
 
 #[cfg(test)]
 mod course_storage_migration_tests;
