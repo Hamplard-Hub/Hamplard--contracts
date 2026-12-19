@@ -4147,6 +4147,13 @@ impl HamplardContract {
             .persistent()
             .get(&history_key)
             .unwrap_or_else(|| Vec::new(&env));
+        
+        // Cap history at 10 entries to prevent unbounded growth
+        const MAX_HISTORY: u32 = 10;
+        if history.len() >= MAX_HISTORY {
+            history.remove(0);
+        }
+        
         history.push_back(previous_enrollment);
         Self::persist(&env, &history_key, &history);
 
@@ -5896,12 +5903,12 @@ impl HamplardContract {
         // Maintain the ordered list for get_approved_tokens().
         let mut list: Vec<Address> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&DataKey2::ApprovedTokenList)
             .unwrap_or_else(|| Vec::new(&env));
         list.push_back(token.clone());
         env.storage()
-            .instance()
+            .persistent()
             .set(&DataKey2::ApprovedTokenList, &list);
 
         env.events().publish(
@@ -5962,7 +5969,7 @@ impl HamplardContract {
     pub fn get_approved_tokens(env: Env, admin: Address) -> Vec<Address> {
         let _ = admin;
         env.storage()
-            .instance()
+            .persistent()
             .get(&DataKey2::ApprovedTokenList)
             .unwrap_or_else(|| Vec::new(&env))
     }
@@ -6003,7 +6010,7 @@ impl HamplardContract {
         // Remove the token from the ordered list maintained for get_approved_tokens().
         let list: Vec<Address> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&DataKey2::ApprovedTokenList)
             .unwrap_or_else(|| Vec::new(&env));
         let mut updated = Vec::new(&env);
@@ -6014,7 +6021,7 @@ impl HamplardContract {
             }
         }
         env.storage()
-            .instance()
+            .persistent()
             .set(&DataKey2::ApprovedTokenList, &updated);
 
         env.events().publish(
