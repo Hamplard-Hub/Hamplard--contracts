@@ -1355,7 +1355,28 @@ impl HamplardContract {
         }
     }
 
-    /// Returns the current moderator address, if one has been configured.
+    /// Return the moderator address currently configured for the contract.
+    ///
+    /// The moderator is an optional address that may raise and resolve
+    /// disputes in addition to the admin. The value is set by `set_moderator`
+    /// and cleared by `revoke_moderator`; while no moderator is configured
+    /// this returns `None` and only the admin can moderate.
+    ///
+    /// # Arguments
+    /// - `env` — the contract environment (implicit; no caller arguments)
+    ///
+    /// # Returns
+    /// `Some(moderator)` when a moderator is configured, otherwise `None`.
+    ///
+    /// # Authorization
+    /// Permissionless read-only view; no signature or role is required.
+    ///
+    /// # Errors
+    /// None. This function never panics.
+    ///
+    /// # Events
+    /// Emits no events. The related `moderator_set` and `moderator_revoked`
+    /// events are emitted by `set_moderator` and `revoke_moderator`.
     pub fn get_moderator(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::Moderator)
     }
@@ -1859,7 +1880,29 @@ impl HamplardContract {
         );
     }
 
-    /// Returns the high-value course threshold, if set. Issue #167.
+    /// Return the price threshold above which a course requires two admins
+    /// to approve it (co-signature). Issue #167.
+    ///
+    /// The threshold is configured by `set_high_value_course_threshold` and is
+    /// denominated in the smallest unit of the course's payment token. When it
+    /// is unset, high-value co-signature approval is not enforced.
+    ///
+    /// # Arguments
+    /// - `env` — the contract environment (implicit; no caller arguments)
+    ///
+    /// # Returns
+    /// `Some(threshold)` when a threshold has been configured, otherwise
+    /// `None`.
+    ///
+    /// # Authorization
+    /// Permissionless read-only view; no signature or role is required.
+    ///
+    /// # Errors
+    /// None. This function never panics.
+    ///
+    /// # Events
+    /// Emits no events. The related `high_value_threshold_set` event is
+    /// emitted by `set_high_value_course_threshold`.
     pub fn get_high_value_course_threshold(env: Env) -> Option<i128> {
         env.storage()
             .instance()
@@ -4437,12 +4480,55 @@ impl HamplardContract {
         Self::get_total_liabilities_internal(&env, &token)
     }
 
-    /// Alias for get_total_liabilities: returns total owed balance for a token
+    /// Return the total balance the contract owes for a token.
+    ///
+    /// This is an alias for `get_total_liabilities` and is the sum of
+    /// un-withdrawn instructor earnings, open arbitration fees held, and the
+    /// refund reserve for the token. It is the amount that must remain
+    /// available before any surplus can be swept.
+    ///
+    /// # Arguments
+    /// - `env`   — the contract environment (implicit)
+    /// - `token` — the token contract address to query
+    ///
+    /// # Returns
+    /// The total owed balance for `token`, in the token's smallest unit.
+    ///
+    /// # Authorization
+    /// Permissionless read-only view; no signature or role is required.
+    ///
+    /// # Errors
+    /// - `Error::ArithmeticOverflow` (code 25) — the sum of earnings,
+    ///   arbitration fees and refund reserve exceeds `i128::MAX`.
+    ///
+    /// # Events
+    /// Emits no events.
     pub fn get_owed_balance(env: Env, token: Address) -> i128 {
         Self::get_total_liabilities_internal(&env, &token)
     }
 
-    /// Get total outstanding un-withdrawn instructor earnings for a token
+    /// Return the total un-withdrawn instructor earnings for a token.
+    ///
+    /// This aggregates every instructor's withdrawable balance for `token`.
+    /// It decreases when instructors call `withdraw_earnings` and when
+    /// earnings are refunded to students.
+    ///
+    /// # Arguments
+    /// - `env`   — the contract environment (implicit)
+    /// - `token` — the token contract address to query
+    ///
+    /// # Returns
+    /// The outstanding instructor earnings for `token`, in the token's
+    /// smallest unit; `0` when none have accrued.
+    ///
+    /// # Authorization
+    /// Permissionless read-only view; no signature or role is required.
+    ///
+    /// # Errors
+    /// None. This function never panics.
+    ///
+    /// # Events
+    /// Emits no events.
     pub fn get_outstanding_earnings(env: Env, token: Address) -> i128 {
         env.storage()
             .instance()
@@ -4450,7 +4536,29 @@ impl HamplardContract {
             .unwrap_or(0)
     }
 
-    /// Get total arbitration fees held for a token
+    /// Return the cumulative arbitration fees collected for a token.
+    ///
+    /// This is a lifetime counter credited when arbitration fees are charged
+    /// during dispute handling. It is not reduced when fees are later
+    /// distributed or released; use the internal `ArbitrationFeesHeld` balance
+    /// for the amount currently held.
+    ///
+    /// # Arguments
+    /// - `env`   — the contract environment (implicit)
+    /// - `token` — the token contract address to query
+    ///
+    /// # Returns
+    /// The total arbitration fees collected for `token`, in the token's
+    /// smallest unit; `0` when none have been collected.
+    ///
+    /// # Authorization
+    /// Permissionless read-only view; no signature or role is required.
+    ///
+    /// # Errors
+    /// None. This function never panics.
+    ///
+    /// # Events
+    /// Emits no events.
     pub fn get_total_arbitration_fees(env: Env, token: Address) -> i128 {
         env.storage()
             .instance()
@@ -4468,7 +4576,30 @@ impl HamplardContract {
             .unwrap_or(0)
     }
 
-    /// Get the available surplus balance that can be swept via withdraw_tokens()
+    /// Return the surplus token balance available to be swept by an admin.
+    ///
+    /// The surplus is the contract's actual token balance minus its tracked
+    /// liabilities (outstanding instructor earnings, held arbitration fees and
+    /// the refund reserve). It is the maximum amount `withdraw_tokens` can
+    /// move out of the contract for `token`.
+    ///
+    /// # Arguments
+    /// - `env`   — the contract environment (implicit)
+    /// - `token` — the token contract address to query
+    ///
+    /// # Returns
+    /// The surplus balance for `token`, in the token's smallest unit. Returns
+    /// `0` when liabilities meet or exceed the contract's balance.
+    ///
+    /// # Authorization
+    /// Permissionless read-only view; no signature or role is required.
+    ///
+    /// # Errors
+    /// - `Error::ArithmeticOverflow` (code 25) — the tracked liabilities for
+    ///   `token` overflow `i128` while being summed.
+    ///
+    /// # Events
+    /// Emits no events.
     pub fn get_surplus_balance(env: Env, token: Address) -> i128 {
         let token_client = token::Client::new(&env, &token);
         let balance = token_client.balance(&env.current_contract_address());
