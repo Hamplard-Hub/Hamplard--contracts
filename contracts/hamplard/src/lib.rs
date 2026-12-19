@@ -6084,7 +6084,18 @@ impl HamplardContract {
         );
     }
 
-    /// Current per-instructor cap on courses awaiting approval (#377).
+    /// Returns the per-instructor cap on courses awaiting approval (#377).
+    ///
+    /// Takes no arguments. The value is resolved in order: the cap stored by
+    /// `update_max_pending_limit`; if that was never set, the total course cap
+    /// reported by `get_max_courses_limit`; if neither is stored, `50`.
+    /// `register_course`, and `transfer_course` for a pending course, reject an
+    /// instructor who already has this many pending courses with
+    /// `Error::InstructorCourseLimitReached` (code 15).
+    ///
+    /// Permissionless: any caller can invoke this read-only view. No
+    /// authorization is required, no error code is returned, and no events are
+    /// emitted.
     pub fn get_max_pending_limit(env: Env) -> u32 {
         let max_courses: u32 = env
             .storage()
@@ -6335,7 +6346,17 @@ impl HamplardContract {
             .get(&DataKey2::StudentBlockReason(student))
     }
 
-    /// Get the current per-instructor course registration limit.
+    /// Returns the configured per-instructor course limit.
+    ///
+    /// Takes no arguments. The limit is stored at deployment by the constructor
+    /// (`max_courses_per_instructor`) and changed by `update_max_courses_limit`;
+    /// `50` is returned when no limit is stored. `register_course` and
+    /// `transfer_course` reject an instructor whose course count is at or above
+    /// this limit with `Error::InstructorCourseLimitReached` (code 15).
+    ///
+    /// Permissionless: any caller can invoke this read-only view. No
+    /// authorization is required, no error code is returned, and no events are
+    /// emitted.
     pub fn get_max_courses_limit(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -6372,7 +6393,18 @@ impl HamplardContract {
         );
     }
 
-    /// Get the admin role expiry ledger sequence, if set.
+    /// Returns the ledger sequence at which the admin role expires, if set.
+    ///
+    /// Takes no arguments. The value is an absolute ledger sequence number, not
+    /// a duration: from that ledger onward, admin-gated calls fail with
+    /// `Error::AdminExpired` (code 3), except `transfer_admin`, which stays
+    /// available so an expired pair can still hand over. It is set or cleared by
+    /// `set_admin_expiry` and cleared when a new admin pair takes over through
+    /// `accept_admin`.
+    ///
+    /// Returns `None` when no expiry is configured. Permissionless: any caller
+    /// can invoke this read-only view. No authorization is required, no error
+    /// code is returned, and no events are emitted.
     pub fn get_admin_expiry(env: Env) -> Option<u32> {
         env.storage().instance().get(&DataKey::AdminExpiresAt)
     }
@@ -6383,9 +6415,6 @@ impl HamplardContract {
         Self::read_total_active_enrollments(&env)
     }
 
-    /// Set the platform-wide maximum total active paid-enrollment cap.
-    /// Free-course enrollments are excluded from the counter and the cap.
-    /// Pass `None` to remove the cap (unlimited paid enrollments).
     /// Current primary admin address.
     pub fn get_admin(env: Env) -> Address {
         env.storage()
@@ -6394,7 +6423,17 @@ impl HamplardContract {
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig))
     }
 
-    /// Current secondary admin address.
+    /// Returns the current secondary admin address.
+    ///
+    /// Takes no arguments. The secondary admin is the second signer required by
+    /// multi-admin operations such as `transfer_admin` and `set_admin_expiry`.
+    /// It is stored at deployment by the constructor and replaced when
+    /// `accept_admin` completes a transfer.
+    ///
+    /// Permissionless: any caller can invoke this read-only view. No
+    /// authorization is required and no events are emitted. Fails with
+    /// `Error::InvalidAdminConfig` (code 4) when no secondary admin is stored,
+    /// i.e. the contract has not been initialized.
     pub fn get_secondary_admin(env: Env) -> Address {
         env.storage()
             .instance()
@@ -6402,20 +6441,39 @@ impl HamplardContract {
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig))
     }
 
-    /// Pending primary admin from `transfer_admin`, if any.
+    /// Returns the primary admin proposed by `transfer_admin`, if any.
+    ///
+    /// Takes no arguments. The address is stored when the current admin pair
+    /// calls `transfer_admin` and cleared when `accept_admin` completes the
+    /// handover. This view does not check the proposal's acceptance window
+    /// (`ADMIN_PROPOSAL_VALIDITY_LEDGERS`), so it can still report a proposal
+    /// that `accept_admin` would reject with `Error::AdminExpired` (code 3).
+    ///
+    /// Returns `None` when no transfer is pending. Permissionless: any caller
+    /// can invoke this read-only view. No authorization is required, no error
+    /// code is returned, and no events are emitted.
     pub fn get_pending_admin(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::PendingAdmin)
     }
 
-    /// Pending secondary admin from `transfer_admin`, if any.
+    /// Returns the secondary admin proposed by `transfer_admin`, if any.
+    ///
+    /// Takes no arguments. The address is stored and cleared together with the
+    /// pending primary admin reported by `get_pending_admin`, and the same
+    /// caveat applies: the proposal's acceptance window is not checked here.
+    ///
+    /// Returns `None` when no transfer is pending. Permissionless: any caller
+    /// can invoke this read-only view. No authorization is required, no error
+    /// code is returned, and no events are emitted.
     pub fn get_pending_secondary_admin(env: Env) -> Option<Address> {
         env.storage()
             .instance()
             .get(&DataKey::PendingSecondaryAdmin)
     }
 
-    /// Set the platform-wide maximum total active enrollment cap.
-    /// Pass `None` to remove the cap (unlimited enrollments).
+    /// Set the platform-wide maximum total active paid-enrollment cap.
+    /// Free-course enrollments are excluded from the counter and the cap.
+    /// Pass `None` to remove the cap (unlimited paid enrollments).
     pub fn set_platform_enrollment_cap(env: Env, admin: Address, cap: Option<u32>) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "set_platform_enrollment_cap");
@@ -6447,7 +6505,18 @@ impl HamplardContract {
         );
     }
 
-    /// Get the platform-wide maximum total active paid-enrollment cap, if set.
+    /// Returns the platform-wide cap on total active paid enrollments, if set.
+    ///
+    /// Takes no arguments. The cap is stored or removed by
+    /// `set_platform_enrollment_cap`. It is checked only when enrolling in a
+    /// paid course: once the counter reported by `get_total_active_enrollments`
+    /// is at or above the cap, the enrollment fails with
+    /// `Error::CourseNotAvailable` (code 34).
+    ///
+    /// Returns `None` when no cap is configured (unlimited paid enrollments).
+    /// Permissionless: any caller can invoke this read-only view. No
+    /// authorization is required, no error code is returned, and no events are
+    /// emitted.
     pub fn get_platform_enrollment_cap(env: Env) -> Option<u32> {
         env.storage()
             .instance()
