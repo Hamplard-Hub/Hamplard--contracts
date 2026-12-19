@@ -17010,6 +17010,70 @@ fn test_escalation_allows_historical_student() {
     assert_eq!(case.caller, student);
 }
 
+/// #896 — escalate_to_arbitration() must reject a course whose token is no
+/// longer on the approved list, returning Error::TokenNotApproved (#77).
+#[test]
+fn test_escalation_rejects_unapproved_token() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let fee_per_case = 5_000_000i128;
+    let course_id_str = "COURSE-ARB-TOKEN-REMOVED";
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        course_id_str,
+        fee_per_case,
+    );
+    let course_id = String::from_str(&env, course_id_str);
+
+    // Remove the token from the approved list after enrollment.
+    client.remove_approved_token(&admin, &token_id);
+
+    assert_eq!(
+        client.try_escalate_to_arbitration(&student, &course_id),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::TokenNotApproved as u32,
+        )))
+    );
+}
+
+/// #896 — escalate_to_arbitration() must reject a pending course (not Active,
+/// Paused, or Archived), returning Error::CourseNotActive (#20).
+#[test]
+fn test_escalation_rejects_non_active_course() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let fee_per_case = 5_000_000i128;
+    let course_id_str = "COURSE-ARB-NOT-ACTIVE";
+
+    // Register the course but do NOT approve it — leaves it in Pending.
+    client.set_arbitration_fee_config(&admin, &token_id, &fee_per_case);
+    client.register_course(
+        &instructor,
+        &String::from_str(&env, course_id_str),
+        &1_000_000_000i128,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[0u8; 32]),
+        &Vec::new(&env),
+    );
+    let course_id = String::from_str(&env, course_id_str);
+
+    // A caller who is the instructor tries to escalate on a Pending course.
+    assert_eq!(
+        client.try_escalate_to_arbitration(&instructor, &course_id),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::CourseNotActive as u32,
+        )))
+    );
+}
+
 // ============================================================
 // REFUND ENROLLMENT ARCHIVAL  (#254)
 // ============================================================
@@ -23360,7 +23424,7 @@ fn test_refund_reserve_rejects_unapproved_before_token_call() {
     assert_eq!(
         client.try_fund_refund_reserve(&funder, &unapproved, &1),
         Err(Ok(soroban_sdk::Error::from_contract_error(
-            HamplardError::TokenNotApproved as u32,
+            Error::TokenNotApproved as u32,
         )))
     );
     assert_eq!(client.get_refund_reserve(&unapproved), 0);
@@ -23376,7 +23440,7 @@ fn test_refund_reserve_removed_token_preserves_balances() {
     assert_eq!(
         client.try_fund_refund_reserve(&funder, &token_id, &600),
         Err(Ok(soroban_sdk::Error::from_contract_error(
-            HamplardError::TokenNotApproved as u32,
+            Error::TokenNotApproved as u32,
         )))
     );
     assert_eq!(client.get_refund_reserve(&token_id), 400);

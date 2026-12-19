@@ -76,7 +76,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, token, Address, Bytes, BytesN, Env,
+    contract, contractimpl, contracttype, token, Address, Bytes, BytesN, Env,
     IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
 };
 
@@ -195,13 +195,8 @@ soroban_sdk::contractmeta!(key = "repo", val = "https://github.com/hamplard/hamp
 soroban_sdk::contractmeta!(key = "version", val = "0.1.0");
 soroban_sdk::contractmeta!(key = "repo", val = "https://github.com/Hamplard-Hub/Hamplard--contracts");
 
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
-#[repr(u32)]
-pub enum HamplardError {
-    CourseNotActive = 1,
-    TokenNotApproved = 2,
-}
+// HamplardError has been merged into the unified Error enum above.
+// Error::CourseNotActive = 20, Error::TokenNotApproved = 77.
 /// Number of ledgers to extend the instance TTL by on user activity.
 const INSTANCE_TTL_EXTEND: u32 = 100_000;
 /// Threshold below which the instance TTL is extended.
@@ -2761,9 +2756,6 @@ impl HamplardContract {
         }
 
         if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
-        if !Self::is_admin(&env, &caller)
-            && Self::is_instructor_frozen_internal(&env, &course.instructor)
-        {
             soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
@@ -2873,9 +2865,6 @@ impl HamplardContract {
         }
 
         if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
-        if !Self::is_admin(&env, &caller)
-            && Self::is_instructor_frozen_internal(&env, &course.instructor)
-        {
             soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
@@ -3804,9 +3793,6 @@ impl HamplardContract {
     /// Callers must ensure `validate_enrollment()` was already called for
     /// this `(student, course_id)` pair in the same transaction. Direct
     /// external callers must use `enroll_internal()` instead.
-    fn enroll_internal_validated(env: &Env, student: &Address, course_id: &String) -> i128 {
-        let mut course = Self::get_course_internal(env, course_id)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
     fn enroll_internal_validated(
         env: &Env,
         student: &Address,
@@ -7081,7 +7067,7 @@ impl HamplardContract {
         }
 
         if !Self::is_token_approved(env.clone(), token.clone()) {
-            soroban_sdk::panic_with_error!(&env, HamplardError::TokenNotApproved);
+            soroban_sdk::panic_with_error!(&env, Error::TokenNotApproved);
         }
 
         let token_client = token::Client::new(&env, &token);
@@ -9565,7 +9551,7 @@ impl HamplardContract {
             && course.status != CourseStatus::Paused
             && course.status != CourseStatus::Archived
         {
-            soroban_sdk::panic_with_error!(&env, HamplardError::CourseNotActive);
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotActive);
         }
 
         if !env
@@ -9573,7 +9559,7 @@ impl HamplardContract {
             .instance()
             .has(&DataKey::ApprovedToken(course.token.clone()))
         {
-            soroban_sdk::panic_with_error!(&env, HamplardError::TokenNotApproved);
+            soroban_sdk::panic_with_error!(&env, Error::TokenNotApproved);
         }
 
         // Reject duplicate open cases for the same (caller, course_id) pair.
