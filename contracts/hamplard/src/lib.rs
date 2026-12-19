@@ -1098,6 +1098,10 @@ impl HamplardContract {
     /// elapse from a refund request, the student may self-approve it via
     /// `claim_refund` without admin action.
     const DEFAULT_REFUND_PROCESSING_DEADLINE: u32 = 17_280;
+
+    /// Circuit breaker threshold: number of consecutive enrollment payment
+    /// failures before a course is auto-paused.
+    const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
     /// Bounds for the admin-configurable refund processing deadline. The
     /// floor gives the admin a real window to act before a student can
     /// self-approve; the ceiling stops the feature being silently disabled
@@ -3674,7 +3678,7 @@ impl HamplardContract {
         else {
             return false;
         };
-        let treasury = Self::effective_treasury(env);
+        let treasury = Self::read_treasury(env);
 
         // Transfer succeeded — reset the circuit-breaker failure counter.
         // Also check whether the pre-incremented count crossed the threshold:
@@ -4062,7 +4066,7 @@ impl HamplardContract {
         }
 
         if platform_amount > 0 {
-            let treasury = Self::effective_treasury(env);
+            let treasury = Self::read_treasury(env);
             token_client.transfer(&env.current_contract_address(), &treasury, &platform_amount);
             Self::increment_platform_fees_collected(env, &course.token, platform_amount);
         }
@@ -4133,7 +4137,7 @@ impl HamplardContract {
         else {
             return false;
         };
-        let treasury = Self::effective_treasury(&env);
+        let treasury = Self::read_treasury(&env);
 
         let previous_was_completed = previous_enrollment.completed;
         let previous_was_paid = previous_enrollment.amount_paid > 0;
