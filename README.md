@@ -65,6 +65,7 @@ This is **Repo 1 of 3** in the Hamplard project:
 - [Building](#building)
 - [Deploying to Testnet](#deploying-to-testnet)
 - [Security Considerations](#security-considerations)
+- [Contributing](#contributing)
 - [Roadmap](#roadmap)
 
 ---
@@ -794,6 +795,16 @@ stellar contract invoke \
 - [ ] Subscription enrollment model (monthly access)
 - [ ] Co-instructor revenue shares and payouts
 - [ ] Mainnet deployment
+
+---
+
+## Contributing
+
+Before opening a pull request, read [CONTRIBUTING.md](CONTRIBUTING.md) for the
+toolchain setup, required `fmt` / `clippy` / `test` checks, snapshot rules, and
+storage-key and error-code stability requirements. All PRs should use the
+[pull request template](.github/PULL_REQUEST_TEMPLATE.md) checklist and link the
+issue they resolve.
 
 ---
 
