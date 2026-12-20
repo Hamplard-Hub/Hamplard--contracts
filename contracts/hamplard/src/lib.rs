@@ -542,9 +542,8 @@ pub enum DataKey {
     /// Configurable challenge period (in ledger sequences) after which
     /// a pending certificate revocation becomes permanent.
     RevocationChallengePeriod,
-    /// Ordered (append-only) list of certificate IDs issued for a course.
-    /// Populated by `issue_certificate` and consumed by course-wide bulk
-    /// operations such as `bulk_revoke_course_certificates()`.
+    /// Legacy ordered list of certificate IDs issued for a course.
+    /// New certificates are written to indexed storage instead.
     CourseCertificates(String),
     /// Mapping from enrollment_reference (unique ID) to (student, course_id)
     /// Used by issue_certificate to look up enrollments without a caller-supplied course_id.
@@ -580,6 +579,16 @@ pub enum DataKey2 {
     HighValueCourseThreshold,
     /// Stores the first approver's address for a high-value course pending co-signature
     HighValueCourseApproval(String),
+    /// Legacy ordered list of certificate IDs issued to a student.
+    StudentCertificates(Address),
+    /// Certificate ID by course and zero-based issuance index.
+    CourseCertificateIndex(String, u32),
+    /// Number of indexed certificate IDs issued for a course.
+    CourseCertificateCount(String),
+    /// Certificate ID by student and zero-based issuance index.
+    StudentCertificateIndex(Address, u32),
+    /// Number of indexed certificate IDs issued to a student.
+    StudentCertificateCount(Address),
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -3409,21 +3418,60 @@ impl HamplardContract {
             .persistent()
             .set(&DataKey::Course(course_id.clone()), &course);
 
-        // Index the certificate under its course so course-wide bulk
-        // operations (bulk_revoke_course_certificates) can enumerate every
-        // certificate ever issued for this course without off-chain data.
-        let course_certs_key = DataKey::CourseCertificates(course_id.clone());
-        let mut course_certs: Vec<String> = env
+        // Store each index entry separately so issuance cost and ledger-entry
+        // size remain constant as either list grows.
+        let course_index_key = DataKey2::CourseCertificateCount(course_id.clone());
+        let course_index_count: u32 = env
             .storage()
             .persistent()
-            .get(&course_certs_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        course_certs.push_back(certificate_id.clone());
+            .get(&course_index_key)
+            .unwrap_or(0);
+        let course_entry_key =
+            DataKey2::CourseCertificateIndex(course_id.clone(), course_index_count);
         env.storage()
             .persistent()
-            .set(&course_certs_key, &course_certs);
+            .set(&course_entry_key, &certificate_id);
         env.storage().persistent().extend_ttl(
-            &course_certs_key,
+            &course_entry_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+        let next_course_index_count = course_index_count
+            .checked_add(1)
+            .unwrap_or_else(|| panic!("course certificate index overflow"));
+        env.storage()
+            .persistent()
+            .set(&course_index_key, &next_course_index_count);
+        env.storage().persistent().extend_ttl(
+            &course_index_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+
+        let student_index_key = DataKey2::StudentCertificateCount(student.clone());
+        let student_index_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&student_index_key)
+            .unwrap_or(0);
+        let student_entry_key =
+            DataKey2::StudentCertificateIndex(student.clone(), student_index_count);
+        env.storage()
+            .persistent()
+            .set(&student_entry_key, &certificate_id);
+        env.storage().persistent().extend_ttl(
+            &student_entry_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+        let next_student_index_count = student_index_count
+            .checked_add(1)
+            .unwrap_or_else(|| panic!("student certificate index overflow"));
+        env.storage()
+            .persistent()
+            .set(&student_index_key, &next_student_index_count);
+        env.storage().persistent().extend_ttl(
+            &student_index_key,
             Self::PERSISTENT_TTL_THRESHOLD,
             Self::PERSISTENT_TTL_EXTEND_TO,
         );
@@ -3523,13 +3571,18 @@ impl HamplardContract {
             panic!("course not found");
         }
 
-        let certificate_ids: Vec<String> = env
+        let legacy_certificate_ids: Vec<String> = env
             .storage()
             .persistent()
             .get(&DataKey::CourseCertificates(course_id.clone()))
             .unwrap_or_else(|| Vec::new(&env));
+        let indexed_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::CourseCertificateCount(course_id.clone()))
+            .unwrap_or(0);
 
-        if certificate_ids.is_empty() {
+        if legacy_certificate_ids.is_empty() && indexed_count == 0 {
             panic!("no certificates issued for this course");
         }
 
@@ -3538,8 +3591,20 @@ impl HamplardContract {
         let reason = String::from_str(&env, "BULK_COURSE_REVOCATION");
         let mut revoked_count: u32 = 0;
 
-        for i in 0..certificate_ids.len() {
-            let certificate_id = certificate_ids.get(i).unwrap();
+        for i in 0..legacy_certificate_ids.len() {
+            let certificate_id = legacy_certificate_ids.get(i).unwrap();
+            if Self::apply_revocation(&env, &admin, &certificate_id, &reason) {
+                revoked_count = revoked_count
+                    .checked_add(1)
+                    .unwrap_or_else(|| panic!("revoked certificate count overflow"));
+            }
+        }
+        for i in 0..indexed_count {
+            let certificate_id: String = env
+                .storage()
+                .persistent()
+                .get(&DataKey2::CourseCertificateIndex(course_id.clone(), i))
+                .unwrap_or_else(|| panic!("course certificate index entry missing"));
             if Self::apply_revocation(&env, &admin, &certificate_id, &reason) {
                 revoked_count = revoked_count
                     .checked_add(1)
@@ -4947,16 +5012,114 @@ impl HamplardContract {
         cert
     }
 
-    /// List every certificate ID issued for a course, in issuance order.
+    /// Return a page of certificate IDs issued for a course, in issuance order.
     ///
-    /// Populated by `issue_certificate` as an append-only index and consumed by
-    /// `bulk_revoke_course_certificates()`. Returns an empty list for a course
-    /// with no issued certificates.
-    pub fn get_course_certificates(env: Env, course_id: String) -> Vec<String> {
-        env.storage()
+    /// `limit` is clamped to `MAX_PAGE_SIZE`; use successive offsets to read
+    /// larger lists. Returns an empty list when `offset` is past the end.
+    pub fn get_course_certificates_page(
+        env: Env,
+        course_id: String,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<String> {
+        let legacy: Vec<String> = env
+            .storage()
             .persistent()
-            .get(&DataKey::CourseCertificates(course_id))
-            .unwrap_or_else(|| Vec::new(&env))
+            .get(&DataKey::CourseCertificates(course_id.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        let indexed_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::CourseCertificateCount(course_id.clone()))
+            .unwrap_or(0);
+        let total = legacy.len().saturating_add(indexed_count);
+        let start = offset.min(total);
+        let end = start.saturating_add(limit.min(Self::MAX_PAGE_SIZE)).min(total);
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            if i < legacy.len() {
+                page.push_back(legacy.get(i).unwrap());
+            } else {
+                page.push_back(
+                    env.storage()
+                        .persistent()
+                        .get(&DataKey2::CourseCertificateIndex(
+                            course_id.clone(),
+                            i - legacy.len(),
+                        ))
+                        .unwrap_or_else(|| panic!("course certificate index entry missing")),
+                );
+            }
+        }
+        page
+    }
+
+    /// Return a page of certificate IDs issued to a student, in issuance order.
+    ///
+    /// `limit` is clamped to `MAX_PAGE_SIZE`; use successive offsets to read
+    /// larger lists. Returns an empty list when `offset` is past the end.
+    pub fn get_student_certificates_page(
+        env: Env,
+        student: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<String> {
+        let legacy: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::StudentCertificates(student.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        let indexed_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::StudentCertificateCount(student.clone()))
+            .unwrap_or(0);
+        let total = legacy.len().saturating_add(indexed_count);
+        let start = offset.min(total);
+        let end = start.saturating_add(limit.min(Self::MAX_PAGE_SIZE)).min(total);
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            if i < legacy.len() {
+                page.push_back(legacy.get(i).unwrap());
+            } else {
+                page.push_back(
+                    env.storage()
+                        .persistent()
+                        .get(&DataKey2::StudentCertificateIndex(
+                            student.clone(),
+                            i - legacy.len(),
+                        ))
+                        .unwrap_or_else(|| panic!("student certificate index entry missing")),
+                );
+            }
+        }
+        page
+    }
+
+    /// Deprecated: use `get_course_certificates_page()` to avoid loading an
+    /// unbounded certificate list into a single response.
+    pub fn get_course_certificates(env: Env, course_id: String) -> Vec<String> {
+        let mut certificates = Vec::new(&env);
+        let mut offset = 0;
+        loop {
+            let page = Self::get_course_certificates_page(
+                env.clone(),
+                course_id.clone(),
+                offset,
+                Self::MAX_PAGE_SIZE,
+            );
+            let page_len = page.len();
+            for i in 0..page_len {
+                certificates.push_back(page.get(i).unwrap());
+            }
+            if page_len < Self::MAX_PAGE_SIZE {
+                break;
+            }
+            offset = offset
+                .checked_add(page_len)
+                .unwrap_or_else(|| panic!("certificate list offset overflow"));
+        }
+        certificates
     }
 
     /// Check whether a student is enrolled in a course
