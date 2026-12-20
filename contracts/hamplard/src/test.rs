@@ -23484,6 +23484,197 @@ fn test_leave_waitlist_removes_key_when_empty() {
     assert!(client.get_waitlist(&course_id).is_none());
 }
 
+/// Returns true if an event with the given name was emitted by the most
+/// recent contract invocation.
+fn has_event_named(env: &Env, name: &str) -> bool {
+    env.events().all().iter().any(|(_, topics, _)| {
+        topics
+            .get(0)
+            .and_then(|t| Symbol::try_from_val(env, &t).ok())
+            == Some(Symbol::new(env, name))
+    })
+}
+
+#[test]
+fn test_join_waitlist_rejects_when_waitlist_is_full() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let course_id = String::from_str(&env, "COURSE-WAITLIST-FULL");
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-WAITLIST-FULL",
+        100_000_000,
+    );
+    client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
+
+    let enrolled = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&enrolled, &1_000_000_000);
+    client.enroll(&enrolled, &course_id, &i128::MAX);
+
+    for _ in 0..HamplardContract::MAX_WAITLIST_ENTRIES {
+        client.join_waitlist(&Address::generate(&env), &course_id);
+    }
+    assert_eq!(
+        client.get_waitlist(&course_id).unwrap().len(),
+        HamplardContract::MAX_WAITLIST_ENTRIES
+    );
+
+    let overflow = Address::generate(&env);
+    assert_eq!(
+        client.try_join_waitlist(&overflow, &course_id),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::WaitlistError as u32,
+        )))
+    );
+
+    let waitlist = client.get_waitlist(&course_id).unwrap();
+    assert_eq!(waitlist.len(), HamplardContract::MAX_WAITLIST_ENTRIES);
+    assert!(!waitlist.contains(&overflow));
+    assert!(!has_event_named(&env, "waitlist_joined"));
+}
+
+#[test]
+fn test_join_waitlist_rejects_duplicate_join() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let course_id = String::from_str(&env, "COURSE-WAITLIST-DUPLICATE");
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-WAITLIST-DUPLICATE",
+        100_000_000,
+    );
+    client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
+
+    let enrolled = Address::generate(&env);
+    let waitlisted = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&enrolled, &1_000_000_000);
+    client.enroll(&enrolled, &course_id, &i128::MAX);
+
+    client.join_waitlist(&waitlisted, &course_id);
+    let (joined_student, joined_course_id): (Address, String) =
+        last_event_val(&env, &contract_id, "waitlist_joined")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(joined_student, waitlisted);
+    assert_eq!(joined_course_id, course_id);
+
+    assert_eq!(
+        client.try_join_waitlist(&waitlisted, &course_id),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::WaitlistError as u32,
+        )))
+    );
+
+    let waitlist = client.get_waitlist(&course_id).unwrap();
+    assert_eq!(waitlist.len(), 1);
+    assert_eq!(waitlist.get(0).unwrap(), waitlisted);
+    assert!(!has_event_named(&env, "waitlist_joined"));
+}
+
+#[test]
+fn test_leave_waitlist_rejects_student_not_on_waitlist() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let course_id = String::from_str(&env, "COURSE-WAITLIST-NOT-LISTED");
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-WAITLIST-NOT-LISTED",
+        100_000_000,
+    );
+    client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
+
+    let enrolled = Address::generate(&env);
+    let waitlisted = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&enrolled, &1_000_000_000);
+    client.enroll(&enrolled, &course_id, &i128::MAX);
+
+    let expected_error = Err(Ok(soroban_sdk::Error::from_contract_error(
+        Error::WaitlistError as u32,
+    )));
+
+    // No waitlist exists yet for the course.
+    assert_eq!(
+        client.try_leave_waitlist(&outsider, &course_id),
+        expected_error
+    );
+    assert!(client.get_waitlist(&course_id).is_none());
+    assert!(!has_event_named(&env, "waitlist_left"));
+
+    // A waitlist exists, but the caller is not on it.
+    client.join_waitlist(&waitlisted, &course_id);
+    assert_eq!(
+        client.try_leave_waitlist(&outsider, &course_id),
+        expected_error
+    );
+
+    let waitlist = client.get_waitlist(&course_id).unwrap();
+    assert_eq!(waitlist.len(), 1);
+    assert_eq!(waitlist.get(0).unwrap(), waitlisted);
+    assert!(!has_event_named(&env, "waitlist_left"));
+}
+
+#[test]
+fn test_refund_promotes_next_waitlisted_student() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let course_id = String::from_str(&env, "COURSE-WAITLIST-REFUND");
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-WAITLIST-REFUND",
+        100_000_000,
+    );
+    client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
+
+    let enrolled = Address::generate(&env);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&enrolled, &1_000_000_000);
+    client.enroll(&enrolled, &course_id, &i128::MAX);
+    client.join_waitlist(&first, &course_id);
+    client.join_waitlist(&second, &course_id);
+
+    // Refunds draw the platform-fee share from the refund reserve.
+    fund_refund_reserve_for_test(&env, &client, &token_id, 100_000_000);
+    client.pause_course(&admin, &course_id);
+
+    let mut refund_students = soroban_sdk::Vec::new(&env);
+    refund_students.push_back(enrolled.clone());
+    env.mock_all_auths_allowing_non_root_auth();
+    client.archive_course(&admin, &sec_admin, &course_id, &Some(refund_students));
+
+    let (ready_student, ready_course_id): (Address, String) =
+        last_event_val(&env, &contract_id, "waitlist_ready")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(ready_student, first);
+    assert_eq!(ready_course_id, course_id);
+
+    let remaining = client.get_waitlist(&course_id).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining.get(0).unwrap(), second);
+}
+
 #[test]
 fn test_moderator_can_approve_course() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
