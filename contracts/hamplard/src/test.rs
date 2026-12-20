@@ -18680,6 +18680,150 @@ fn test_set_co_instructors_unlocked_after_all_enrollments_refunded() {
     assert_eq!(course.co_instructors.get(0).unwrap().share_bps, 2_500);
 }
 
+// #909 — co-instructor invitation expiry and cancellation
+
+#[test]
+#[should_panic(expected = "Error(Contract, #79)")]
+fn test_co_instructor_invitation_expires_after_configured_ledgers() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CO-EXPIRY-01",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CO-EXPIRY-01");
+    let co_instructor = Address::generate(&env);
+
+    client.set_co_instructor_invitation_expiry(&admin, &100);
+    assert_eq!(client.get_co_instructor_invitation_expiry(), 100);
+
+    set_co_instructor_split(
+        &env,
+        &client,
+        &instructor,
+        "COURSE-CO-EXPIRY-01",
+        &[(co_instructor.clone(), 2_000)],
+    );
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 101;
+    });
+
+    // Must panic with CoInstructorInvitationExpired (#79).
+    client.accept_co_instructor(&co_instructor, &course_id);
+}
+
+#[test]
+fn test_co_instructor_invitation_accepted_at_exact_expiry_ledger() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CO-EXPIRY-02",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CO-EXPIRY-02");
+    let co_instructor = Address::generate(&env);
+
+    client.set_co_instructor_invitation_expiry(&admin, &100);
+    set_co_instructor_split(
+        &env,
+        &client,
+        &instructor,
+        "COURSE-CO-EXPIRY-02",
+        &[(co_instructor.clone(), 2_000)],
+    );
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 100;
+    });
+
+    client.accept_co_instructor(&co_instructor, &course_id);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.co_instructors.len(), 1);
+    assert_eq!(course.co_instructors.get(0).unwrap().address, co_instructor);
+}
+
+#[test]
+fn test_lead_instructor_can_cancel_co_instructor_invitation() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CO-CANCEL-01",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CO-CANCEL-01");
+    let co_a = Address::generate(&env);
+    let co_b = Address::generate(&env);
+
+    set_co_instructor_split(
+        &env,
+        &client,
+        &instructor,
+        "COURSE-CO-CANCEL-01",
+        &[(co_a.clone(), 2_000), (co_b.clone(), 1_500)],
+    );
+
+    client.cancel_co_instructor_invitation(&instructor, &course_id, &co_a);
+
+    // Cancelled invitation cannot be accepted.
+    assert!(client.try_accept_co_instructor(&co_a, &course_id).is_err());
+
+    // Remaining invitation can still be accepted.
+    client.accept_co_instructor(&co_b, &course_id);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.co_instructors.len(), 1);
+    assert_eq!(course.co_instructors.get(0).unwrap().address, co_b);
+    assert_eq!(course.co_instructors.get(0).unwrap().share_bps, 1_500);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #1)")]
+fn test_stranger_cannot_cancel_co_instructor_invitation() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CO-CANCEL-02",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CO-CANCEL-02");
+    let co_a = Address::generate(&env);
+    let stranger = Address::generate(&env);
+
+    set_co_instructor_split(
+        &env,
+        &client,
+        &instructor,
+        "COURSE-CO-CANCEL-02",
+        &[(co_a.clone(), 2_000)],
+    );
+
+    client.cancel_co_instructor_invitation(&stranger, &course_id, &co_a);
+}
+
 // COURSE REFUND STATS (#351): total_refunded / refund_count
 
 #[test]

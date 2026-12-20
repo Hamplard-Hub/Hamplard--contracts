@@ -171,6 +171,7 @@ pub enum Error {
     InvalidModerationReason = 76,
     TokenNotApproved = 77,
     TreasuryUpdatePending = 78,
+    CoInstructorInvitationExpired = 79,
 }
 
 impl From<Error> for soroban_sdk::Error {
@@ -365,6 +366,16 @@ pub struct CoInstructor {
     pub address: Address,
     /// Revenue share in basis points (0-10000).
     pub share_bps: u32,
+}
+
+/// A pending co-instructor invitation awaiting acceptance before `expires_at_ledger`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingCoInstructorInvitation {
+    /// Revenue share in basis points (0-10000).
+    pub share_bps: u32,
+    /// Ledger sequence after which the invitation can no longer be accepted.
+    pub expires_at_ledger: u32,
 }
 
 /// The status of a course listing
@@ -981,6 +992,16 @@ pub enum DataKey2 {
     CourseCount,
     /// Course ID at position `u32` in an instructor's course list (#396).
     InstructorCourseIndex(Address, u32),
+    /// Ordered list of co-instructor addresses whose consent is still pending
+    /// for a course. Set by `set_co_instructors`; entries are removed as
+    /// each address accepts or is cancelled.
+    PendingCoInstructorList(String),
+    /// Pending co-instructor invitation (share and expiry ledger) keyed by
+    /// `(course_id, address)`.
+    PendingCoInstructor(String, Address),
+    /// Configurable validity window (in ledgers) for pending co-instructor
+    /// invitations.
+    CoInstructorInvitationExpiryLedgers,
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -1150,6 +1171,12 @@ impl HamplardContract {
     const MAX_CATEGORY_LEN: u32 = 64;
     /// Maximum number of co-instructors that can be attached to one course.
     const MAX_CO_INSTRUCTORS: u32 = 10;
+    /// Default validity window for pending co-instructor invitations (~1 day at 5s/ledger).
+    pub const DEFAULT_CO_INSTRUCTOR_INVITATION_EXPIRY_LEDGERS: u32 = 17_280;
+    /// Minimum allowed co-instructor invitation expiry window in ledgers.
+    pub const MIN_CO_INSTRUCTOR_INVITATION_EXPIRY_LEDGERS: u32 = 1;
+    /// Maximum allowed co-instructor invitation expiry window in ledgers (~58 days at 5s/ledger).
+    pub const MAX_CO_INSTRUCTOR_INVITATION_EXPIRY_LEDGERS: u32 = 1_000_000;
     /// Revenue shares are expressed in basis points (100% = 10 000 bps).
     const MAX_SHARE_BPS: u32 = 10_000;
     /// Token precision required for every approved token (#705).
@@ -3186,12 +3213,23 @@ impl HamplardContract {
                 .remove(&DataKey2::PendingCoInstructor(course_id.clone(), addr));
         }
 
-        // Write new pending invitations.
+        // Write new pending invitations with expiry.
+        let expiry_ledgers = Self::get_co_instructor_invitation_expiry(env.clone());
+        let expires_at_ledger = env
+            .ledger()
+            .sequence()
+            .checked_add(expiry_ledgers)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+
         let mut pending_addresses: Vec<Address> = Vec::new(&env);
         for i in 0..co_instructors.len() {
             let co = co_instructors.get(i).unwrap();
             let inv_key = DataKey2::PendingCoInstructor(course_id.clone(), co.address.clone());
-            env.storage().persistent().set(&inv_key, &co.share_bps);
+            let invitation = PendingCoInstructorInvitation {
+                share_bps: co.share_bps,
+                expires_at_ledger,
+            };
+            env.storage().persistent().set(&inv_key, &invitation);
             env.storage().persistent().extend_ttl(
                 &inv_key,
                 Self::PERSISTENT_TTL_THRESHOLD,
@@ -3220,9 +3258,9 @@ impl HamplardContract {
     /// Accept a co-instructor invitation for a course.
     ///
     /// After `set_co_instructors` proposes a list, each invited address must
-    /// call this function to consent to the role.  Only then does the address
-    /// appear in `course.co_instructors` and start receiving earnings from
-    /// new enrollments.
+    /// call this function to consent to the role before the invitation expires.
+    /// Only then does the address appear in `course.co_instructors` and start
+    /// receiving earnings from new enrollments.
     ///
     /// A co-instructor who does not accept is never credited earnings, so
     /// exchange addresses or contract addresses that cannot withdraw are
@@ -3234,12 +3272,13 @@ impl HamplardContract {
     ///
     /// # Panics
     /// - If there is no pending invitation for `(course_id, co_instructor)`.
+    /// - If the invitation has expired (`current_ledger > expires_at_ledger`).
     pub fn accept_co_instructor(env: Env, co_instructor: Address, course_id: String) {
         co_instructor.require_auth();
 
         let inv_key = DataKey2::PendingCoInstructor(course_id.clone(), co_instructor.clone());
 
-        let share_bps: u32 = env
+        let invitation: PendingCoInstructorInvitation = env
             .storage()
             .persistent()
             .get(&inv_key)
@@ -3247,33 +3286,15 @@ impl HamplardContract {
                 soroban_sdk::panic_with_error!(&env, Error::CoInstructorInvitationNotFound)
             });
 
-        // Remove the pending invitation entry.
-        env.storage().persistent().remove(&inv_key);
+        if env.ledger().sequence() > invitation.expires_at_ledger {
+            soroban_sdk::panic_with_error!(&env, Error::CoInstructorInvitationExpired);
+        }
 
-        // Remove from the pending list.
-        let list_key = DataKey2::PendingCoInstructorList(course_id.clone());
-        let old_list: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&list_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        let mut new_list: Vec<Address> = Vec::new(&env);
-        for i in 0..old_list.len() {
-            let addr = old_list.get(i).unwrap();
-            if addr != co_instructor {
-                new_list.push_back(addr);
-            }
-        }
-        if new_list.is_empty() {
-            env.storage().persistent().remove(&list_key);
-        } else {
-            env.storage().persistent().set(&list_key, &new_list);
-            env.storage().persistent().extend_ttl(
-                &list_key,
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
-        }
+        let share_bps = invitation.share_bps;
+
+        // Remove the pending invitation entry and update the pending list.
+        env.storage().persistent().remove(&inv_key);
+        Self::remove_from_pending_co_instructor_list(&env, &course_id, &co_instructor);
 
         // Add to the live co-instructor list on the course.
         let mut course = Self::get_course_internal(&env, &course_id)
@@ -3292,6 +3313,130 @@ impl HamplardContract {
             ),
             (co_instructor, course_id, share_bps, env.ledger().sequence()),
         );
+    }
+
+    /// Cancel a pending co-instructor invitation for a course.
+    ///
+    /// Allows the lead instructor (or an admin) to revoke an unaccepted
+    /// invitation before it is accepted or expires.
+    ///
+    /// # Arguments
+    /// - `caller`        — course lead instructor or admin (must sign)
+    /// - `course_id`     — the course the invitation belongs to
+    /// - `co_instructor` — the invited address whose invitation is cancelled
+    pub fn cancel_co_instructor_invitation(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        co_instructor: Address,
+    ) {
+        caller.require_auth();
+
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        let is_admin = Self::is_admin(&env, &caller);
+        if !is_admin && caller != course.instructor {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+
+        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+
+        let inv_key = DataKey2::PendingCoInstructor(course_id.clone(), co_instructor.clone());
+        if !env.storage().persistent().has(&inv_key) {
+            soroban_sdk::panic_with_error!(&env, Error::CoInstructorInvitationNotFound);
+        }
+
+        env.storage().persistent().remove(&inv_key);
+        Self::remove_from_pending_co_instructor_list(&env, &course_id, &co_instructor);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "co_instructor_cancelled"),
+                course_id.clone(),
+            ),
+            (caller, co_instructor, course_id, env.ledger().sequence()),
+        );
+    }
+
+    /// Configure the validity window (in ledger sequences) for pending
+    /// co-instructor invitations.
+    ///
+    /// Bounded to `[MIN_CO_INSTRUCTOR_INVITATION_EXPIRY_LEDGERS, MAX_CO_INSTRUCTOR_INVITATION_EXPIRY_LEDGERS]`.
+    pub fn set_co_instructor_invitation_expiry(env: Env, admin: Address, ledgers: u32) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "set_co_instructor_invitation_expiry");
+
+        if ledgers < Self::MIN_CO_INSTRUCTOR_INVITATION_EXPIRY_LEDGERS
+            || ledgers > Self::MAX_CO_INSTRUCTOR_INVITATION_EXPIRY_LEDGERS
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
+        }
+
+        let old_ledgers = Self::get_co_instructor_invitation_expiry(env.clone());
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+        env.storage()
+            .instance()
+            .set(&DataKey2::CoInstructorInvitationExpiryLedgers, &ledgers);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "co_instructor_expiry_updated"),
+                admin.clone(),
+            ),
+            (admin, old_ledgers, ledgers),
+        );
+    }
+
+    /// Return the configured validity window (in ledger sequences) for pending
+    /// co-instructor invitations.
+    pub fn get_co_instructor_invitation_expiry(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey2::CoInstructorInvitationExpiryLedgers)
+            .unwrap_or(Self::DEFAULT_CO_INSTRUCTOR_INVITATION_EXPIRY_LEDGERS)
+    }
+
+    /// Remove `co_instructor` from `PendingCoInstructorList(course_id)`, deleting
+    /// the list entry if it becomes empty.
+    fn remove_from_pending_co_instructor_list(
+        env: &Env,
+        course_id: &String,
+        co_instructor: &Address,
+    ) {
+        let list_key = DataKey2::PendingCoInstructorList(course_id.clone());
+        let old_list: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&list_key)
+            .unwrap_or_else(|| Vec::new(env));
+        let mut new_list: Vec<Address> = Vec::new(env);
+        for i in 0..old_list.len() {
+            let addr = old_list
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::InconsistentState));
+            if addr != *co_instructor {
+                new_list.push_back(addr);
+            }
+        }
+        if new_list.is_empty() {
+            env.storage().persistent().remove(&list_key);
+        } else {
+            env.storage().persistent().set(&list_key, &new_list);
+            env.storage().persistent().extend_ttl(
+                &list_key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
     }
 
     // ----------------------------------------------------------
