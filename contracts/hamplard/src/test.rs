@@ -23760,3 +23760,193 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
         assert_eq!(failures, 0);
     });
 }
+
+
+// =============================================================================
+// Issue #938: Missing edge-case tests for `re_enroll`
+// =============================================================================
+
+#[test]
+fn test_re_enroll_after_refund_returns_enrollment_state_error() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let asset_client = token::StellarAssetClient::new(&env, &token_id);
+
+    let student = Address::generate(&env);
+    let price: i128 = 500_000_000;
+    asset_client.mint(&student, &2_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-938-REFUND",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-938-REFUND");
+
+    client.enroll(&student, &course_id, &price);
+    fund_refund_reserve_for_test(&env, &client, &token_id, price);
+    client.request_refund(&student, &course_id);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    let res = client.try_re_enroll(&student, &course_id, &price);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::EnrollmentStateError as u32
+        )))
+    );
+}
+
+#[test]
+fn test_re_enroll_after_expiry_archives_prior_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    let price: i128 = 500_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &5_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-938-EXPIRY",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-938-EXPIRY");
+    client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
+
+    client.enroll(&student, &course_id, &price);
+    let original = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 150;
+    });
+    assert_eq!(client.has_completed(&student, &course_id), Some(false));
+
+    let events_before = env.events().all().len();
+    assert!(client.re_enroll(&student, &course_id, &price));
+    let events_after = env.events().all();
+    assert!(events_after.len() > events_before);
+
+    let current = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert!(!current.completed);
+    assert!(!current.is_refunded);
+    assert_ne!(current.enrollment_ref, original.enrollment_ref);
+
+    let history = client.get_enrollment_history(&student, &student, &course_id);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history.get(0).unwrap().enrollment_ref, original.enrollment_ref);
+
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.total_enrollments, 2);
+    assert_eq!(course.active_enrollments, 1);
+}
+
+#[test]
+fn test_re_enroll_after_completion_archives_prior_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    let price: i128 = 500_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &5_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-938-COMPLETE",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-938-COMPLETE");
+
+    client.enroll(&student, &course_id, &price);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "done_938")),
+    );
+    let completed = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert!(completed.completed);
+
+    let events_before = env.events().all().len();
+    assert!(client.re_enroll(&student, &course_id, &price));
+    let events_after = env.events().all();
+    assert!(events_after.len() > events_before);
+
+    let active = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert!(!active.completed);
+    assert_ne!(active.enrollment_ref, completed.enrollment_ref);
+
+    let history = client.get_enrollment_history(&student, &student, &course_id);
+    assert_eq!(history.len(), 1);
+    assert!(history.get(0).unwrap().completed);
+    assert_eq!(history.get(0).unwrap().enrollment_ref, completed.enrollment_ref);
+
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.total_enrollments, 2);
+    assert_eq!(course.active_enrollments, 1);
+}
+
+#[test]
+fn test_re_enroll_when_course_price_changed_returns_invalid_price_error() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    let initial_price: i128 = 100_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-938-PRICE",
+        initial_price,
+    );
+    let course_id = String::from_str(&env, "COURSE-938-PRICE");
+
+    client.enroll(&student, &course_id, &initial_price);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "price_938")),
+    );
+
+    client.update_course(
+        &instructor,
+        &course_id,
+        &Some(initial_price + 50_000_000),
+        &None,
+        &None,
+    );
+
+    let res = client.try_re_enroll(&student, &course_id, &initial_price);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::InvalidPrice as u32
+        )))
+    );
+}

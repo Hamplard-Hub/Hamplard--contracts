@@ -981,6 +981,45 @@ pub enum DataKey2 {
     CourseCount,
     /// Course ID at position `u32` in an instructor's course list (#396).
     InstructorCourseIndex(Address, u32),
+    /// Scheduled end-of-life archive ledger for a course (#1037).
+    ScheduledArchive(String),
+    /// Bounded list of localized `(language, title)` pairs for a certificate (#1038).
+    CertificateLocalizedTitles(String),
+    /// Registered Ed25519 public key used to verify off-chain completion receipts (#1039).
+    InstructorSigningKey(Address),
+    /// Replay-protection marker for a consumed `(instructor, nonce)` completion receipt (#1039).
+    UsedCompletionNonce(Address, u64),
+}
+
+/// A single `(language, title)` entry for a certificate template (#1038).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalizedTitle {
+    /// BCP-47-style language code (2..=12 ASCII alphanumeric / hyphen chars, e.g. "en", "pt-BR").
+    pub lang: String,
+    /// Localized title string (1..=MAX_COURSE_TITLE_LEN bytes).
+    pub title: String,
+}
+
+/// Rich verification result returning validity alongside primary and localized titles (#1038).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CertificateVerification {
+    pub valid: bool,
+    pub course_title: Option<String>,
+    pub localized_titles: Vec<LocalizedTitle>,
+}
+
+/// Off-chain completion receipt signed by an instructor's registered Ed25519 key (#1039).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompletionReceipt {
+    pub student: Address,
+    pub course_id: String,
+    pub instructor: Address,
+    pub nonce: u64,
+    pub evidence_hash: Option<BytesN<32>>,
+    pub expires_at_ledger: u32,
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -2451,10 +2490,14 @@ impl HamplardContract {
         course.archived_at_ledger = Some(env.ledger().sequence());
         course.last_updated_ledger = env.ledger().sequence();
 
-        // Clear any pending high-value approval; the course is immutable after archiving.
+        // Clear any pending high-value approval or scheduled archive notice;
+        // the course is immutable after archiving.
         env.storage()
             .persistent()
             .remove(&DataKey2::HighValueCourseApproval(course_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey2::ScheduledArchive(course_id.clone()));
 
         Self::persist(&env, &DataKey::ArchivedCourse(course_id.clone()), &course);
 
@@ -9948,6 +9991,430 @@ impl HamplardContract {
                 }
             }
         }
+    }
+
+    // =========================================================================
+    // Issue #1037: Course end-of-life notice (scheduled archive)
+    // =========================================================================
+
+    /// Minimum advance notice required before a scheduled archive may execute
+    /// (~1 day at 5 seconds per ledger).
+    const MIN_ARCHIVE_NOTICE_LEDGERS: u32 = 17_280;
+
+    /// Schedule a course for end-of-life archival at `at_ledger`.
+    ///
+    /// Either the course instructor or a platform admin may schedule archival,
+    /// giving students at least `MIN_ARCHIVE_NOTICE_LEDGERS` to finish.
+    pub fn schedule_archive(env: Env, caller: Address, course_id: String, at_ledger: u32) {
+        caller.require_auth();
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+
+        let is_instructor = caller == course.instructor;
+        if !is_instructor {
+            Self::require_admin(&env, &caller, "schedule_archive");
+        }
+
+        let now = env.ledger().sequence();
+        let min_ledger = now
+            .checked_add(Self::MIN_ARCHIVE_NOTICE_LEDGERS)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        if at_ledger < min_ledger {
+            soroban_sdk::panic_with_error!(&env, Error::GovernanceWindowNotElapsed);
+        }
+
+        let key = DataKey2::ScheduledArchive(course_id.clone());
+        Self::persist(&env, &key, &at_ledger);
+
+        env.events().publish(
+            (Symbol::new(&env, "archive_scheduled"), course_id.clone()),
+            (course_id, at_ledger, caller),
+        );
+    }
+
+    /// Return the scheduled archive ledger sequence for a course, if any.
+    pub fn get_scheduled_archive(env: Env, course_id: String) -> Option<u32> {
+        let key = DataKey2::ScheduledArchive(course_id);
+        env.storage().persistent().get(&key)
+    }
+
+    /// Permissionlessly archive a course once its scheduled end-of-life ledger
+    /// has been reached.
+    pub fn execute_scheduled_archive(env: Env, course_id: String) {
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let schedule_key = DataKey2::ScheduledArchive(course_id.clone());
+        let at_ledger: u32 = env
+            .storage()
+            .persistent()
+            .get(&schedule_key)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        let now = env.ledger().sequence();
+        if now < at_ledger {
+            soroban_sdk::panic_with_error!(&env, Error::GovernanceWindowNotElapsed);
+        }
+
+        let mut course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        if course.status == CourseStatus::Archived {
+            env.storage().persistent().remove(&schedule_key);
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+
+        let pre_archive_status = course.status.clone();
+        course.status = CourseStatus::Archived;
+        course.archived_at_ledger = Some(now);
+        course.last_updated_ledger = now;
+
+        env.storage().persistent().remove(&schedule_key);
+        env.storage()
+            .persistent()
+            .remove(&DataKey2::HighValueCourseApproval(course_id.clone()));
+
+        Self::persist(&env, &DataKey::ArchivedCourse(course_id.clone()), &course);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Course(course_id.clone()));
+
+        let count_key = DataKey2::InstructorCourseCountPersistent(course.instructor.clone());
+        let count = Self::read_instructor_course_count(&env, &course.instructor);
+        let new_count = count
+            .checked_sub(1)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+        Self::persist(&env, &count_key, &new_count);
+
+        if pre_archive_status == CourseStatus::Pending {
+            let pending_key = DataKey2::InstructorPendingCountPersistent(course.instructor.clone());
+            let pending_count =
+                Self::read_instructor_pending_course_count(&env, &course.instructor);
+            let new_pending_count = pending_count
+                .checked_sub(1)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+            Self::persist(&env, &pending_key, &new_pending_count);
+        }
+
+        env.events().publish(
+            (Symbol::new(&env, "course_archived"), course_id.clone()),
+            (course_id, at_ledger, now),
+        );
+    }
+
+    // =========================================================================
+    // Issue #1038: Multi-language certificate titles
+    // =========================================================================
+
+    /// Maximum number of localized `(language, title)` pairs per certificate.
+    const MAX_LOCALIZED_TITLES: u32 = 10;
+    const MIN_LANG_CODE_LEN: u32 = 2;
+    const MAX_LANG_CODE_LEN: u32 = 12;
+
+    /// Validate a list of localized certificate titles:
+    /// bounded count, valid BCP-47-style ASCII language codes, non-empty bounded
+    /// titles, and no duplicate language codes.
+    fn validate_localized_titles(env: &Env, titles: &Vec<LocalizedTitle>) {
+        if titles.len() > Self::MAX_LOCALIZED_TITLES {
+            soroban_sdk::panic_with_error!(env, Error::InvalidCertificateInput);
+        }
+
+        let mut seen: Vec<String> = Vec::new(env);
+        for entry in titles.iter() {
+            let lang_len = entry.lang.len();
+            if lang_len < Self::MIN_LANG_CODE_LEN || lang_len > Self::MAX_LANG_CODE_LEN {
+                soroban_sdk::panic_with_error!(env, Error::InvalidCertificateInput);
+            }
+
+            let mut buf = [0u8; 12];
+            let slice = &mut buf[..lang_len as usize];
+            entry.lang.copy_into_slice(slice);
+            for &b in slice.iter() {
+                if !(b.is_ascii_alphanumeric() || b == b'-') {
+                    soroban_sdk::panic_with_error!(env, Error::InvalidCertificateInput);
+                }
+            }
+
+            if entry.title.len() == 0 || entry.title.len() > Self::MAX_COURSE_TITLE_LEN {
+                soroban_sdk::panic_with_error!(env, Error::InvalidCertificateInput);
+            }
+
+            for existing in seen.iter() {
+                if existing == entry.lang {
+                    soroban_sdk::panic_with_error!(env, Error::InvalidCertificateInput);
+                }
+            }
+            seen.push_back(entry.lang);
+        }
+    }
+
+    /// Set bounded localized `(language, title)` pairs on an existing certificate.
+    pub fn set_certificate_titles(
+        env: Env,
+        admin: Address,
+        certificate_id: String,
+        titles: Vec<LocalizedTitle>,
+    ) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "set_certificate_titles");
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::Certificate(certificate_id.clone()))
+        {
+            soroban_sdk::panic_with_error!(&env, Error::CertificateError);
+        }
+
+        Self::validate_localized_titles(&env, &titles);
+
+        let key = DataKey2::CertificateLocalizedTitles(certificate_id.clone());
+        Self::persist(&env, &key, &titles);
+
+        env.events().publish(
+            (Symbol::new(&env, "cert_titles_set"), certificate_id.clone()),
+            (certificate_id, titles.len()),
+        );
+    }
+
+    /// Return the localized titles stored for a certificate, or an empty vector.
+    pub fn get_certificate_titles(env: Env, certificate_id: String) -> Vec<LocalizedTitle> {
+        let key = DataKey2::CertificateLocalizedTitles(certificate_id);
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Verify a certificate and return its validity along with its primary and
+    /// localized titles.
+    pub fn verify_certificate_with_titles(
+        env: Env,
+        certificate_id: String,
+    ) -> CertificateVerification {
+        let cert_key = DataKey::Certificate(certificate_id.clone());
+        let cert_opt: Option<Certificate> = env.storage().persistent().get(&cert_key);
+        let valid = Self::verify_certificate(env.clone(), certificate_id.clone());
+        let localized_titles = Self::get_certificate_titles(env, certificate_id);
+
+        CertificateVerification {
+            valid,
+            course_title: cert_opt.map(|c| c.course_title),
+            localized_titles,
+        }
+    }
+
+    // =========================================================================
+    // Issue #1039: Off-chain signature (SEP-10/SEP-53) completion receipts
+    // =========================================================================
+
+    /// Register or rotate the instructor's Ed25519 public key used to verify
+    /// off-chain completion receipts.
+    pub fn register_instructor_signing_key(
+        env: Env,
+        instructor: Address,
+        public_key: BytesN<32>,
+    ) {
+        instructor.require_auth();
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let key = DataKey2::InstructorSigningKey(instructor.clone());
+        Self::persist(&env, &key, &public_key);
+
+        env.events().publish(
+            (Symbol::new(&env, "signing_key_set"), instructor.clone()),
+            (instructor, public_key),
+        );
+    }
+
+    /// Retrieve an instructor's registered Ed25519 signing key, if any.
+    pub fn get_instructor_signing_key(env: Env, instructor: Address) -> Option<BytesN<32>> {
+        let key = DataKey2::InstructorSigningKey(instructor);
+        env.storage().persistent().get(&key)
+    }
+
+    /// Revoke an instructor's registered Ed25519 signing key.
+    pub fn revoke_instructor_signing_key(env: Env, instructor: Address) {
+        instructor.require_auth();
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let key = DataKey2::InstructorSigningKey(instructor.clone());
+        env.storage().persistent().remove(&key);
+
+        env.events().publish(
+            (Symbol::new(&env, "signing_key_revoked"), instructor.clone()),
+            instructor,
+        );
+    }
+
+    /// Build the canonical domain-separated payload verified for a completion receipt.
+    fn build_completion_receipt_payload(env: &Env, receipt: &CompletionReceipt) -> Bytes {
+        let mut payload = Bytes::from_slice(env, b"Stellar Signed Message:\n");
+        payload.append(&env.current_contract_address().to_string().to_bytes());
+        payload.append(&Bytes::from_slice(env, b"|"));
+        payload.append(&receipt.student.to_string().to_bytes());
+        payload.append(&Bytes::from_slice(env, b"|"));
+        payload.append(&receipt.course_id.to_bytes());
+        payload.append(&Bytes::from_slice(env, b"|"));
+        payload.append(&receipt.instructor.to_string().to_bytes());
+        payload.append(&Bytes::from_slice(env, b"|"));
+        payload.extend_from_array(&receipt.nonce.to_be_bytes());
+        payload.append(&Bytes::from_slice(env, b"|"));
+        payload.extend_from_array(&receipt.expires_at_ledger.to_be_bytes());
+        payload.append(&Bytes::from_slice(env, b"|"));
+        match &receipt.evidence_hash {
+            Some(hash) => {
+                payload.push_back(1u8);
+                payload.append(&Bytes::from_slice(env, hash.to_array().as_slice()));
+            }
+            None => {
+                payload.push_back(0u8);
+            }
+        }
+        payload
+    }
+
+    /// Submit an off-chain Ed25519-signed completion receipt.
+    ///
+    /// Anyone may submit the receipt; authenticity is checked against the
+    /// course instructor's registered signing key and replay protection is
+    /// enforced via `(instructor, nonce)`.
+    pub fn submit_completion_receipt(
+        env: Env,
+        submitter: Address,
+        receipt: CompletionReceipt,
+        signature: BytesN<64>,
+    ) {
+        submitter.require_auth();
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let now = env.ledger().sequence();
+        if now > receipt.expires_at_ledger {
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentExpiryError);
+        }
+
+        let nonce_key = DataKey2::UsedCompletionNonce(receipt.instructor.clone(), receipt.nonce);
+        if env.storage().persistent().has(&nonce_key) {
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError);
+        }
+
+        let pubkey: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::InstructorSigningKey(receipt.instructor.clone()))
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::Unauthorized));
+
+        let mut course = Self::get_course_internal(&env, &receipt.course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        if course.instructor != receipt.instructor {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+
+        // Verify the Ed25519 signature over the canonical domain-separated payload.
+        // Panics if verification fails.
+        let payload = Self::build_completion_receipt_payload(&env, &receipt);
+        env.crypto().ed25519_verify(&pubkey, &payload, &signature);
+
+        // Consume nonce for replay protection before mutating enrollment state.
+        Self::persist(&env, &nonce_key, &true);
+
+        if Self::is_student_blocked_internal(&env, &receipt.student) {
+            soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
+        }
+
+        let mut enrollment =
+            Self::get_enrollment_internal(&env, &receipt.student, &receipt.course_id);
+
+        if enrollment.is_refunded {
+            soroban_sdk::panic_with_error!(&env, Error::RefundError);
+        }
+
+        let refund_key =
+            DataKey::RefundRequest(receipt.student.clone(), receipt.course_id.clone());
+        if let Some(request) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, RefundRequest>(&refund_key)
+        {
+            if request.status == RefundStatus::Pending {
+                soroban_sdk::panic_with_error!(&env, Error::RefundError);
+            }
+        }
+
+        let elapsed = now.checked_sub(enrollment.enrolled_at_ledger).unwrap_or(0);
+        if elapsed < course.min_completion_ledgers {
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError);
+        }
+
+        if enrollment.course_id != receipt.course_id || enrollment.completed {
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError);
+        }
+
+        if Self::is_enrollment_expired(&env, &course, &enrollment) {
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentExpiryError);
+        }
+
+        enrollment.completed = true;
+        enrollment.evidence_hash = receipt.evidence_hash.clone();
+        enrollment.completed_at_ledger = Some(now);
+
+        Self::persist(
+            &env,
+            &DataKey::Enrollment(receipt.student.clone(), receipt.course_id.clone()),
+            &enrollment,
+        );
+
+        let mut stats = Self::read_course_stats(&env, &receipt.course_id, &course);
+        if stats.active_enrollments > 0 {
+            stats.active_enrollments -= 1;
+            Self::write_course_stats(&env, &receipt.course_id, &stats);
+        }
+        course.last_updated_ledger = now;
+        Self::persist_course(&env, &receipt.course_id, &course);
+
+        if enrollment.amount_paid > 0 {
+            Self::adjust_total_active_enrollments(&env, false);
+        }
+
+        Self::update_instructor_stats(&env, &course.instructor, |s| {
+            s.total_completions = s
+                .total_completions
+                .checked_add(1)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        });
+
+        env.events().publish(
+            (Symbol::new(&env, "course_completed"), receipt.course_id.clone()),
+            (
+                receipt.course_id,
+                receipt.student,
+                submitter,
+                receipt.evidence_hash,
+                now,
+            ),
+        );
     }
 }
 
