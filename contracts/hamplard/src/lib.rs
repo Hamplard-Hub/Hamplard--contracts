@@ -981,6 +981,12 @@ pub enum DataKey2 {
     CourseCount,
     /// Course ID at position `u32` in an instructor's course list (#396).
     InstructorCourseIndex(Address, u32),
+    /// Instructor address at position `u32` in the global registry (#901).
+    InstructorRegistryIndex(u32),
+    /// Number of indexed entries in the global instructor registry (#901).
+    InstructorRegistryCount,
+    /// O(1) membership check for the global instructor registry (#901).
+    InstructorRegistryMembership(Address),
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -1661,25 +1667,28 @@ impl HamplardContract {
             &course_id,
         );
 
-        // Add instructor to global registry if first course
-        let mut registry: Vec<Address> = env
+        // Append a new instructor with fixed-size writes (#901). Existing
+        // deployments are migrated once from InstructorRegistry below.
+        let registry_count = Self::instructor_registry_count(&env);
+        let membership_key = DataKey2::InstructorRegistryMembership(instructor.clone());
+        Self::extend_persistent_ttl_if_exists(&env, &membership_key);
+        if !env
             .storage()
             .persistent()
-            .get(&DataKey::InstructorRegistry)
-            .unwrap_or_else(|| Vec::new(&env));
-
-        // Check if instructor already exists in registry
-        let mut exists = false;
-        for i in 0..registry.len() {
-            if registry.get(i).unwrap() == instructor {
-                exists = true;
-                break;
-            }
-        }
-
-        if !exists {
-            registry.push_back(instructor.clone());
-            Self::persist(&env, &DataKey::InstructorRegistry, &registry);
+            .get::<DataKey2, bool>(&membership_key)
+            .unwrap_or(false)
+        {
+            Self::persist(
+                &env,
+                &DataKey2::InstructorRegistryIndex(registry_count),
+                &instructor,
+            );
+            Self::persist(&env, &membership_key, &true);
+            Self::persist(
+                &env,
+                &DataKey2::InstructorRegistryCount,
+                &registry_count.saturating_add(1),
+            );
         }
 
         // Topics stay `(course_registered, course_id)` so existing course-scoped
@@ -7264,18 +7273,30 @@ impl HamplardContract {
             })
     }
 
-    /// Get the global list of all instructors who have registered courses.
+    /// Get a page from the global list of instructors who have registered courses.
     /// This list is permissionlessly readable; the `admin` argument is
     /// retained for client compatibility and is ignored.
     ///
-    /// Returns an empty list if no instructors have registered yet.
-    pub fn get_all_instructors(env: Env, admin: Address) -> Vec<Address> {
+    /// - `offset` — zero-based index of the first instructor to return
+    /// - `limit` — requested page size, clamped to `MAX_PAGE_SIZE`
+    ///
+    /// Returns an empty page if `offset` is past the final instructor.
+    pub fn get_all_instructors(env: Env, admin: Address, offset: u32, limit: u32) -> Vec<Address> {
         let _ = admin;
-
-        env.storage()
-            .persistent()
-            .get(&DataKey::InstructorRegistry)
-            .unwrap_or_else(|| Vec::new(&env))
+        let total = Self::instructor_registry_count(&env);
+        let start = offset.min(total);
+        let end = start
+            .saturating_add(limit.min(Self::MAX_PAGE_SIZE))
+            .min(total);
+        let mut page = Vec::new(&env);
+        for index in start..end {
+            let key = DataKey2::InstructorRegistryIndex(index);
+            Self::extend_persistent_ttl_if_exists(&env, &key);
+            if let Some(instructor) = env.storage().persistent().get::<DataKey2, Address>(&key) {
+                page.push_back(instructor);
+            }
+        }
+        page
     }
 
     /// Get the total number of registered instructors.
@@ -7284,13 +7305,7 @@ impl HamplardContract {
         admin.require_auth();
         Self::require_admin(&env, &admin, "get_instructor_count");
 
-        let registry: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::InstructorRegistry)
-            .unwrap_or_else(|| Vec::new(&env));
-
-        registry.len()
+        Self::instructor_registry_count(&env)
     }
 
     // ----------------------------------------------------------
@@ -8025,6 +8040,42 @@ impl HamplardContract {
         Self::persist(env, &count_key, &legacy.len());
         env.storage().persistent().remove(&legacy_key);
         legacy.len()
+    }
+
+    /// Number of instructors in the indexed global registry (#901).
+    ///
+    /// The legacy `InstructorRegistry` Vec is migrated once on first access.
+    /// The old vector is then removed; all normal reads and registrations use
+    /// fixed-size indexed entries and a per-address membership key.
+    fn instructor_registry_count(env: &Env) -> u32 {
+        let count_key = DataKey2::InstructorRegistryCount;
+        Self::extend_persistent_ttl_if_exists(env, &count_key);
+        if let Some(count) = env.storage().persistent().get::<DataKey2, u32>(&count_key) {
+            return count;
+        }
+
+        let legacy_key = DataKey::InstructorRegistry;
+        let legacy: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&legacy_key)
+            .unwrap_or_else(|| Vec::new(env));
+        for (index, instructor) in legacy.iter().enumerate() {
+            Self::persist(
+                env,
+                &DataKey2::InstructorRegistryIndex(index as u32),
+                &instructor,
+            );
+            Self::persist(
+                env,
+                &DataKey2::InstructorRegistryMembership(instructor.clone()),
+                &true,
+            );
+        }
+        let count = legacy.len();
+        Self::persist(env, &count_key, &count);
+        env.storage().persistent().remove(&legacy_key);
+        count
     }
 
     /// Number of courses registered by `instructor` in the indexed list (#396).
@@ -9955,3 +10006,6 @@ mod test;
 
 #[cfg(test)]
 mod course_storage_migration_tests;
+
+#[cfg(test)]
+mod instructor_registry_migration_tests;

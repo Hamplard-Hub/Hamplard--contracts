@@ -4450,7 +4450,7 @@ fn test_public_getters_do_not_require_auth() {
     let approved_tokens = client.get_approved_tokens(&instructor);
     assert!(approved_tokens.contains(&token_id));
     assert_eq!(client.get_platform_fee(&instructor), 20);
-    let instructors = client.get_all_instructors(&instructor);
+    let instructors = client.get_all_instructors(&instructor, &0, &HamplardContract::MAX_PAGE_SIZE);
     assert!(instructors.contains(&instructor));
 }
 
