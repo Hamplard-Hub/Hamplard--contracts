@@ -18625,6 +18625,59 @@ fn test_admin_can_set_co_instructors() {
 }
 
 #[test]
+fn test_set_co_instructors_accepts_exactly_10000_bps_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CO-EXACT-SHARE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CO-EXACT-SHARE");
+    let co_instructor_a = Address::generate(&env);
+    let co_instructor_b = Address::generate(&env);
+
+    set_co_instructor_split(
+        &env,
+        &client,
+        &instructor,
+        "COURSE-CO-EXACT-SHARE",
+        &[
+            (co_instructor_a.clone(), 6_000),
+            (co_instructor_b.clone(), 4_000),
+        ],
+    );
+
+    assert!(has_event(&env, &contract_id, "co_instructors_proposed"));
+    let (event_course_id, proposed, event_ledger): (String, soroban_sdk::Vec<CoInstructor>, u32) =
+        last_event_val(&env, &contract_id, "co_instructors_proposed")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_course_id, course_id);
+    assert_eq!(proposed.len(), 2);
+    assert_eq!(proposed.get(0).unwrap().address, co_instructor_a);
+    assert_eq!(proposed.get(0).unwrap().share_bps, 6_000);
+    assert_eq!(proposed.get(1).unwrap().address, co_instructor_b);
+    assert_eq!(proposed.get(1).unwrap().share_bps, 4_000);
+    assert_eq!(event_ledger, env.ledger().sequence());
+
+    client.accept_co_instructor(&co_instructor_a, &course_id);
+    client.accept_co_instructor(&co_instructor_b, &course_id);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.co_instructors.len(), 2);
+    assert_eq!(
+        course.co_instructors.get(0).unwrap().share_bps
+            + course.co_instructors.get(1).unwrap().share_bps,
+        10_000
+    );
+}
+
+#[test]
 #[should_panic(expected = "Error(Contract, #2)")]
 fn test_set_co_instructors_rejects_unauthorized_caller() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
@@ -18682,7 +18735,6 @@ fn test_set_co_instructors_rejects_length_mismatch() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #61)")]
 fn test_set_co_instructors_rejects_duplicates() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18698,17 +18750,37 @@ fn test_set_co_instructors_rejects_duplicates() {
     );
 
     let co_instructor = Address::generate(&env);
-    set_co_instructor_split(
-        &env,
-        &client,
+    let mut addresses = soroban_sdk::Vec::new(&env);
+    addresses.push_back(co_instructor.clone());
+    addresses.push_back(co_instructor);
+    let mut shares = soroban_sdk::Vec::new(&env);
+    shares.push_back(1_000u32);
+    shares.push_back(1_000u32);
+    let result = client.try_set_co_instructors(
         &instructor,
-        "COURSE-CO-DUP",
-        &[(co_instructor.clone(), 1_000), (co_instructor, 1_000)],
+        &String::from_str(&env, "COURSE-CO-DUP"),
+        &addresses,
+        &shares,
     );
+    let Err(Ok(error)) = result else {
+        panic!("expected a contract error for duplicate co-instructors");
+    };
+    assert_eq!(
+        soroban_sdk::InvokeError::from(error),
+        soroban_sdk::InvokeError::Contract(Error::DuplicateCoInstructor as u32)
+    );
+    assert_eq!(
+        client
+            .get_course(&String::from_str(&env, "COURSE-CO-DUP"))
+            .unwrap()
+            .co_instructors
+            .len(),
+        0
+    );
+    assert!(!has_event(&env, &contract_id, "co_instructors_proposed"));
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #57)")]
 fn test_set_co_instructors_rejects_more_than_ten() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18730,12 +18802,28 @@ fn test_set_co_instructors_rejects_more_than_ten() {
         shares.push_back(100u32);
     }
 
-    client.set_co_instructors(
+    let result = client.try_set_co_instructors(
         &instructor,
         &String::from_str(&env, "COURSE-CO-MANY"),
         &addresses,
         &shares,
     );
+    let Err(Ok(error)) = result else {
+        panic!("expected a contract error for more than ten co-instructors");
+    };
+    assert_eq!(
+        soroban_sdk::InvokeError::from(error),
+        soroban_sdk::InvokeError::Contract(Error::CoInstructorLimitExceeded as u32)
+    );
+    assert_eq!(
+        client
+            .get_course(&String::from_str(&env, "COURSE-CO-MANY"))
+            .unwrap()
+            .co_instructors
+            .len(),
+        0
+    );
+    assert!(!has_event(&env, &contract_id, "co_instructors_proposed"));
 }
 
 #[test]
@@ -18872,7 +18960,6 @@ fn test_set_co_instructors_rejects_secondary_admin() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #60)")]
 fn test_set_co_instructors_rejects_treasury() {
     let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18887,13 +18974,32 @@ fn test_set_co_instructors_rejects_treasury() {
         100_000_000,
     );
 
-    set_co_instructor_split(
-        &env,
-        &client,
+    let mut addresses = soroban_sdk::Vec::new(&env);
+    addresses.push_back(treasury);
+    let mut shares = soroban_sdk::Vec::new(&env);
+    shares.push_back(1_000u32);
+    let result = client.try_set_co_instructors(
         &instructor,
-        "COURSE-CO-TREASURY",
-        &[(treasury, 1_000)],
+        &String::from_str(&env, "COURSE-CO-TREASURY"),
+        &addresses,
+        &shares,
     );
+    let Err(Ok(error)) = result else {
+        panic!("expected a contract error when the treasury is a co-instructor");
+    };
+    assert_eq!(
+        soroban_sdk::InvokeError::from(error),
+        soroban_sdk::InvokeError::Contract(Error::InvalidCoInstructorAddress as u32)
+    );
+    assert_eq!(
+        client
+            .get_course(&String::from_str(&env, "COURSE-CO-TREASURY"))
+            .unwrap()
+            .co_instructors
+            .len(),
+        0
+    );
+    assert!(!has_event(&env, &contract_id, "co_instructors_proposed"));
 }
 
 // #402 — co-instructor consent: a proposed address not yet active
