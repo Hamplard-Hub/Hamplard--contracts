@@ -12088,6 +12088,220 @@ fn test_issue_146_student_can_challenge_pending_revocation() {
     assert_eq!(client.get_course(&course_id).unwrap().certificates_revoked, 0);
 }
 
+fn prepare_revocation_challenge(
+    env: &Env,
+    client: &HamplardContractClient,
+    token_id: &Address,
+    admin: &Address,
+    instructor: &Address,
+    student: &Address,
+    course_id: &str,
+    certificate_id: &str,
+) {
+    register_and_approve_course(
+        env,
+        client,
+        token_id,
+        admin,
+        instructor,
+        course_id,
+        100_000_000,
+    );
+    enroll_and_certify(
+        env,
+        client,
+        token_id,
+        admin,
+        student,
+        course_id,
+        certificate_id,
+    );
+    client.revoke_certificate(
+        admin,
+        &String::from_str(env, certificate_id),
+        &String::from_str(env, "TEST"),
+    );
+    client.challenge_revocation(student, &String::from_str(env, certificate_id));
+}
+
+#[test]
+fn test_resolve_revocation_challenge_upholds_revocation_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let certificate_id = String::from_str(&env, "CERT-RESOLVE-UPHELD");
+
+    prepare_revocation_challenge(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        &student,
+        "COURSE-RESOLVE-UPHELD",
+        "CERT-RESOLVE-UPHELD",
+    );
+
+    client.resolve_revocation_challenge(&admin, &certificate_id, &true);
+
+    let resolved_ledger = env.ledger().sequence();
+    let cert = client.get_certificate(&admin, &certificate_id);
+    assert!(cert.revoked);
+    assert_eq!(cert.revocation_deadline, Some(resolved_ledger));
+    assert_eq!(
+        client.get_certificate_status(&certificate_id),
+        CertificateStatus::Revoked
+    );
+    assert!(!client.verify_certificate(&certificate_id));
+    assert!(has_event(
+        &env,
+        &contract_id,
+        "revocation_challenge_resolved"
+    ));
+    let (event_admin, upheld, event_ledger): (Address, bool, u32) =
+        last_event_val(&env, &contract_id, "revocation_challenge_resolved")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_admin, admin);
+    assert!(upheld);
+    assert_eq!(event_ledger, resolved_ledger);
+}
+
+#[test]
+fn test_resolve_revocation_challenge_overturns_revocation_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let certificate_id = String::from_str(&env, "CERT-RESOLVE-OVERTURNED");
+
+    prepare_revocation_challenge(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        &student,
+        "COURSE-RESOLVE-OVERTURNED",
+        "CERT-RESOLVE-OVERTURNED",
+    );
+
+    client.resolve_revocation_challenge(&admin, &certificate_id, &false);
+
+    let resolved_ledger = env.ledger().sequence();
+    let cert = client.get_certificate(&admin, &certificate_id);
+    assert!(!cert.revoked);
+    assert_eq!(cert.revoked_by, None);
+    assert_eq!(cert.revocation_ledger, None);
+    assert_eq!(cert.revocation_reason, None);
+    assert_eq!(cert.revocation_deadline, None);
+    assert_eq!(
+        client.get_certificate_status(&certificate_id),
+        CertificateStatus::Valid
+    );
+    assert!(client.verify_certificate(&certificate_id));
+    assert!(has_event(
+        &env,
+        &contract_id,
+        "revocation_challenge_resolved"
+    ));
+    let (event_admin, upheld, event_ledger): (Address, bool, u32) =
+        last_event_val(&env, &contract_id, "revocation_challenge_resolved")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_admin, admin);
+    assert!(!upheld);
+    assert_eq!(event_ledger, resolved_ledger);
+}
+
+#[test]
+fn test_resolve_revocation_challenge_after_deadline() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    client.set_revocation_challenge_period(&admin, &5u32);
+    let student = Address::generate(&env);
+    let certificate_id = String::from_str(&env, "CERT-RESOLVE-LATE");
+
+    prepare_revocation_challenge(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        &student,
+        "COURSE-RESOLVE-LATE",
+        "CERT-RESOLVE-LATE",
+    );
+
+    let deadline = client
+        .get_certificate(&admin, &certificate_id)
+        .revocation_deadline
+        .unwrap();
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number = deadline + 1;
+    });
+    assert_eq!(
+        client.get_certificate_status(&certificate_id),
+        CertificateStatus::Disputed
+    );
+
+    client.resolve_revocation_challenge(&admin, &certificate_id, &false);
+
+    let resolved_ledger = env.ledger().sequence();
+    assert!(!client.get_certificate(&admin, &certificate_id).revoked);
+    assert!(client.verify_certificate(&certificate_id));
+    assert!(has_event(
+        &env,
+        &contract_id,
+        "revocation_challenge_resolved"
+    ));
+    let (event_admin, upheld, event_ledger): (Address, bool, u32) =
+        last_event_val(&env, &contract_id, "revocation_challenge_resolved")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_admin, admin);
+    assert!(!upheld);
+    assert_eq!(event_ledger, resolved_ledger);
+}
+
+#[test]
+fn test_resolve_revocation_challenge_rejects_non_admin_with_typed_error() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let non_admin = Address::generate(&env);
+    let certificate_id = String::from_str(&env, "CERT-RESOLVE-UNAUTHORIZED");
+
+    prepare_revocation_challenge(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        &student,
+        "COURSE-RESOLVE-UNAUTHORIZED",
+        "CERT-RESOLVE-UNAUTHORIZED",
+    );
+
+    let result = client.try_resolve_revocation_challenge(&non_admin, &certificate_id, &false);
+    let Err(Ok(error)) = result else {
+        panic!("expected a contract error for a non-admin resolver");
+    };
+    assert_eq!(
+        soroban_sdk::InvokeError::from(error),
+        soroban_sdk::InvokeError::Contract(Error::Unauthorized as u32)
+    );
+    assert!(client.get_certificate(&admin, &certificate_id).revoked);
+    assert_eq!(
+        client.get_certificate_status(&certificate_id),
+        CertificateStatus::Disputed
+    );
+    assert!(!has_event(
+        &env,
+        &contract_id,
+        "revocation_challenge_resolved"
+    ));
+}
+
 #[test]
 #[should_panic(expected = "Error(Contract, #44)")]
 fn test_issue_146_unauthorized_challenge_fails() {
