@@ -9,6 +9,25 @@ use soroban_sdk::{
 };
 use std::format;
 
+/// Assert that a `try_` client call failed with the given typed contract error.
+///
+/// Tests compare the returned error value rather than matching panic text, so
+/// they keep working when messages change.
+fn assert_contract_error<T, C, I, E>(
+    result: Result<Result<T, C>, Result<soroban_sdk::Error, I>>,
+    expected: E,
+) where
+    T: core::fmt::Debug,
+    C: core::fmt::Debug,
+    I: core::fmt::Debug,
+    E: Into<soroban_sdk::Error> + core::fmt::Debug + Copy,
+{
+    match result {
+        Err(Ok(error)) => assert_eq!(error, expected.into(), "expected {expected:?}"),
+        other => panic!("expected contract error {expected:?}, got {other:?}"),
+    }
+}
+
 // ============================================================
 // TEST HELPERS
 // ============================================================
@@ -243,7 +262,6 @@ fn test_init_success() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #51)")]
 fn test_init_rejects_zero_max_courses_per_instructor() {
     let env = Env::default();
     env.mock_all_auths();
@@ -255,18 +273,23 @@ fn test_init_rejects_zero_max_courses_per_instructor() {
     let sec_admin = Address::generate(&env);
     let treasury = Address::generate(&env);
 
-    client.init(
-        &admin, &sec_admin, &treasury, &20u32, &0u32, &1000u32, &17_280u32,
+    assert_contract_error(
+        client.try_init(
+            &admin, &sec_admin, &treasury, &20u32, &0u32, &1000u32, &17_280u32,
+        ),
+        Error::InvalidMaxCoursesLimit,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #51)")]
 fn test_update_max_courses_limit_rejects_zero() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.update_max_courses_limit(&admin, &0u32);
+    assert_contract_error(
+        client.try_update_max_courses_limit(&admin, &0u32),
+        Error::InvalidMaxCoursesLimit,
+    );
 }
 
 #[test]
@@ -369,7 +392,6 @@ fn test_get_course_returns_none_for_nonexistent_id() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #13)")]
 fn test_register_duplicate_course() {
     let (env, contract_id, token_id, _admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -385,15 +407,18 @@ fn test_register_duplicate_course() {
         &BytesN::from_array(&env, &[1u8; 32]),
         &soroban_sdk::Vec::new(&env),
     );
-    client.register_course(
-        &instructor,
-        &course_id,
-        &50_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &course_id,
+            &50_000_000,
+            &token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::CourseAlreadyRegistered,
     );
 }
 
@@ -424,7 +449,6 @@ fn test_approve_course_success() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_approve_course_unauthorized() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -444,11 +468,13 @@ fn test_approve_course_unauthorized() {
     // Stop mocking all auths so the real auth + admin check fires
     env.mock_all_auths_allowing_non_root_auth(); // ← or remove mock for this call
 
-    client.approve_course(&instructor, &course_id);
+    assert_contract_error(
+        client.try_approve_course(&instructor, &course_id),
+        Error::Unauthorized,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #17)")]
 fn test_approve_already_active_course() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -465,13 +491,15 @@ fn test_approve_already_active_course() {
         &soroban_sdk::Vec::new(&env),
     );
     client.approve_course(&admin, &course_id);
-    client.approve_course(&admin, &course_id); // second approve — should panic
+    assert_contract_error(
+        client.try_approve_course(&admin, &course_id),
+        Error::CourseNotPending,
+    ); // second approve — should panic
 }
 
 // #380 — approve_course must reject courses whose token is not (or no longer)
 // on the whitelist, so they never become Active while unenrollable.
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_approve_course_with_unapproved_token_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -493,7 +521,10 @@ fn test_approve_course_with_unapproved_token_fails() {
     client.remove_approved_token(&admin, &token_id);
 
     // Approval must now fail with CourseNotAvailable (#34).
-    client.approve_course(&admin, &course_id);
+    assert_contract_error(
+        client.try_approve_course(&admin, &course_id),
+        Error::CourseNotAvailable,
+    );
 }
 
 // ============================================================
@@ -565,7 +596,6 @@ fn test_enroll_success_with_payment_split() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_enroll_rejects_before_enrollment_start_ledger() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -587,7 +617,10 @@ fn test_enroll_rejects_before_enrollment_start_ledger() {
     let enrollment_start = env.ledger().sequence() + 10;
     client.set_enrollment_start_ledger(&instructor, &course_id, &Some(enrollment_start));
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student, &course_id, &i128::MAX),
+        Error::CourseNotAvailable,
+    );
 }
 
 #[test]
@@ -904,7 +937,6 @@ fn test_enroll_zero_price_free_course() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #25)")]
 fn test_enroll_fee_overflow() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -947,11 +979,13 @@ fn test_enroll_fee_overflow() {
     client.update_default_fee(&admin, &100u32);
 
     // This enroll should panic due to overflow in fee calculation
-    client.enroll(&student, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student, &course_id, &i128::MAX),
+        Error::ArithmeticOverflow,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #35)")]
 fn test_enroll_duplicate() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -971,11 +1005,13 @@ fn test_enroll_duplicate() {
 
     let course_id = String::from_str(&env, "COURSE-PHOTO-001");
     client.enroll(&student, &course_id, &i128::MAX);
-    client.enroll(&student, &course_id, &i128::MAX); // second enroll — should panic
+    assert_contract_error(
+        client.try_enroll(&student, &course_id, &i128::MAX),
+        Error::AlreadyEnrolled,
+    ); // second enroll — should panic
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #32)")]
 fn test_enroll_admin_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -993,7 +1029,10 @@ fn test_enroll_admin_rejected() {
     );
 
     let course_id = String::from_str(&env, "COURSE-PHOTO-001");
-    client.enroll(&admin, &course_id, &i128::MAX); // should panic
+    assert_contract_error(
+        client.try_enroll(&admin, &course_id, &i128::MAX),
+        Error::EntryRestricted,
+    ); // should panic
 }
 
 #[test]
@@ -1099,7 +1138,6 @@ fn test_enrollment_receipt_event_emitted_with_payment_breakdown() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_enroll_pending_course() {
     let (env, contract_id, token_id, _admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -1119,15 +1157,17 @@ fn test_enroll_pending_course() {
         &soroban_sdk::Vec::new(&env),
     );
 
-    client.enroll(
-        &student,
-        &String::from_str(&env, "COURSE-PENDING"),
-        &i128::MAX,
+    assert_contract_error(
+        client.try_enroll(
+            &student,
+            &String::from_str(&env, "COURSE-PENDING"),
+            &i128::MAX,
+        ),
+        Error::CourseNotAvailable,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_enroll_same_ledger_as_registration_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -1151,11 +1191,13 @@ fn test_enroll_same_ledger_as_registration_rejected() {
     // Enrolling in the very same ledger the course was registered in must
     // be rejected, even though the course is already Active — a review
     // delay of at least one ledger sequence is required.
-    client.enroll(&student, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student, &course_id, &i128::MAX),
+        Error::CourseNotAvailable,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #32)")]
 fn test_instructor_self_enrollment_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -1174,10 +1216,13 @@ fn test_instructor_self_enrollment_rejected() {
     );
 
     // Instructor tries to enroll in their own course — must be rejected
-    client.enroll(
-        &instructor,
-        &String::from_str(&env, "COURSE-SELF-ENROLL"),
-        &i128::MAX,
+    assert_contract_error(
+        client.try_enroll(
+            &instructor,
+            &String::from_str(&env, "COURSE-SELF-ENROLL"),
+            &i128::MAX,
+        ),
+        Error::EntryRestricted,
     );
 }
 
@@ -1330,14 +1375,14 @@ fn test_certificate_issued_event_contains_full_issuance_details() {
         let event_certificate_id: String = topics.get(1).unwrap().try_into_val(&env).unwrap();
         assert_eq!(event_certificate_id, certificate_id);
 
-        let (event_student, event_course_id, event_admin, event_ledger, event_instructor, event_expiry): (
-            Address,
-            String,
-            Address,
-            u32,
-            Address,
-            Option<u32>,
-        ) = data.try_into_val(&env).unwrap();
+        let (
+            event_student,
+            event_course_id,
+            event_admin,
+            event_ledger,
+            event_instructor,
+            event_expiry,
+        ): (Address, String, Address, u32, Address, Option<u32>) = data.try_into_val(&env).unwrap();
         assert_eq!(event_student, student);
         assert_eq!(event_course_id, course_id);
         assert_eq!(event_admin, admin);
@@ -1352,7 +1397,6 @@ fn test_certificate_issued_event_contains_full_issuance_details() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #39)")]
 fn test_certificate_requires_completion() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -1377,20 +1421,22 @@ fn test_certificate_requires_completion() {
     );
 
     // Try to issue certificate without completing — should panic
-    client.issue_certificate(
-        &admin,
-        &student,
-        &String::from_str(&env, "COURSE-NAILS-001"),
-        &String::from_str(&env, "CERT-EARLY"),
-        &String::from_str(&env, "Nail Technology"),
-        &get_enrollment_ref(&env, &client, &student, "COURSE-NAILS-001"),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student,
+            &String::from_str(&env, "COURSE-NAILS-001"),
+            &String::from_str(&env, "CERT-EARLY"),
+            &String::from_str(&env, "Nail Technology"),
+            &get_enrollment_ref(&env, &client, &student, "COURSE-NAILS-001"),
+            &None,
+            &None,
+        ),
+        Error::EnrollmentStateError,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #41)")]
 fn test_issue_certificate_empty_course_title_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -1418,15 +1464,18 @@ fn test_issue_certificate_empty_course_title_rejected() {
     );
 
     // Empty course_title must be rejected with InvalidCertificateInput (#41)
-    client.issue_certificate(
-        &admin,
-        &student,
-        &course_id,
-        &String::from_str(&env, "CERT-EMPTY-TITLE"),
-        &String::from_str(&env, ""),
-        &get_enrollment_ref(&env, &client, &student, "COURSE-EMPTY-TITLE-001"),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student,
+            &course_id,
+            &String::from_str(&env, "CERT-EMPTY-TITLE"),
+            &String::from_str(&env, ""),
+            &get_enrollment_ref(&env, &client, &student, "COURSE-EMPTY-TITLE-001"),
+            &None,
+            &None,
+        ),
+        Error::InvalidCertificateInput,
     );
 }
 
@@ -1717,7 +1766,6 @@ fn test_reissue_certificate_after_issued_in_error_revocation() {
 
 // #405 — reissue is NOT allowed when the revocation reason is not ISSUED_IN_ERROR
 #[test]
-#[should_panic(expected = "Error(Contract, #42)")]
 fn test_reissue_blocked_after_non_error_revocation() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -1766,15 +1814,18 @@ fn test_reissue_blocked_after_non_error_revocation() {
     );
 
     // Reissue must be blocked — panics with CertificateAlreadyIssued (#42)
-    client.issue_certificate(
-        &admin,
-        &student,
-        &course_id,
-        &replacement_id,
-        &String::from_str(&env, "Some Course"),
-        &get_enrollment_ref(&env, &client, &student, "COURSE-DISHONESTY-001"),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student,
+            &course_id,
+            &replacement_id,
+            &String::from_str(&env, "Some Course"),
+            &get_enrollment_ref(&env, &client, &student, "COURSE-DISHONESTY-001"),
+            &None,
+            &None,
+        ),
+        Error::CertificateAlreadyIssued,
     );
 }
 
@@ -1929,7 +1980,6 @@ fn test_moderator_can_pause_and_unpause_course() {
 
 /// Double-pause must be rejected (Active-status precondition)
 #[test]
-#[should_panic(expected = "Error(Contract, #20)")]
 fn test_pause_course_double_pause_rejected() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -1951,7 +2001,10 @@ fn test_pause_course_double_pause_rejected() {
     assert_eq!(course.status, CourseStatus::Paused);
 
     // Second pause on already-Paused course must panic
-    client.pause_course(&instructor, &course_id);
+    assert_contract_error(
+        client.try_pause_course(&instructor, &course_id),
+        Error::CourseNotActive,
+    );
 }
 
 #[test]
@@ -2125,9 +2178,15 @@ fn test_instructor_stats_aggregate_across_courses() {
     );
 
     client.challenge_revocation(&alice, &String::from_str(&env, "CERT-STATS-A"));
-    assert_eq!(client.get_instructor_stats(&instructor).total_certificates, 1);
+    assert_eq!(
+        client.get_instructor_stats(&instructor).total_certificates,
+        1
+    );
     client.resolve_revocation_challenge(&admin, &String::from_str(&env, "CERT-STATS-A"), &false);
-    assert_eq!(client.get_instructor_stats(&instructor).total_certificates, 2);
+    assert_eq!(
+        client.get_instructor_stats(&instructor).total_certificates,
+        2
+    );
 }
 
 /// Stats are keyed per instructor: one instructor's activity must never leak
@@ -2259,8 +2318,16 @@ fn test_instructor_stats_count_paid_and_free_enrollments_once() {
         0,
     );
 
-    client.enroll(&paid_student, &String::from_str(&env, "COURSE-PAID-STATS"), &i128::MAX);
-    client.enroll(&free_student, &String::from_str(&env, "COURSE-FREE-STATS"), &i128::MAX);
+    client.enroll(
+        &paid_student,
+        &String::from_str(&env, "COURSE-PAID-STATS"),
+        &i128::MAX,
+    );
+    client.enroll(
+        &free_student,
+        &String::from_str(&env, "COURSE-FREE-STATS"),
+        &i128::MAX,
+    );
     let mut batch_courses = Vec::new(&env);
     batch_courses.push_back(String::from_str(&env, "COURSE-PAID-STATS"));
     batch_courses.push_back(String::from_str(&env, "COURSE-FREE-STATS"));
@@ -2476,7 +2543,6 @@ fn test_mark_completed_with_evidence_does_not_require_student_auth() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #39)")]
 fn test_mark_completed_rejects_mismatched_enrollment_course_id() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -2509,16 +2575,18 @@ fn test_mark_completed_rejects_mismatched_enrollment_course_id() {
         );
     });
 
-    client.mark_completed(
-        &admin,
-        &student,
-        &course_id,
-        &Some(evidence_hash(&env, "proof")),
+    assert_contract_error(
+        client.try_mark_completed(
+            &admin,
+            &student,
+            &course_id,
+            &Some(evidence_hash(&env, "proof")),
+        ),
+        Error::EnrollmentStateError,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #23)")]
 fn test_archive_course_blocked_by_active_enrollment() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -2538,7 +2606,10 @@ fn test_archive_course_blocked_by_active_enrollment() {
     client.enroll(&student, &course_id, &i128::MAX);
 
     // Try to archive an Active course — must be Paused first
-    client.archive_course(&admin, &sec_admin, &course_id, &None);
+    assert_contract_error(
+        client.try_archive_course(&admin, &sec_admin, &course_id, &None),
+        Error::CourseMustBePausedToArchive,
+    );
 }
 
 #[test]
@@ -2745,7 +2816,6 @@ fn test_archive_course_incremental_refunds() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #24)")]
 fn test_archive_course_rejects_oversized_refund_list() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -2771,7 +2841,10 @@ fn test_archive_course_rejects_oversized_refund_list() {
     }
 
     env.mock_all_auths_allowing_non_root_auth();
-    client.archive_course(&admin, &sec_admin, &course_id, &Some(too_many));
+    assert_contract_error(
+        client.try_archive_course(&admin, &sec_admin, &course_id, &Some(too_many)),
+        Error::TooManyRefundStudents,
+    );
 }
 
 #[test]
@@ -2876,13 +2949,15 @@ fn test_treasury_update_delay() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #6)")]
 fn test_update_treasury_same_address_rejected() {
     let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // Try to update treasury to the same address
-    client.update_treasury(&admin, &sec_admin, &treasury);
+    assert_contract_error(
+        client.try_update_treasury(&admin, &sec_admin, &treasury),
+        Error::InvalidTreasury,
+    );
 }
 
 #[test]
@@ -2946,21 +3021,23 @@ fn test_update_treasury_applies_matured_update_before_scheduling_next() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #11)")]
 fn test_register_course_id_too_long() {
     let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     let long_id = String::from_str(&env, &"A".repeat(257));
-    client.register_course(
-        &instructor,
-        &long_id,
-        &50_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &long_id,
+            &50_000_000,
+            &token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::InvalidCourseInput,
     );
 }
 
@@ -2985,7 +3062,6 @@ fn test_register_course_id_at_max_length_succeeds() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #41)")]
 fn test_issue_certificate_title_too_long() {
     let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -3011,20 +3087,22 @@ fn test_issue_certificate_title_too_long() {
     );
 
     let long_title = String::from_str(&env, &"T".repeat(513));
-    client.issue_certificate(
-        &admin,
-        &student,
-        &String::from_str(&env, "COURSE-TITLE-LEN"),
-        &String::from_str(&env, "CERT-TITLE-LEN"),
-        &long_title,
-        &get_enrollment_ref(&env, &client, &student, "COURSE-TITLE-LEN"),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student,
+            &String::from_str(&env, "COURSE-TITLE-LEN"),
+            &String::from_str(&env, "CERT-TITLE-LEN"),
+            &long_title,
+            &get_enrollment_ref(&env, &client, &student, "COURSE-TITLE-LEN"),
+            &None,
+            &None,
+        ),
+        Error::InvalidCertificateInput,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #41)")]
 fn test_issue_certificate_id_too_long() {
     let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -3050,15 +3128,18 @@ fn test_issue_certificate_id_too_long() {
     );
 
     let long_cert_id = String::from_str(&env, &"C".repeat(257));
-    client.issue_certificate(
-        &admin,
-        &student,
-        &String::from_str(&env, "COURSE-CERT-ID-LEN"),
-        &long_cert_id,
-        &String::from_str(&env, "Valid Title"),
-        &get_enrollment_ref(&env, &client, &student, "COURSE-CERT-ID-LEN"),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student,
+            &String::from_str(&env, "COURSE-CERT-ID-LEN"),
+            &long_cert_id,
+            &String::from_str(&env, "Valid Title"),
+            &get_enrollment_ref(&env, &client, &student, "COURSE-CERT-ID-LEN"),
+            &None,
+            &None,
+        ),
+        Error::InvalidCertificateInput,
     );
 }
 
@@ -3067,7 +3148,6 @@ fn test_issue_certificate_id_too_long() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #23)")]
 fn test_archive_active_course_rejected() {
     let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -3084,7 +3164,10 @@ fn test_archive_active_course_rejected() {
     let course_id = String::from_str(&env, "COURSE-ARCHIVE-ACTIVE");
 
     // Course is Active — must panic
-    client.archive_course(&admin, &sec_admin, &course_id, &None);
+    assert_contract_error(
+        client.try_archive_course(&admin, &sec_admin, &course_id, &None),
+        Error::CourseMustBePausedToArchive,
+    );
 }
 
 #[test]
@@ -3250,7 +3333,6 @@ fn test_init_emits_initialized_event_once() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_register_course_with_non_whitelisted_token_fails() {
     let (env, contract_id, _, _, _, _, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -3263,20 +3345,22 @@ fn test_register_course_with_non_whitelisted_token_fails() {
         .address();
     assert!(!client.is_token_approved(&evil_token_id));
 
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-EVIL-TOKEN"),
-        &500_000_000,
-        &evil_token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-EVIL-TOKEN"),
+            &500_000_000,
+            &evil_token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::CourseNotAvailable,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_register_course_unapproved_token_makes_no_external_call() {
     let (env, contract_id, _, _, _, _, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -3286,15 +3370,18 @@ fn test_register_course_unapproved_token_makes_no_external_call() {
     // rejection (#34), so this proves no external call happens.
     let not_a_contract = Address::generate(&env);
 
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-NO-CALL"),
-        &500_000_000,
-        &not_a_contract,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-NO-CALL"),
+            &500_000_000,
+            &not_a_contract,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::CourseNotAvailable,
     );
 }
 
@@ -3325,7 +3412,6 @@ fn test_register_course_succeeds_once_token_whitelisted() {
 }
 
 #[test]
-#[should_panic]
 fn test_enroll_with_non_whitelisted_token_fails() {
     let (env, contract_id, token_id, admin, _, _, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -3348,10 +3434,13 @@ fn test_enroll_with_non_whitelisted_token_fails() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
-    client.enroll(
-        &student,
-        &String::from_str(&env, "COURSE-DELISTED"),
-        &i128::MAX,
+    assert_contract_error(
+        client.try_enroll(
+            &student,
+            &String::from_str(&env, "COURSE-DELISTED"),
+            &i128::MAX,
+        ),
+        Error::CourseNotAvailable,
     );
 }
 
@@ -3410,15 +3499,10 @@ fn test_remove_approved_token_clears_fee_configs_and_reports_course_token() {
 
     assert!(!client.is_token_approved(&token_id));
     assert_eq!(client.get_fee_config(&token_id).fee_bps, 2_000);
-    assert_eq!(
-        client.get_arbitration_fee_config(&token_id).fee_per_case,
-        0
-    );
+    assert_eq!(client.get_arbitration_fee_config(&token_id).fee_per_case, 0);
     assert_eq!(client.get_fee_config(&other_token).fee_bps, 2_500);
     assert_eq!(
-        client
-            .get_arbitration_fee_config(&other_token)
-            .fee_per_case,
+        client.get_arbitration_fee_config(&other_token).fee_per_case,
         3_000_000
     );
 
@@ -3437,7 +3521,6 @@ fn test_remove_approved_token_clears_fee_configs_and_reports_course_token() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #42)")]
 fn test_certificate_id_collision_across_courses() {
     let (env, contract_id, token_id, admin, sec_admin, _, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -3496,15 +3579,18 @@ fn test_certificate_id_collision_across_courses() {
         &course_b,
         &Some(evidence_hash(&env, "ev_b")),
     );
-    client.issue_certificate(
-        &admin,
-        &student_b,
-        &String::from_str(&env, "COURSE-COLL-B"),
-        &cert_id,
-        &String::from_str(&env, "Course B"),
-        &get_enrollment_ref(&env, &client, &student_b, "COURSE-COLL-B"),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student_b,
+            &String::from_str(&env, "COURSE-COLL-B"),
+            &cert_id,
+            &String::from_str(&env, "Course B"),
+            &get_enrollment_ref(&env, &client, &student_b, "COURSE-COLL-B"),
+            &None,
+            &None,
+        ),
+        Error::CertificateAlreadyIssued,
     );
 }
 
@@ -3556,9 +3642,7 @@ fn test_admin_transfer_clears_the_previous_moderator() {
     client.accept_admin(&new_admin, &new_sec_admin);
 
     assert_eq!(client.get_moderator(), None);
-    assert!(client
-        .try_approve_course(&moderator, &course_id)
-        .is_err());
+    assert!(client.try_approve_course(&moderator, &course_id).is_err());
 }
 
 #[test]
@@ -3576,7 +3660,6 @@ fn test_admin_can_revoke_the_moderator_explicitly() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
 fn test_accept_admin_without_proposal_fails() {
     let (env, contract_id, _, _, sec_admin, _, _) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -3584,11 +3667,13 @@ fn test_accept_admin_without_proposal_fails() {
     let random = Address::generate(&env);
     // No transfer_admin() called — must panic
     let new_sec = Address::generate(&env);
-    client.accept_admin(&random, &new_sec);
+    assert_contract_error(
+        client.try_accept_admin(&random, &new_sec),
+        Error::InvalidAdminConfig,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
 fn test_accept_admin_wrong_address_fails() {
     let (env, contract_id, _, admin, sec_admin, _, _) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -3601,11 +3686,13 @@ fn test_accept_admin_wrong_address_fails() {
 
     // A different address tries to accept — must panic
     let new_sec = Address::generate(&env);
-    client.accept_admin(&wrong_addr, &new_sec);
+    assert_contract_error(
+        client.try_accept_admin(&wrong_addr, &new_sec),
+        Error::InvalidAdminConfig,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_old_admin_loses_access_after_transfer_completes() {
     let (env, contract_id, _, admin, sec_admin, _, _) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -3617,7 +3704,10 @@ fn test_old_admin_loses_access_after_transfer_completes() {
     client.accept_admin(&new_admin, &new_sec);
 
     // Old admin must no longer have admin privileges
-    client.update_default_fee(&admin, &10u32);
+    assert_contract_error(
+        client.try_update_default_fee(&admin, &10u32),
+        Error::Unauthorized,
+    );
 }
 
 // ============================================================
@@ -4011,7 +4101,6 @@ fn test_batch_enroll_success() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_batch_enroll_fails_on_invalid_course() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -4045,14 +4134,16 @@ fn test_batch_enroll_fails_on_invalid_course() {
     course_ids.push_back(String::from_str(&env, "COURSE-BATCH-OK"));
     course_ids.push_back(String::from_str(&env, "COURSE-BATCH-BAD"));
 
-    client.batch_enroll(&student, &course_ids, &i128::MAX);
+    assert_contract_error(
+        client.try_batch_enroll(&student, &course_ids, &i128::MAX),
+        Error::CourseNotAvailable,
+    );
 
-    // Must not reach here — if panic didn't happen, no partial state
+    // The failed batch must leave no partial state behind.
     assert!(!client.is_enrolled(&student, &String::from_str(&env, "COURSE-BATCH-OK")));
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #29)")]
 fn test_batch_enroll_rejects_duplicates() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -4075,7 +4166,10 @@ fn test_batch_enroll_rejects_duplicates() {
     course_ids.push_back(course_id.clone());
     course_ids.push_back(course_id);
 
-    client.batch_enroll(&student, &course_ids, &i128::MAX);
+    assert_contract_error(
+        client.try_batch_enroll(&student, &course_ids, &i128::MAX),
+        Error::DuplicateCourseInBatch,
+    );
 }
 
 #[test]
@@ -4113,7 +4207,6 @@ fn test_batch_enroll_large_unique_batch_succeeds() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #29)")]
 fn test_batch_enroll_rejects_duplicate_in_large_batch() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -4141,7 +4234,10 @@ fn test_batch_enroll_rejects_duplicate_in_large_batch() {
     // Duplicate the first ID at the end of an otherwise-max-sized batch.
     course_ids.push_back(String::from_str(&env, "COURSE-BATCH-DUP-LARGE-0"));
 
-    client.batch_enroll(&student, &course_ids, &i128::MAX);
+    assert_contract_error(
+        client.try_batch_enroll(&student, &course_ids, &i128::MAX),
+        Error::DuplicateCourseInBatch,
+    );
 }
 
 #[test]
@@ -4255,7 +4351,6 @@ fn test_batch_enroll_emits_event_for_each_enrollment() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_mark_completed_unauthorized_includes_operation() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -4277,36 +4372,36 @@ fn test_mark_completed_unauthorized_includes_operation() {
     client.enroll(&student, &course_id, &i128::MAX);
 
     // Instructor (not admin) tries to mark as completed — should panic with operation name
-    client.mark_completed(&instructor, &student, &course_id, &None);
+    assert_contract_error(
+        client.try_mark_completed(&instructor, &student, &course_id, &None),
+        Error::Unauthorized,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_pause_platform_unauthorized_includes_operation() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // Instructor tries to pause platform — should panic with operation name
-    client.pause_platform(&instructor);
+    assert_contract_error(client.try_pause_platform(&instructor), Error::Unauthorized);
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #30)")]
 fn test_pause_platform_rejects_double_pause() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     client.pause_platform(&admin);
-    client.pause_platform(&admin);
+    assert_contract_error(client.try_pause_platform(&admin), Error::PlatformPaused);
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #30)")]
 fn test_unpause_platform_rejects_double_unpause() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.unpause_platform(&admin);
+    assert_contract_error(client.try_unpause_platform(&admin), Error::PlatformPaused);
 }
 
 /// Read the remaining instance TTL of the contract.
@@ -4356,7 +4451,6 @@ fn test_unpause_platform_extends_instance_ttl() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_add_approved_token_unauthorized_includes_operation() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -4364,7 +4458,10 @@ fn test_add_approved_token_unauthorized_includes_operation() {
     let new_token = Address::generate(&env);
 
     // Instructor tries to add approved token — should panic with operation name
-    client.add_approved_token(&instructor, &new_token);
+    assert_contract_error(
+        client.try_add_approved_token(&instructor, &new_token),
+        Error::Unauthorized,
+    );
 }
 
 // ============================================================
@@ -4376,7 +4473,9 @@ fn test_is_token_approved_returns_true_after_add() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    let new_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
+    let new_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
     assert!(!client.is_token_approved(&new_token));
 
     client.add_approved_token(&admin, &new_token);
@@ -4388,7 +4487,9 @@ fn test_is_token_approved_returns_false_after_remove() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    let new_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
+    let new_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
     client.add_approved_token(&admin, &new_token);
     assert!(client.is_token_approved(&new_token));
 
@@ -4402,7 +4503,9 @@ fn test_get_approved_tokens_reflects_add_and_remove() {
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // token_id was whitelisted by setup() — it should appear in the list
-    let extra_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
+    let extra_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
     client.add_approved_token(&admin, &extra_token);
 
     let list = client.get_approved_tokens(&admin);
@@ -4422,7 +4525,9 @@ fn test_add_approved_token_idempotent() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    let new_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
+    let new_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
     client.add_approved_token(&admin, &new_token);
     client.add_approved_token(&admin, &new_token); // second call is a no-op
 
@@ -4455,7 +4560,6 @@ fn test_public_getters_do_not_require_auth() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_revoke_certificate_unauthorized_includes_operation() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -4490,10 +4594,13 @@ fn test_revoke_certificate_unauthorized_includes_operation() {
     );
 
     // Instructor tries to revoke certificate — should panic with operation name
-    client.revoke_certificate(
-        &instructor,
-        &cert_id,
-        &String::from_str(&env, "TEST_REASON"),
+    assert_contract_error(
+        client.try_revoke_certificate(
+            &instructor,
+            &cert_id,
+            &String::from_str(&env, "TEST_REASON"),
+        ),
+        Error::Unauthorized,
     );
 }
 
@@ -4537,7 +4644,6 @@ fn test_instructor_earnings_accumulate_and_withdraw() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #40)")]
 fn test_withdraw_earnings_zero_amount_panics() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -4550,7 +4656,10 @@ fn test_withdraw_earnings_zero_amount_panics() {
         "COURSE-EARN-ZERO",
     );
 
-    client.withdraw_earnings(&instructor, &token_id, &0, &None);
+    assert_contract_error(
+        client.try_withdraw_earnings(&instructor, &token_id, &0, &None),
+        Error::InvalidWithdrawal,
+    );
 }
 
 #[test]
@@ -4608,7 +4717,6 @@ fn test_multiple_enrollments_aggregate_earnings() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #40)")]
 fn test_unauthorized_instructor_withdraw_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -4632,7 +4740,10 @@ fn test_unauthorized_instructor_withdraw_fails() {
     );
 
     let impostor = Address::generate(&env);
-    client.withdraw_earnings(&impostor, &token_id, &100, &None);
+    assert_contract_error(
+        client.try_withdraw_earnings(&impostor, &token_id, &100, &None),
+        Error::InvalidWithdrawal,
+    );
 }
 
 #[test]
@@ -4911,7 +5022,6 @@ fn test_withdraw_earnings_destination_auth_is_not_enough() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #40)")]
 fn test_withdraw_earnings_rejects_contract_as_destination() {
     let (env, contract_id, token_id, admin, _s, _t, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -4924,11 +5034,13 @@ fn test_withdraw_earnings_rejects_contract_as_destination() {
         "COURSE-DEST-7",
     );
 
-    client.withdraw_all_earnings(&instructor, &token_id, &Some(contract_id.clone()));
+    assert_contract_error(
+        client.try_withdraw_all_earnings(&instructor, &token_id, &Some(contract_id.clone())),
+        Error::InvalidWithdrawal,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #15)")]
 fn test_registration_limit_enforced() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -4959,15 +5071,18 @@ fn test_registration_limit_enforced() {
         &BytesN::from_array(&env, &[1u8; 32]),
         &soroban_sdk::Vec::new(&env),
     );
-    client.register_course(
-        &instructor,
-        &course_id_3,
-        &1_000_000i128,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &course_id_3,
+            &1_000_000i128,
+            &token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::InstructorCourseLimitReached,
     );
 }
 
@@ -5098,11 +5213,13 @@ fn test_pending_course_limit_is_independent_of_total_limit() {
 }
 
 #[test]
-#[should_panic]
 fn test_update_max_pending_limit_rejects_zero() {
     let (env, contract_id, _, admin, _, _, _) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
-    client.update_max_pending_limit(&admin, &0u32);
+    assert_contract_error(
+        client.try_update_max_pending_limit(&admin, &0u32),
+        Error::InvalidMaxCoursesLimit,
+    );
 }
 
 #[test]
@@ -5558,7 +5675,6 @@ fn test_enroll_at_capacity_succeeds() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_enroll_beyond_capacity_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -5586,7 +5702,10 @@ fn test_enroll_beyond_capacity_rejected() {
 
     let course_id = String::from_str(&env, "COURSE-CAP-FULL");
     client.enroll(&student_a, &course_id, &i128::MAX); // fills the one seat
-    client.enroll(&student_b, &course_id, &i128::MAX); // must panic
+    assert_contract_error(
+        client.try_enroll(&student_b, &course_id, &i128::MAX),
+        Error::CourseNotAvailable,
+    ); // must panic
 }
 
 #[test]
@@ -5665,7 +5784,6 @@ fn test_enroll_unlimited_capacity() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_batch_enroll_respects_capacity() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -5715,11 +5833,13 @@ fn test_batch_enroll_respects_capacity() {
     course_ids.push_back(String::from_str(&env, "COURSE-BATCH-CAP-FULL"));
 
     // batch_enroll validates all courses before enrolling any — must panic
-    client.batch_enroll(&student, &course_ids, &i128::MAX);
+    assert_contract_error(
+        client.try_batch_enroll(&student, &course_ids, &i128::MAX),
+        Error::CourseNotAvailable,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #28)")]
 fn test_batch_enroll_rejects_oversized_batch() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -5750,11 +5870,13 @@ fn test_batch_enroll_rejects_oversized_batch() {
         ));
     }
 
-    client.batch_enroll(&student, &course_ids, &i128::MAX);
+    assert_contract_error(
+        client.try_batch_enroll(&student, &course_ids, &i128::MAX),
+        Error::BatchTooLarge,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #25)")]
 fn test_enroll_total_earned_overflow() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -5781,11 +5903,13 @@ fn test_enroll_total_earned_overflow() {
         env.storage().persistent().set(&course_key, &course);
     });
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student, &course_id, &i128::MAX),
+        Error::ArithmeticOverflow,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #16)")]
 fn test_course_approval_time_lock_premature_panics() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -5806,11 +5930,13 @@ fn test_course_approval_time_lock_premature_panics() {
     );
 
     // Try to approve immediately — should panic
-    client.approve_course(&admin, &course_id);
+    assert_contract_error(
+        client.try_approve_course(&admin, &course_id),
+        Error::GovernanceWindowNotElapsed,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #17)")]
 fn test_approve_active_course_with_unelapsed_review_delay_panics_not_pending() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -5830,11 +5956,13 @@ fn test_approve_active_course_with_unelapsed_review_delay_panics_not_pending() {
 
     // Raise review delay after approval so elapsed < delay; status check must win.
     client.update_min_review_delay(&admin, &100u32);
-    client.approve_course(&admin, &course_id);
+    assert_contract_error(
+        client.try_approve_course(&admin, &course_id),
+        Error::CourseNotPending,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #17)")]
 fn test_approve_rejected_course_with_unelapsed_review_delay_panics_not_pending() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -5855,7 +5983,10 @@ fn test_approve_rejected_course_with_unelapsed_review_delay_panics_not_pending()
     client.reject_course(&admin, &course_id, &String::from_str(&env, "not a fit"));
 
     // Review delay has not elapsed, but course is Rejected — must panic with CourseNotPending (#17).
-    client.approve_course(&admin, &course_id);
+    assert_contract_error(
+        client.try_approve_course(&admin, &course_id),
+        Error::CourseNotPending,
+    );
 }
 
 #[test]
@@ -5890,21 +6021,23 @@ fn test_course_approval_time_lock_success() {
 }
 
 #[test]
-#[should_panic]
 fn test_register_course_invalid_token() {
     let (env, contract_id, _, _, _, _, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
     let random_eoa = Address::generate(&env);
 
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-INVALID-TOKEN"),
-        &500_000_000,
-        &random_eoa,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-INVALID-TOKEN"),
+            &500_000_000,
+            &random_eoa,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::CourseNotAvailable,
     );
 }
 
@@ -5979,7 +6112,6 @@ fn test_get_enrollment_is_permissionless() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #14)")]
 fn test_archive_then_reregister_fails() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6002,15 +6134,18 @@ fn test_archive_then_reregister_fails() {
     assert_eq!(course.status, CourseStatus::Archived);
 
     // Try to register the same course again
-    client.register_course(
-        &instructor,
-        &course_id,
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &course_id,
+            &100_000_000,
+            &token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::CourseIdInCooldown,
     );
 }
 
@@ -6019,7 +6154,6 @@ fn test_archive_then_reregister_fails() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #39)")]
 fn test_concurrent_completion() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6045,11 +6179,14 @@ fn test_concurrent_completion() {
         &Some(evidence_hash(&env, "ev")),
     );
     // Second completion should panic
-    client.mark_completed(
-        &admin,
-        &student,
-        &course_id,
-        &Some(evidence_hash(&env, "ev2")),
+    assert_contract_error(
+        client.try_mark_completed(
+            &admin,
+            &student,
+            &course_id,
+            &Some(evidence_hash(&env, "ev2")),
+        ),
+        Error::EnrollmentStateError,
     );
 }
 
@@ -6058,40 +6195,44 @@ fn test_concurrent_completion() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #12)")]
 fn test_register_course_price_too_low_rejected() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // 50 stroops — clearly a whole-dollar-unit mistake, not real stroops
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-PRICE-LOW"),
-        &50i128,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-PRICE-LOW"),
+            &50i128,
+            &token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::InvalidPrice,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #12)")]
 fn test_register_course_price_too_high_rejected() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // Absurdly large — an extra few zeros beyond any sane course price
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-PRICE-HIGH"),
-        &2_000_000_000_000i128,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-PRICE-HIGH"),
+            &2_000_000_000_000i128,
+            &token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::InvalidPrice,
     );
 }
 
@@ -6277,64 +6418,76 @@ fn test_course_certificate_id_collision_verification() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
 fn test_transfer_admin_rejects_identical_addresses() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // Proposing the exact current admin & secondary admin should panic
-    client.transfer_admin(&admin, &sec_admin, &admin, &sec_admin);
+    assert_contract_error(
+        client.try_transfer_admin(&admin, &sec_admin, &admin, &sec_admin),
+        Error::InvalidAdminConfig,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
 fn test_transfer_admin_rejects_same_new_admin_and_secondary() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     let new_admin = Address::generate(&env);
     // Setting both admin and secondary admin to the same address should panic
-    client.transfer_admin(&admin, &sec_admin, &new_admin, &new_admin);
+    assert_contract_error(
+        client.try_transfer_admin(&admin, &sec_admin, &new_admin, &new_admin),
+        Error::InvalidAdminConfig,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
 fn test_transfer_admin_rejects_treasury_as_new_admin() {
     let (env, contract_id, _token_id, admin, sec_admin, treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     let new_sec = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &treasury, &new_sec);
+    assert_contract_error(
+        client.try_transfer_admin(&admin, &sec_admin, &treasury, &new_sec),
+        Error::InvalidAdminConfig,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
 fn test_transfer_admin_rejects_treasury_as_new_secondary_admin() {
     let (env, contract_id, _token_id, admin, sec_admin, treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     let new_admin = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &new_admin, &treasury);
+    assert_contract_error(
+        client.try_transfer_admin(&admin, &sec_admin, &new_admin, &treasury),
+        Error::InvalidAdminConfig,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
 fn test_transfer_admin_rejects_contract_address_as_new_admin() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     let new_sec = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &contract_id, &new_sec);
+    assert_contract_error(
+        client.try_transfer_admin(&admin, &sec_admin, &contract_id, &new_sec),
+        Error::InvalidAdminConfig,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
 fn test_transfer_admin_rejects_contract_address_as_new_secondary_admin() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     let new_admin = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &new_admin, &contract_id);
+    assert_contract_error(
+        client.try_transfer_admin(&admin, &sec_admin, &new_admin, &contract_id),
+        Error::InvalidAdminConfig,
+    );
 }
 
 #[test]
@@ -6388,7 +6541,6 @@ fn test_certificate_expiry_behavior() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #41)")]
 fn test_issue_certificate_past_expiry_panics() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6414,20 +6566,22 @@ fn test_issue_certificate_past_expiry_panics() {
         l.sequence_number = 100;
     });
 
-    client.issue_certificate(
-        &admin,
-        &student,
-        &course_id,
-        &cert_id,
-        &String::from_str(&env, "Past Expiry Course"),
-        &get_enrollment_ref(&env, &client, &student, "COURSE-PAST-EXP"),
-        &Some(99u32),
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student,
+            &course_id,
+            &cert_id,
+            &String::from_str(&env, "Past Expiry Course"),
+            &get_enrollment_ref(&env, &client, &student, "COURSE-PAST-EXP"),
+            &Some(99u32),
+            &None,
+        ),
+        Error::InvalidCertificateInput,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #41)")]
 fn test_issue_certificate_current_ledger_expiry_panics() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6453,15 +6607,18 @@ fn test_issue_certificate_current_ledger_expiry_panics() {
         l.sequence_number = 100;
     });
 
-    client.issue_certificate(
-        &admin,
-        &student,
-        &course_id,
-        &cert_id,
-        &String::from_str(&env, "Current Expiry Course"),
-        &get_enrollment_ref(&env, &client, &student, "COURSE-CUR-EXP"),
-        &Some(100u32),
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student,
+            &course_id,
+            &cert_id,
+            &String::from_str(&env, "Current Expiry Course"),
+            &get_enrollment_ref(&env, &client, &student, "COURSE-CUR-EXP"),
+            &Some(100u32),
+            &None,
+        ),
+        Error::InvalidCertificateInput,
     );
 }
 
@@ -6515,11 +6672,7 @@ fn test_unfreeze_restores_only_courses_paused_by_freeze() {
     );
     client.pause_course(&admin, &manually_paused_id);
 
-    client.freeze_instructor(
-        &admin,
-        &instructor,
-        &String::from_str(&env, "test reason"),
-    );
+    client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason"));
     assert_eq!(
         client.get_course(&auto_paused_id).unwrap().paused_by,
         PausedBy::InstructorFreeze
@@ -6558,43 +6711,51 @@ fn test_student_blocklist_lifecycle() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #76)")]
 fn test_freeze_instructor_rejects_empty_reason() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.freeze_instructor(&admin, &instructor, &String::from_str(&env, ""));
+    assert_contract_error(
+        client.try_freeze_instructor(&admin, &instructor, &String::from_str(&env, "")),
+        Error::InvalidModerationReason,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #76)")]
 fn test_block_student_rejects_empty_reason() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
     let student = Address::generate(&env);
 
-    client.block_student(&admin, &student, &String::from_str(&env, ""));
+    assert_contract_error(
+        client.try_block_student(&admin, &student, &String::from_str(&env, "")),
+        Error::InvalidModerationReason,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #76)")]
 fn test_freeze_instructor_reason_length_is_bounded() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
     let long_reason = "x".repeat((HamplardContract::MAX_MODERATION_REASON_LEN + 1) as usize);
 
-    client.freeze_instructor(&admin, &instructor, &String::from_str(&env, &long_reason));
+    assert_contract_error(
+        client.try_freeze_instructor(&admin, &instructor, &String::from_str(&env, &long_reason)),
+        Error::InvalidModerationReason,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #76)")]
 fn test_block_student_reason_length_is_bounded() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
     let student = Address::generate(&env);
     let long_reason = "x".repeat((HamplardContract::MAX_MODERATION_REASON_LEN + 1) as usize);
 
-    client.block_student(&admin, &student, &String::from_str(&env, &long_reason));
+    assert_contract_error(
+        client.try_block_student(&admin, &student, &String::from_str(&env, &long_reason)),
+        Error::InvalidModerationReason,
+    );
 }
 
 #[test]
@@ -6616,7 +6777,6 @@ fn test_block_student_event_includes_reason() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #31)")]
 fn test_block_student_already_blocked_panics() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6626,11 +6786,13 @@ fn test_block_student_already_blocked_panics() {
     assert!(client.is_student_blocked(&student));
 
     // Blocking an already-blocked student is a no-op and must panic.
-    client.block_student(&admin, &student, &String::from_str(&env, "test reason"));
+    assert_contract_error(
+        client.try_block_student(&admin, &student, &String::from_str(&env, "test reason")),
+        Error::StudentBlocked,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #31)")]
 fn test_unblock_student_not_blocked_panics() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6639,11 +6801,13 @@ fn test_unblock_student_not_blocked_panics() {
     assert!(!client.is_student_blocked(&student));
 
     // Unblocking a student that was never blocked is a no-op and must panic.
-    client.unblock_student(&admin, &student);
+    assert_contract_error(
+        client.try_unblock_student(&admin, &student),
+        Error::StudentBlocked,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #9)")]
 fn test_freeze_instructor_already_frozen_panics() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6652,11 +6816,13 @@ fn test_freeze_instructor_already_frozen_panics() {
     assert!(client.is_instructor_frozen(&instructor));
 
     // Freezing an already-frozen instructor is a no-op and must panic.
-    client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason"));
+    assert_contract_error(
+        client.try_freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason")),
+        Error::InstructorState,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #9)")]
 fn test_unfreeze_instructor_not_frozen_panics() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6664,11 +6830,13 @@ fn test_unfreeze_instructor_not_frozen_panics() {
     assert!(!client.is_instructor_frozen(&instructor));
 
     // Unfreezing an instructor that was never frozen is a no-op and must panic.
-    client.unfreeze_instructor(&admin, &instructor);
+    assert_contract_error(
+        client.try_unfreeze_instructor(&admin, &instructor),
+        Error::InstructorState,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #31)")]
 fn test_blocked_student_cannot_enroll() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6685,15 +6853,17 @@ fn test_blocked_student_cannot_enroll() {
     );
 
     client.block_student(&admin, &student, &String::from_str(&env, "test reason"));
-    client.enroll(
-        &student,
-        &String::from_str(&env, "BLOCKED-STUDENT-COURSE"),
-        &i128::MAX,
+    assert_contract_error(
+        client.try_enroll(
+            &student,
+            &String::from_str(&env, "BLOCKED-STUDENT-COURSE"),
+            &i128::MAX,
+        ),
+        Error::StudentBlocked,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #8)")]
 fn test_frozen_instructor_cannot_register_course() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6701,21 +6871,23 @@ fn test_frozen_instructor_cannot_register_course() {
     client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason"));
 
     // Register course should panic
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "FROZEN-COURSE"),
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &String::from_str(&env, "FROZEN-COURSE"),
+            &100_000_000,
+            &token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::InstructorFrozen,
     );
 }
 
 // #379 — approve_course must reject a frozen instructor's pending course.
 #[test]
-#[should_panic(expected = "Error(Contract, #8)")]
 fn test_approve_course_frozen_instructor_panics() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6742,7 +6914,10 @@ fn test_approve_course_frozen_instructor_panics() {
     client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason"));
 
     // approve_course must panic with InstructorFrozen (#8).
-    client.approve_course(&admin, &String::from_str(&env, "FROZEN-PENDING-COURSE"));
+    assert_contract_error(
+        client.try_approve_course(&admin, &String::from_str(&env, "FROZEN-PENDING-COURSE")),
+        Error::InstructorFrozen,
+    );
 }
 
 #[test]
@@ -6794,7 +6969,6 @@ fn test_refund_lifecycle() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #45)")]
 fn test_refund_request_outside_window_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6822,7 +6996,10 @@ fn test_refund_request_outside_window_fails() {
         l.sequence_number += 6;
     });
 
-    client.request_refund(&student, &course_id);
+    assert_contract_error(
+        client.try_request_refund(&student, &course_id),
+        Error::RefundError,
+    );
 }
 
 #[test]
@@ -6856,7 +7033,6 @@ fn test_refund_rejection() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #8)")]
 fn test_frozen_instructor_enrollment_blocked() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6878,10 +7054,13 @@ fn test_frozen_instructor_enrollment_blocked() {
     client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason"));
 
     // Attempting to enroll in the frozen instructor's course must fail
-    client.enroll(
-        &student,
-        &String::from_str(&env, "PRE-FREEZE-COURSE"),
-        &i128::MAX,
+    assert_contract_error(
+        client.try_enroll(
+            &student,
+            &String::from_str(&env, "PRE-FREEZE-COURSE"),
+            &i128::MAX,
+        ),
+        Error::InstructorFrozen,
     );
 }
 
@@ -6930,7 +7109,6 @@ fn test_has_completed_distinguishes_absent_enrollment_from_incomplete() {
 /// to it exactly as it does to a first enrollment. Before re_enroll() shared
 /// the enrollment guard chain it silently let a full platform take more money.
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_re_enroll_rejected_when_platform_enrollment_cap_reached() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -6962,13 +7140,15 @@ fn test_re_enroll_rejected_when_platform_enrollment_cap_reached() {
     // kind, and a re-enrollment is an enrollment.
     client.set_platform_enrollment_cap(&admin, &Some(0u32));
 
-    client.re_enroll(&student, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_re_enroll(&student, &course_id, &i128::MAX),
+        Error::CourseNotAvailable,
+    );
 }
 
 /// The prerequisite guard has to be re-evaluated on a re-enrollment: revoking
 /// the prerequisite certificate after the first run must block a new one.
 #[test]
-#[should_panic(expected = "Error(Contract, #26)")]
 fn test_re_enroll_revalidates_prerequisite_certificate() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -7038,7 +7218,10 @@ fn test_re_enroll_revalidates_prerequisite_certificate() {
         &String::from_str(&env, "revoked for the regression test"),
     );
 
-    client.re_enroll(&student, &advanced_id, &i128::MAX);
+    assert_contract_error(
+        client.try_re_enroll(&student, &advanced_id, &i128::MAX),
+        Error::InvalidPrerequisite,
+    );
 }
 
 /// The happy path must keep working: with every guard satisfied, a completed
@@ -7181,7 +7364,6 @@ fn test_enroll_and_re_enroll_return_bool_and_update_counters_once() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #31)")]
 fn test_re_enroll_rejects_admin_address() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -7198,7 +7380,10 @@ fn test_re_enroll_rejects_admin_address() {
     let course_id = String::from_str(&env, "COURSE-REENROLL-ADMIN");
 
     // re_enroll must clear the same admin guard as enroll (#353).
-    client.re_enroll(&admin, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_re_enroll(&admin, &course_id, &i128::MAX),
+        Error::StudentBlocked,
+    );
 }
 
 #[test]
@@ -7527,7 +7712,6 @@ fn test_events_emitted_for_admin_operations() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #39)")]
 fn test_re_enroll_without_prior_enrollment_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -7545,11 +7729,13 @@ fn test_re_enroll_without_prior_enrollment_fails() {
     let course_id = String::from_str(&env, "COURSE-REENROLL-003");
 
     // Student never enrolled at all
-    client.re_enroll(&student, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_re_enroll(&student, &course_id, &i128::MAX),
+        Error::EnrollmentStateError,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #39)")]
 fn test_re_enroll_before_completion_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -7570,7 +7756,10 @@ fn test_re_enroll_before_completion_fails() {
 
     client.enroll(&student, &course_id, &i128::MAX);
     // Not completed — must panic
-    client.re_enroll(&student, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_re_enroll(&student, &course_id, &i128::MAX),
+        Error::EnrollmentStateError,
+    );
 }
 
 #[test]
@@ -8048,17 +8237,18 @@ fn test_get_certificate_is_permissionless() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #44)")]
 fn test_get_certificate_missing_still_fails_without_auth() {
     let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, caller) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     env.mock_auths(&[]);
-    client.get_certificate(&caller, &String::from_str(&env, "MISSING-CERT"));
+    assert_contract_error(
+        client.try_get_certificate(&caller, &String::from_str(&env, "MISSING-CERT")),
+        Error::CertificateError,
+    );
 }
 
 #[test]
-#[should_panic]
 fn test_certificate_student_b_without_enrollment_panics() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -8091,15 +8281,18 @@ fn test_certificate_student_b_without_enrollment_panics() {
     );
 
     // Try to issue certificate using student_b's address — must panic (no enrollment)
-    client.issue_certificate(
-        &admin,
-        &student_b,
-        &String::from_str(&env, "COURSE-SECURE-B"),
-        &cert_id,
-        &String::from_str(&env, "Secure Course"),
-        &String::from_str(&env, "backend-enrollment-student-b"),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student_b,
+            &String::from_str(&env, "COURSE-SECURE-B"),
+            &cert_id,
+            &String::from_str(&env, "Secure Course"),
+            &String::from_str(&env, "backend-enrollment-student-b"),
+            &None,
+            &None,
+        ),
+        Error::EnrollmentNotFound,
     );
 }
 
@@ -8257,7 +8450,15 @@ fn test_get_courses_by_instructor_pagination() {
         "COURSE-INSTR-PAGE-3",
     ];
     for id in ids.iter() {
-        register_and_approve_course(&env, &client, &token_id, &admin, &instructor, id, 100_000_000);
+        register_and_approve_course(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &instructor,
+            id,
+            100_000_000,
+        );
     }
 
     let first = client.get_courses_by_instructor(&instructor, &0u32, &2u32);
@@ -8281,7 +8482,6 @@ fn test_get_courses_by_instructor_pagination() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #39)")]
 fn test_mark_completed_before_min_duration_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -8306,11 +8506,14 @@ fn test_mark_completed_before_min_duration_fails() {
 
     // Only 1 ledger has elapsed since enrollment — far short of the 50
     // required — so this must panic.
-    client.mark_completed(
-        &admin,
-        &student,
-        &course_id,
-        &Some(evidence_hash(&env, "evidence")),
+    assert_contract_error(
+        client.try_mark_completed(
+            &admin,
+            &student,
+            &course_id,
+            &Some(evidence_hash(&env, "evidence")),
+        ),
+        Error::EnrollmentStateError,
     );
 }
 
@@ -8365,13 +8568,17 @@ fn test_update_min_completion_ledgers_accepts_maximum() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #11)")]
 fn test_update_min_completion_ledgers_rejects_extreme_value() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client
-        .update_min_completion_ledgers(&admin, &(HamplardContract::MAX_MIN_COMPLETION_LEDGERS + 1));
+    assert_contract_error(
+        client.try_update_min_completion_ledgers(
+            &admin,
+            &(HamplardContract::MAX_MIN_COMPLETION_LEDGERS + 1),
+        ),
+        Error::InvalidCourseInput,
+    );
 }
 
 #[test]
@@ -8411,7 +8618,6 @@ fn test_mark_completed_default_zero_delay_allows_immediate_completion() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_enroll_rejected_for_just_paused_course() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -8433,7 +8639,10 @@ fn test_enroll_rejected_for_just_paused_course() {
     // Course is paused in the same call frame just before enrollment is
     // attempted — must still be rejected.
     client.pause_course(&admin, &course_id);
-    client.enroll(&student, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student, &course_id, &i128::MAX),
+        Error::CourseNotAvailable,
+    );
 }
 
 // ============================================================
@@ -8443,7 +8652,6 @@ fn test_enroll_rejected_for_just_paused_course() {
 // --- Issue: Empty certificate ID should be rejected ---
 
 #[test]
-#[should_panic(expected = "Error(Contract, #41)")]
 fn test_issue_certificate_empty_id_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -8471,22 +8679,24 @@ fn test_issue_certificate_empty_id_rejected() {
     );
 
     // Empty certificate ID must be rejected
-    client.issue_certificate(
-        &admin,
-        &student,
-        &String::from_str(&env, "COURSE-EMPTY-CERT"),
-        &String::from_str(&env, ""),
-        &String::from_str(&env, "Test Course"),
-        &get_enrollment_ref(&env, &client, &student, "COURSE-EMPTY-CERT"),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student,
+            &String::from_str(&env, "COURSE-EMPTY-CERT"),
+            &String::from_str(&env, ""),
+            &String::from_str(&env, "Test Course"),
+            &get_enrollment_ref(&env, &client, &student, "COURSE-EMPTY-CERT"),
+            &None,
+            &None,
+        ),
+        Error::InvalidCertificateInput,
     );
 }
 
 // --- Issue: Double revocation should be rejected ---
 
 #[test]
-#[should_panic(expected = "Error(Contract, #44)")]
 fn test_revoke_certificate_double_revocation_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -8529,10 +8739,13 @@ fn test_revoke_certificate_double_revocation_rejected() {
     client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, "ISSUED_IN_ERROR"));
 
     // Second revocation — must panic
-    client.revoke_certificate(
-        &admin,
-        &cert_id,
-        &String::from_str(&env, "DOUBLE_REVOKE_ATTEMPT"),
+    assert_contract_error(
+        client.try_revoke_certificate(
+            &admin,
+            &cert_id,
+            &String::from_str(&env, "DOUBLE_REVOKE_ATTEMPT"),
+        ),
+        Error::CertificateError,
     );
 }
 
@@ -8602,7 +8815,6 @@ fn test_revoke_certificate_metadata_unchanged_after_rejected_double_revoke() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #42)")]
 fn test_revoke_certificate_id_cannot_be_reused_to_unrevoke() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -8665,34 +8877,38 @@ fn test_revoke_certificate_id_cannot_be_reused_to_unrevoke() {
         &course_b,
         &Some(evidence_hash(&env, "evidence")),
     );
-    client.issue_certificate(
-        &admin,
-        &student_b,
-        &String::from_str(&env, "COURSE-REUSE-B"),
-        &cert_id,
-        &String::from_str(&env, "Course B"),
-        &get_enrollment_ref(&env, &client, &student_b, "COURSE-REUSE-B"),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student_b,
+            &String::from_str(&env, "COURSE-REUSE-B"),
+            &cert_id,
+            &String::from_str(&env, "Course B"),
+            &get_enrollment_ref(&env, &client, &student_b, "COURSE-REUSE-B"),
+            &None,
+            &None,
+        ),
+        Error::CertificateAlreadyIssued,
     );
 }
 
 // --- Issue: Same-address admin transfer should be rejected ---
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
 fn test_transfer_admin_same_address_rejected() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // Attempt to transfer admin to the exact same pair — must panic
-    client.transfer_admin(&admin, &sec_admin, &admin, &sec_admin);
+    assert_contract_error(
+        client.try_transfer_admin(&admin, &sec_admin, &admin, &sec_admin),
+        Error::InvalidAdminConfig,
+    );
 }
 
 // --- Issue: Enrollment expiry scenarios ---
 
 #[test]
-#[should_panic(expected = "Error(Contract, #39)")]
 fn test_mark_completed_panics_when_enrollment_expired() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -8724,11 +8940,14 @@ fn test_mark_completed_panics_when_enrollment_expired() {
     });
 
     // mark_completed must panic because the enrollment has expired
-    client.mark_completed(
-        &admin,
-        &student,
-        &course_id,
-        &Some(evidence_hash(&env, "late_evidence")),
+    assert_contract_error(
+        client.try_mark_completed(
+            &admin,
+            &student,
+            &course_id,
+            &Some(evidence_hash(&env, "late_evidence")),
+        ),
+        Error::EnrollmentStateError,
     );
 }
 
@@ -9078,7 +9297,6 @@ fn test_expire_enrollment_all_blocked_waitlist_clears_without_promotion() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #64)")]
 fn test_expire_enrollment_before_expiry_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -9098,11 +9316,13 @@ fn test_expire_enrollment_before_expiry_rejected() {
     client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
     client.enroll(&student, &course_id, &i128::MAX);
 
-    client.expire_enrollment(&student, &course_id);
+    assert_contract_error(
+        client.try_expire_enrollment(&student, &course_id),
+        Error::EnrollmentExpiryError,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #38)")]
 fn test_expire_enrollment_cannot_decrement_twice() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -9126,11 +9346,13 @@ fn test_expire_enrollment_cannot_decrement_twice() {
         l.sequence_number += 20;
     });
     client.expire_enrollment(&student, &course_id);
-    client.expire_enrollment(&student, &course_id);
+    assert_contract_error(
+        client.try_expire_enrollment(&student, &course_id),
+        Error::EnrollmentNotFound,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #64)")]
 fn test_expire_enrollment_rejects_completed_enrollment() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -9159,11 +9381,13 @@ fn test_expire_enrollment_rejects_completed_enrollment() {
     env.ledger().with_mut(|l| {
         l.sequence_number += 200;
     });
-    client.expire_enrollment(&student, &course_id);
+    assert_contract_error(
+        client.try_expire_enrollment(&student, &course_id),
+        Error::EnrollmentExpiryError,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #64)")]
 fn test_expire_enrollment_requires_course_expiry() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -9185,7 +9409,10 @@ fn test_expire_enrollment_requires_course_expiry() {
     env.ledger().with_mut(|l| {
         l.sequence_number += 10_000;
     });
-    client.expire_enrollment(&student, &course_id);
+    assert_contract_error(
+        client.try_expire_enrollment(&student, &course_id),
+        Error::EnrollmentExpiryError,
+    );
 }
 
 // ============================================================
@@ -9665,7 +9892,6 @@ fn test_refund_request_at_window_boundary_succeeds() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #45)")]
 fn test_refund_request_one_ledger_past_window_rejected() {
     // A request at elapsed == window + 1 must be rejected.
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
@@ -9695,11 +9921,13 @@ fn test_refund_request_one_ledger_past_window_rejected() {
         l.sequence_number = enrolled_at + 11;
     });
 
-    client.request_refund(&student, &course_id);
+    assert_contract_error(
+        client.try_request_refund(&student, &course_id),
+        Error::RefundError,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #45)")]
 fn test_refund_request_far_past_window_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -9728,7 +9956,10 @@ fn test_refund_request_far_past_window_rejected() {
         l.sequence_number += 1_000;
     });
 
-    client.request_refund(&student, &course_id);
+    assert_contract_error(
+        client.try_request_refund(&student, &course_id),
+        Error::RefundError,
+    );
 }
 
 #[test]
@@ -10486,7 +10717,6 @@ fn test_instructor_can_update_content_hash_on_paused_course() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #10)")]
 fn test_update_content_hash_archived_course_rejected() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -10507,11 +10737,13 @@ fn test_update_content_hash_archived_course_rejected() {
     client.archive_course(&admin, &sec_admin, &course_id, &None);
 
     // Must reject — content updates on archived courses are not allowed
-    client.update_content_hash(&instructor, &course_id, &new_hash);
+    assert_contract_error(
+        client.try_update_content_hash(&instructor, &course_id, &new_hash),
+        Error::ArchivedCourseImmutable,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_update_content_hash_random_caller_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -10531,7 +10763,10 @@ fn test_update_content_hash_random_caller_rejected() {
     let course_id = String::from_str(&env, "COURSE-HASH-UNAUTH");
 
     // Random address — must be rejected
-    client.update_content_hash(&attacker, &course_id, &new_hash);
+    assert_contract_error(
+        client.try_update_content_hash(&attacker, &course_id, &new_hash),
+        Error::Unauthorized,
+    );
 }
 
 #[test]
@@ -10660,7 +10895,6 @@ fn test_admin_operations_succeed_before_expiry() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #3)")]
 fn test_admin_operations_blocked_after_expiry() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -10675,7 +10909,10 @@ fn test_admin_operations_blocked_after_expiry() {
     });
 
     // Admin operations should be blocked after expiry
-    client.update_default_fee(&admin, &30u32);
+    assert_contract_error(
+        client.try_update_default_fee(&admin, &30u32),
+        Error::AdminExpired,
+    );
 }
 
 #[test]
@@ -10785,7 +11022,6 @@ fn test_platform_pause_lifecycle_end_to_end() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #30)")]
 fn test_enroll_blocked_during_platform_pause() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -10804,11 +11040,13 @@ fn test_enroll_blocked_during_platform_pause() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
 
     client.pause_platform(&admin);
-    client.enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX),
+        Error::PlatformPaused,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #30)")]
 fn test_batch_enroll_blocked_during_platform_pause() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -10829,7 +11067,10 @@ fn test_batch_enroll_blocked_during_platform_pause() {
     client.pause_platform(&admin);
 
     let courses = Vec::from_array(&env, [String::from_str(&env, "COURSE-001")]);
-    client.batch_enroll(&student, &courses, &i128::MAX);
+    assert_contract_error(
+        client.try_batch_enroll(&student, &courses, &i128::MAX),
+        Error::PlatformPaused,
+    );
 }
 
 // ============================================================
@@ -10869,7 +11110,6 @@ fn test_enrollment_succeeds_below_platform_cap() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_enrollment_blocked_at_platform_cap() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -10897,7 +11137,10 @@ fn test_enrollment_blocked_at_platform_cap() {
     assert_eq!(client.get_total_active_enrollments(), 1);
 
     // Second enrollment should be rejected
-    client.enroll(&student2, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student2, &String::from_str(&env, "COURSE-001"), &i128::MAX),
+        Error::CourseNotAvailable,
+    );
 }
 
 #[test]
@@ -11100,7 +11343,6 @@ fn test_free_enrollment_completion_and_refund_do_not_decrement_paid_counter() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #10)")]
 fn test_mark_completed_on_archived_course_rejected() {
     let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11138,16 +11380,18 @@ fn test_mark_completed_on_archived_course_rejected() {
         &None,
     );
 
-    client.mark_completed(
-        &admin,
-        &student,
-        &String::from_str(&env, "COURSE-001"),
-        &Some(evidence_hash(&env, "evidence")),
+    assert_contract_error(
+        client.try_mark_completed(
+            &admin,
+            &student,
+            &String::from_str(&env, "COURSE-001"),
+            &Some(evidence_hash(&env, "evidence")),
+        ),
+        Error::ArchivedCourseImmutable,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #10)")]
 fn test_mark_completed_rejects_archived_course_even_with_active_enrollment() {
     let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11182,11 +11426,14 @@ fn test_mark_completed_rejects_archived_course_even_with_active_enrollment() {
         &Some(refund_list),
     );
 
-    client.mark_completed(
-        &admin,
-        &student,
-        &String::from_str(&env, "COURSE-001"),
-        &Some(evidence_hash(&env, "evidence")),
+    assert_contract_error(
+        client.try_mark_completed(
+            &admin,
+            &student,
+            &String::from_str(&env, "COURSE-001"),
+            &Some(evidence_hash(&env, "evidence")),
+        ),
+        Error::ArchivedCourseImmutable,
     );
 }
 
@@ -11270,7 +11517,6 @@ fn test_set_prerequisite_courses_success() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_set_prerequisite_courses_unauthorized() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11298,15 +11544,17 @@ fn test_set_prerequisite_courses_unauthorized() {
     let mut prereqs = soroban_sdk::Vec::new(&env);
     prereqs.push_back(String::from_str(&env, "COURSE-PREREQ-A"));
 
-    client.set_prerequisite_courses(
-        &random,
-        &String::from_str(&env, "COURSE-PREREQ-B"),
-        &prereqs,
+    assert_contract_error(
+        client.try_set_prerequisite_courses(
+            &random,
+            &String::from_str(&env, "COURSE-PREREQ-B"),
+            &prereqs,
+        ),
+        Error::Unauthorized,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #26)")]
 fn test_set_prerequisite_courses_self_reference_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11325,11 +11573,13 @@ fn test_set_prerequisite_courses_self_reference_rejected() {
     let mut prereqs = soroban_sdk::Vec::new(&env);
     prereqs.push_back(course_id.clone());
 
-    client.set_prerequisite_courses(&instructor, &course_id, &prereqs);
+    assert_contract_error(
+        client.try_set_prerequisite_courses(&instructor, &course_id, &prereqs),
+        Error::InvalidPrerequisite,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #26)")]
 fn test_set_prerequisite_courses_nonexistent_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11347,15 +11597,17 @@ fn test_set_prerequisite_courses_nonexistent_rejected() {
     let mut prereqs = soroban_sdk::Vec::new(&env);
     prereqs.push_back(String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
 
-    client.set_prerequisite_courses(
-        &instructor,
-        &String::from_str(&env, "COURSE-PREREQ-B"),
-        &prereqs,
+    assert_contract_error(
+        client.try_set_prerequisite_courses(
+            &instructor,
+            &String::from_str(&env, "COURSE-PREREQ-B"),
+            &prereqs,
+        ),
+        Error::InvalidPrerequisite,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #26)")]
 fn test_enroll_blocked_without_completed_prerequisite() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11390,11 +11642,13 @@ fn test_enroll_blocked_without_completed_prerequisite() {
     client.set_prerequisite_courses(&instructor, &course_b, &prereqs);
 
     // Student never enrolled/completed course A — direct enrollment in B must fail.
-    client.enroll(&student, &course_b, &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student, &course_b, &i128::MAX),
+        Error::InvalidPrerequisite,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #26)")]
 fn test_enroll_blocked_when_prerequisite_completed_but_not_certified() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11437,7 +11691,10 @@ fn test_enroll_blocked_when_prerequisite_completed_but_not_certified() {
         &Some(evidence_hash(&env, "evidence")),
     );
 
-    client.enroll(&student, &course_b, &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student, &course_b, &i128::MAX),
+        Error::InvalidPrerequisite,
+    );
 }
 
 #[test]
@@ -11497,7 +11754,6 @@ fn test_enroll_succeeds_with_completed_and_certified_prerequisite() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #26)")]
 fn test_enroll_blocked_when_prerequisite_certificate_revoked() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11552,7 +11808,10 @@ fn test_enroll_blocked_when_prerequisite_certificate_revoked() {
     client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, "ISSUED_IN_ERROR"));
 
     // The prerequisite's certificate has been revoked — enrollment must still be blocked.
-    client.enroll(&student, &course_b, &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student, &course_b, &i128::MAX),
+        Error::InvalidPrerequisite,
+    );
 }
 
 // ============================================================
@@ -11560,7 +11819,6 @@ fn test_enroll_blocked_when_prerequisite_certificate_revoked() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #42)")]
 fn test_issue_certificate_after_revoke_is_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11620,15 +11878,18 @@ fn test_issue_certificate_after_revoke_is_rejected() {
     // A student cannot cycle through revoke -> reissue to launder a revoked
     // credential; the only way to earn a fresh certificate is a fresh
     // enrollment via `re_enroll`.
-    client.issue_certificate(
-        &admin,
-        &student,
-        &String::from_str(&env, "COURSE-REVOKE-REISSUE"),
-        &String::from_str(&env, "CERT-REPLACEMENT"),
-        &String::from_str(&env, "Course Title"),
-        &get_enrollment_ref(&env, &client, &student, "COURSE-REVOKE-REISSUE"),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student,
+            &String::from_str(&env, "COURSE-REVOKE-REISSUE"),
+            &String::from_str(&env, "CERT-REPLACEMENT"),
+            &String::from_str(&env, "Course Title"),
+            &get_enrollment_ref(&env, &client, &student, "COURSE-REVOKE-REISSUE"),
+            &None,
+            &None,
+        ),
+        Error::CertificateAlreadyIssued,
     );
 }
 
@@ -11729,7 +11990,6 @@ fn test_propose_upgrade_authorized() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_propose_upgrade_unauthorized() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11738,11 +11998,13 @@ fn test_propose_upgrade_unauthorized() {
     let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
 
     // Second signer is not the registered secondary admin.
-    client.propose_upgrade(&admin, &random, &wasm_hash);
+    assert_contract_error(
+        client.try_propose_upgrade(&admin, &random, &wasm_hash),
+        Error::Unauthorized,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #49)")]
 fn test_upgrade_contract_before_timelock_fails() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11751,11 +12013,13 @@ fn test_upgrade_contract_before_timelock_fails() {
     client.propose_upgrade(&admin, &sec_admin, &wasm_hash);
 
     // Timelock has not elapsed yet — must be rejected.
-    client.upgrade_contract(&admin, &sec_admin);
+    assert_contract_error(
+        client.try_upgrade_contract(&admin, &sec_admin),
+        Error::UpgradeError,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_upgrade_contract_unauthorized_fails() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11764,20 +12028,24 @@ fn test_upgrade_contract_unauthorized_fails() {
     let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
     client.propose_upgrade(&admin, &sec_admin, &wasm_hash);
 
-    client.upgrade_contract(&admin, &random);
+    assert_contract_error(
+        client.try_upgrade_contract(&admin, &random),
+        Error::Unauthorized,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #49)")]
 fn test_upgrade_contract_without_proposal_fails() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.upgrade_contract(&admin, &sec_admin);
+    assert_contract_error(
+        client.try_upgrade_contract(&admin, &sec_admin),
+        Error::UpgradeError,
+    );
 }
 
 #[test]
-#[should_panic]
 fn test_upgrade_contract_executes_after_timelock_elapses() {
     // This test proves the authorization + time-lock gate opens correctly:
     // once both admins have proposed and the configured time-lock has
@@ -11798,7 +12066,16 @@ fn test_upgrade_contract_executes_after_timelock_elapses() {
         l.sequence_number += timelock + 1;
     });
 
-    client.upgrade_contract(&admin, &sec_admin);
+    // The failure is a host error (the Wasm hash was never uploaded), not one
+    // of this contract's typed errors: assert it fails, but not with an
+    // authorization or time-lock error.
+    let result = client.try_upgrade_contract(&admin, &sec_admin);
+    assert!(result.is_err());
+    assert_ne!(
+        result.unwrap_err().ok(),
+        Some(soroban_sdk::Error::from(Error::UpgradeError)),
+        "the time-lock gate must already be open"
+    );
 }
 
 #[test]
@@ -11815,7 +12092,6 @@ fn test_cancel_upgrade_authorized() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_cancel_upgrade_unauthorized_fails() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11824,7 +12100,10 @@ fn test_cancel_upgrade_unauthorized_fails() {
     let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
     client.propose_upgrade(&admin, &sec_admin, &wasm_hash);
 
-    client.cancel_upgrade(&admin, &random);
+    assert_contract_error(
+        client.try_cancel_upgrade(&admin, &random),
+        Error::Unauthorized,
+    );
 }
 
 #[test]
@@ -11837,13 +12116,15 @@ fn test_set_upgrade_timelock_authorized() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_set_upgrade_timelock_unauthorized_fails() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     let random = Address::generate(&env);
-    client.set_upgrade_timelock(&admin, &random, &500u32);
+    assert_contract_error(
+        client.try_set_upgrade_timelock(&admin, &random, &500u32),
+        Error::Unauthorized,
+    );
 }
 
 // ============================================================
@@ -11895,7 +12176,6 @@ fn test_issue_141_certificate_course_id_matches_enrollment() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #38)")]
 fn test_issue_141_certificate_requires_enrollment_in_course() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -11913,15 +12193,18 @@ fn test_issue_141_certificate_requires_enrollment_in_course() {
     // The student never enrolled in this course, so no certificate can be
     // issued for it regardless of the enrollment_reference supplied.
     let student = Address::generate(&env);
-    client.issue_certificate(
-        &admin,
-        &student,
-        &String::from_str(&env, "COURSE-NOT-ENROLLED"),
-        &String::from_str(&env, "CERT-NOT-ENROLLED"),
-        &String::from_str(&env, "Course Title"),
-        &String::from_str(&env, "99999"),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student,
+            &String::from_str(&env, "COURSE-NOT-ENROLLED"),
+            &String::from_str(&env, "CERT-NOT-ENROLLED"),
+            &String::from_str(&env, "Course Title"),
+            &String::from_str(&env, "99999"),
+            &None,
+            &None,
+        ),
+        Error::EnrollmentNotFound,
     );
 }
 
@@ -12077,19 +12360,27 @@ fn test_issue_146_student_can_challenge_pending_revocation() {
         CertificateStatus::Disputed
     );
     assert!(!client.verify_certificate(&cert_id));
-    assert_eq!(client.get_course(&course_id).unwrap().certificates_issued, 0);
+    assert_eq!(
+        client.get_course(&course_id).unwrap().certificates_issued,
+        0
+    );
 
     client.resolve_revocation_challenge(&admin, &cert_id, &false);
     let cert = client.get_certificate(&admin, &cert_id);
     assert!(!cert.revoked);
     assert!(cert.revocation_deadline.is_none());
     assert!(client.verify_certificate(&cert_id));
-    assert_eq!(client.get_course(&course_id).unwrap().certificates_issued, 1);
-    assert_eq!(client.get_course(&course_id).unwrap().certificates_revoked, 0);
+    assert_eq!(
+        client.get_course(&course_id).unwrap().certificates_issued,
+        1
+    );
+    assert_eq!(
+        client.get_course(&course_id).unwrap().certificates_revoked,
+        0
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #44)")]
 fn test_issue_146_unauthorized_challenge_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -12127,11 +12418,13 @@ fn test_issue_146_unauthorized_challenge_fails() {
     client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, "TEST"));
 
     // Different student tries to challenge — should fail
-    client.challenge_revocation(&attacker, &cert_id);
+    assert_contract_error(
+        client.try_challenge_revocation(&attacker, &cert_id),
+        Error::CertificateError,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #44)")]
 fn test_issue_146_challenge_without_revocation_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -12166,11 +12459,13 @@ fn test_issue_146_challenge_without_revocation_fails() {
     );
 
     // No revocation — challenge should fail
-    client.challenge_revocation(&student, &cert_id);
+    assert_contract_error(
+        client.try_challenge_revocation(&student, &cert_id),
+        Error::CertificateError,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #44)")]
 fn test_issue_146_late_challenge_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -12214,7 +12509,10 @@ fn test_issue_146_late_challenge_fails() {
     });
 
     // Challenge after deadline — should fail
-    client.challenge_revocation(&student, &cert_id);
+    assert_contract_error(
+        client.try_challenge_revocation(&student, &cert_id),
+        Error::CertificateError,
+    );
 }
 
 #[test]
@@ -12268,7 +12566,6 @@ fn test_issue_146_revocation_becomes_permanent_after_deadline() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #44)")]
 fn test_issue_146_double_revocation_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -12305,7 +12602,10 @@ fn test_issue_146_double_revocation_rejected() {
     client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, "FIRST"));
 
     // Try to revoke again — should fail
-    client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, "SECOND"));
+    assert_contract_error(
+        client.try_revoke_certificate(&admin, &cert_id, &String::from_str(&env, "SECOND")),
+        Error::CertificateError,
+    );
 }
 
 #[test]
@@ -12636,7 +12936,6 @@ fn test_enrollment_rejected_event_emitted_for_archived_course() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #11)")]
 fn test_register_course_rejects_null_byte_in_id() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -12646,20 +12945,22 @@ fn test_register_course_rejects_null_byte_in_id() {
         &env,
         &[b'C', b'O', b'U', b'R', b'S', b'E', b'\0', b'-', b'1'],
     );
-    client.register_course(
-        &instructor,
-        &course_id_with_null,
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &course_id_with_null,
+            &100_000_000,
+            &token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::InvalidCourseInput,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #11)")]
 fn test_register_course_rejects_control_characters_in_id() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -12669,20 +12970,22 @@ fn test_register_course_rejects_control_characters_in_id() {
         &env,
         &[b'C', b'O', b'U', b'R', b'\n', b'S', b'E', b'\t', b'1'],
     );
-    client.register_course(
-        &instructor,
-        &course_id_with_control,
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &course_id_with_control,
+            &100_000_000,
+            &token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::InvalidCourseInput,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #11)")]
 fn test_register_course_rejects_delete_character_in_id() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -12690,15 +12993,18 @@ fn test_register_course_rejects_delete_character_in_id() {
     // Course ID with delete character (0x7F)
     let course_id_with_delete =
         String::from_bytes(&env, &[b'C', b'O', b'U', b'R', b'S', b'E', 0x7F, b'1']);
-    client.register_course(
-        &instructor,
-        &course_id_with_delete,
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &course_id_with_delete,
+            &100_000_000,
+            &token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::InvalidCourseInput,
     );
 }
 
@@ -12753,7 +13059,6 @@ fn test_register_course_accepts_unicode_above_0x7E() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #39)")]
 fn test_mark_completed_twice_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -12786,11 +13091,14 @@ fn test_mark_completed_twice_rejected() {
     assert!(enrollment.completed);
 
     // Second completion - should panic with clear error message
-    client.mark_completed(
-        &admin,
-        &student,
-        &course_id,
-        &Some(evidence_hash(&env, "second_evidence")),
+    assert_contract_error(
+        client.try_mark_completed(
+            &admin,
+            &student,
+            &course_id,
+            &Some(evidence_hash(&env, "second_evidence")),
+        ),
+        Error::EnrollmentStateError,
     );
 }
 
@@ -12839,7 +13147,6 @@ fn test_mark_completed_twice_idempotency_check() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #16)")]
 fn test_approve_course_immediately_after_init_rejected() {
     let env = Env::default();
     env.mock_all_auths();
@@ -12878,7 +13185,10 @@ fn test_approve_course_immediately_after_init_rejected() {
     );
 
     // Try to approve immediately - should panic due to governance window
-    client.approve_course(&admin, &String::from_str(&env, "COURSE-EARLY"));
+    assert_contract_error(
+        client.try_approve_course(&admin, &String::from_str(&env, "COURSE-EARLY")),
+        Error::GovernanceWindowNotElapsed,
+    );
 }
 
 #[test]
@@ -13281,30 +13591,36 @@ fn test_resolve_risk_flags_reads_enrollment_and_token_state() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #5)")]
 fn test_set_risk_fee_config_rejects_negative_threshold() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.set_risk_fee_config(&admin, &500u32, &-1i128, &0u32, &0u32);
+    assert_contract_error(
+        client.try_set_risk_fee_config(&admin, &500u32, &-1i128, &0u32, &0u32),
+        Error::InvalidFeeConfig,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_set_risk_config_enabled_requires_admin() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.set_risk_config_enabled(&instructor, &true);
+    assert_contract_error(
+        client.try_set_risk_config_enabled(&instructor, &true),
+        Error::Unauthorized,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_set_risk_fee_config_requires_admin() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.set_risk_fee_config(&instructor, &500u32, &500_000_000i128, &0u32, &0u32);
+    assert_contract_error(
+        client.try_set_risk_fee_config(&instructor, &500u32, &500_000_000i128, &0u32, &0u32),
+        Error::Unauthorized,
+    );
 }
 
 #[test]
@@ -13357,13 +13673,15 @@ fn test_fee_preview_matches_actual_enroll_deduction() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #12)")]
 fn test_get_effective_fee_for_payment_rejects_negative_amount() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
     let student = Address::generate(&env);
 
-    client.get_effective_fee_for_payment(&student, &token_id, &-1_000_000_000i128);
+    assert_contract_error(
+        client.try_get_effective_fee_for_payment(&student, &token_id, &-1_000_000_000i128),
+        Error::InvalidPrice,
+    );
 }
 
 fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> std::string::String {
@@ -13635,7 +13953,6 @@ fn test_get_certificate_allows_student_instructor_and_admin() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #8)")]
 fn test_frozen_instructor_cannot_set_enrollment_expiry() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -13651,10 +13968,13 @@ fn test_frozen_instructor_cannot_set_enrollment_expiry() {
     );
     client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason"));
 
-    client.set_enrollment_expiry(
-        &instructor,
-        &String::from_str(&env, "COURSE-FROZEN-EXPIRY"),
-        &Some(100u32),
+    assert_contract_error(
+        client.try_set_enrollment_expiry(
+            &instructor,
+            &String::from_str(&env, "COURSE-FROZEN-EXPIRY"),
+            &Some(100u32),
+        ),
+        Error::InstructorFrozen,
     );
 }
 
@@ -13682,7 +14002,6 @@ fn test_admin_can_set_enrollment_expiry_for_frozen_instructor() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #8)")]
 fn test_frozen_instructor_cannot_update_content_hash() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -13698,10 +14017,13 @@ fn test_frozen_instructor_cannot_update_content_hash() {
     );
     client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason"));
 
-    client.update_content_hash(
-        &instructor,
-        &String::from_str(&env, "COURSE-FROZEN-HASH"),
-        &BytesN::from_array(&env, &[7u8; 32]),
+    assert_contract_error(
+        client.try_update_content_hash(
+            &instructor,
+            &String::from_str(&env, "COURSE-FROZEN-HASH"),
+            &BytesN::from_array(&env, &[7u8; 32]),
+        ),
+        Error::InstructorFrozen,
     );
 }
 
@@ -13730,7 +14052,6 @@ fn test_admin_can_update_content_hash_for_frozen_instructor() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #8)")]
 fn test_frozen_instructor_cannot_set_prerequisite_courses() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -13746,15 +14067,17 @@ fn test_frozen_instructor_cannot_set_prerequisite_courses() {
     );
     client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason"));
 
-    client.set_prerequisite_courses(
-        &instructor,
-        &String::from_str(&env, "COURSE-FROZEN-PREREQ"),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_set_prerequisite_courses(
+            &instructor,
+            &String::from_str(&env, "COURSE-FROZEN-PREREQ"),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::InstructorFrozen,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #8)")]
 fn test_frozen_instructor_cannot_unpause_course() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -13771,14 +14094,16 @@ fn test_frozen_instructor_cannot_unpause_course() {
     // freeze_instructor() auto-pauses the instructor's Active courses.
     client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason"));
 
-    client.unpause_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-FROZEN-UNPAUSE"),
+    assert_contract_error(
+        client.try_unpause_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-FROZEN-UNPAUSE"),
+        ),
+        Error::InstructorFrozen,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #8)")]
 fn test_frozen_instructor_cannot_pause_course() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -13794,7 +14119,10 @@ fn test_frozen_instructor_cannot_pause_course() {
     );
     client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason"));
 
-    client.pause_course(&instructor, &String::from_str(&env, "COURSE-FROZEN-PAUSE"));
+    assert_contract_error(
+        client.try_pause_course(&instructor, &String::from_str(&env, "COURSE-FROZEN-PAUSE")),
+        Error::InstructorFrozen,
+    );
 }
 
 #[test]
@@ -13829,7 +14157,6 @@ fn test_admin_can_pause_and_unpause_frozen_instructor_course() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_instructor_cannot_unpause_admin_paused_course() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -13850,7 +14177,10 @@ fn test_instructor_cannot_unpause_admin_paused_course() {
         PausedBy::Admin
     );
 
-    client.unpause_course(&instructor, &course_id);
+    assert_contract_error(
+        client.try_unpause_course(&instructor, &course_id),
+        Error::Unauthorized,
+    );
 }
 
 #[test]
@@ -13935,43 +14265,46 @@ fn test_admin_can_unpause_instructor_paused_course() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #11)")]
 fn test_register_course_rejects_empty_course_id() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, ""),
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &String::from_str(&env, ""),
+            &100_000_000,
+            &token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::InvalidCourseInput,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #11)")]
 fn test_register_course_rejects_zero_max_capacity() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-ZERO-CAP"),
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &Some(0u32),
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-ZERO-CAP"),
+            &100_000_000,
+            &token_id,
+            &0u32,
+            &Some(0u32),
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::InvalidCourseInput,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #11)")]
 fn test_update_course_rejects_zero_max_capacity() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -13986,17 +14319,19 @@ fn test_update_course_rejects_zero_max_capacity() {
         100_000_000,
     );
 
-    client.update_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-UPDATE-ZERO-CAP"),
-        &None,
-        &Some(Some(0u32)),
-        &None,
+    assert_contract_error(
+        client.try_update_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-UPDATE-ZERO-CAP"),
+            &None,
+            &Some(Some(0u32)),
+            &None,
+        ),
+        Error::InvalidCourseInput,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #11)")]
 fn test_update_course_rejects_max_capacity_below_total_enrollments() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -14022,7 +14357,10 @@ fn test_update_course_rejects_max_capacity_below_total_enrollments() {
     client.enroll(&student_b, &course_id, &i128::MAX);
 
     // total_enrollments == 2 in Lifetime mode; setting max_capacity to Some(1) must panic.
-    client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
+    assert_contract_error(
+        client.try_update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None),
+        Error::InvalidCourseInput,
+    );
 }
 
 #[test]
@@ -14056,7 +14394,6 @@ fn test_update_course_allows_max_capacity_equal_to_current_enrollments() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #11)")]
 fn test_update_course_rejects_max_capacity_below_active_enrollments_in_concurrent_mode() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -14090,7 +14427,10 @@ fn test_update_course_rejects_max_capacity_below_active_enrollments_in_concurren
     client.enroll(&student_b, &course_id, &i128::MAX);
 
     // active_enrollments == 2 in Concurrent mode; setting max_capacity to Some(1) must panic.
-    client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
+    assert_contract_error(
+        client.try_update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None),
+        Error::InvalidCourseInput,
+    );
 }
 
 #[test]
@@ -14249,7 +14589,6 @@ fn test_update_course_noop_returns_same_version() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_update_course_rejects_unauthorized_caller() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -14265,17 +14604,19 @@ fn test_update_course_rejects_unauthorized_caller() {
     );
 
     let stranger = Address::generate(&env);
-    client.update_course(
-        &stranger,
-        &String::from_str(&env, "COURSE-UPDATE-AUTH"),
-        &Some(200_000_000i128),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_update_course(
+            &stranger,
+            &String::from_str(&env, "COURSE-UPDATE-AUTH"),
+            &Some(200_000_000i128),
+            &None,
+            &None,
+        ),
+        Error::Unauthorized,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #10)")]
 fn test_update_course_rejects_archived_course() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -14293,17 +14634,19 @@ fn test_update_course_rejects_archived_course() {
     client.pause_course(&admin, &course_id);
     client.archive_course(&admin, &sec_admin, &course_id, &None);
 
-    client.update_course(
-        &instructor,
-        &course_id,
-        &Some(200_000_000i128),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_update_course(
+            &instructor,
+            &course_id,
+            &Some(200_000_000i128),
+            &None,
+            &None,
+        ),
+        Error::ArchivedCourseImmutable,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #20)")]
 fn test_update_course_rejects_rejected_course() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -14322,11 +14665,19 @@ fn test_update_course_rejects_rejected_course() {
     client.reject_course(&admin, &course_id, &String::from_str(&env, "policy"));
 
     // Rejected courses must not have their price changed or version bumped (#386).
-    client.update_course(&instructor, &course_id, &Some(200_000_000i128), &None, &None);
+    assert_contract_error(
+        client.try_update_course(
+            &instructor,
+            &course_id,
+            &Some(200_000_000i128),
+            &None,
+            &None,
+        ),
+        Error::CourseNotActive,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #8)")]
 fn test_update_course_rejects_frozen_instructor() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -14342,17 +14693,19 @@ fn test_update_course_rejects_frozen_instructor() {
     );
     client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "reason"));
 
-    client.update_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-UPDATE-FROZEN"),
-        &Some(200_000_000i128),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_update_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-UPDATE-FROZEN"),
+            &Some(200_000_000i128),
+            &None,
+            &None,
+        ),
+        Error::InstructorFrozen,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #12)")]
 fn test_update_course_rejects_negative_price() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -14367,17 +14720,19 @@ fn test_update_course_rejects_negative_price() {
         100_000_000,
     );
 
-    client.update_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-UPDATE-NEGATIVE"),
-        &Some(-1i128),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_update_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-UPDATE-NEGATIVE"),
+            &Some(-1i128),
+            &None,
+            &None,
+        ),
+        Error::InvalidPrice,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #12)")]
 fn test_update_course_rejects_price_below_minimum() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -14392,17 +14747,19 @@ fn test_update_course_rejects_price_below_minimum() {
         100_000_000,
     );
 
-    client.update_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-UPDATE-LOW-PRICE"),
-        &Some(HamplardContract::MIN_COURSE_PRICE_STROOPS - 1),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_update_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-UPDATE-LOW-PRICE"),
+            &Some(HamplardContract::MIN_COURSE_PRICE_STROOPS - 1),
+            &None,
+            &None,
+        ),
+        Error::InvalidPrice,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #12)")]
 fn test_update_course_rejects_price_above_maximum() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -14417,12 +14774,15 @@ fn test_update_course_rejects_price_above_maximum() {
         100_000_000,
     );
 
-    client.update_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-UPDATE-HIGH-PRICE"),
-        &Some(HamplardContract::MAX_COURSE_PRICE_STROOPS + 1),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_update_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-UPDATE-HIGH-PRICE"),
+            &Some(HamplardContract::MAX_COURSE_PRICE_STROOPS + 1),
+            &None,
+            &None,
+        ),
+        Error::InvalidPrice,
     );
 }
 
@@ -14801,12 +15161,8 @@ fn test_bulk_revoke_only_affects_target_course() {
         "CERT-BULK-OTHER",
     );
 
-    let (revoked_count, next_offset) = client.bulk_revoke_course_certificates(
-        &admin,
-        &target_course_id,
-        &0u32,
-        &50u32,
-    );
+    let (revoked_count, next_offset) =
+        client.bulk_revoke_course_certificates(&admin, &target_course_id, &0u32, &50u32);
     assert_eq!(revoked_count, 2);
     assert_eq!(next_offset, 2);
 
@@ -14994,7 +15350,6 @@ fn test_bulk_revoked_certificate_can_still_be_challenged_and_re_revoked() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_bulk_revoke_unauthorized_caller_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -15022,32 +15377,34 @@ fn test_bulk_revoke_unauthorized_caller_rejected() {
 
     // The instructor owns the course but must not be able to revoke its
     // certificates — bulk revocation is an admin-only power.
-    client
-        .bulk_revoke_course_certificates(
+    assert_contract_error(
+        client.try_bulk_revoke_course_certificates(
             &instructor,
             &String::from_str(&env, "COURSE-BULK-AUTH"),
             &0u32,
             &50u32,
-        );
+        ),
+        Error::Unauthorized,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #7)")]
 fn test_bulk_revoke_unknown_course_rejected() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client
-        .bulk_revoke_course_certificates(
+    assert_contract_error(
+        client.try_bulk_revoke_course_certificates(
             &admin,
             &String::from_str(&env, "COURSE-DOES-NOT-EXIST"),
             &0u32,
             &50u32,
-        );
+        ),
+        Error::CourseNotFound,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #44)")]
 fn test_bulk_revoke_course_without_certificates_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -15062,16 +15419,18 @@ fn test_bulk_revoke_course_without_certificates_rejected() {
         100_000_000,
     );
 
-    client.bulk_revoke_course_certificates(
-        &admin,
-        &String::from_str(&env, "COURSE-BULK-EMPTY"),
-        &0u32,
-        &50u32,
+    assert_contract_error(
+        client.try_bulk_revoke_course_certificates(
+            &admin,
+            &String::from_str(&env, "COURSE-BULK-EMPTY"),
+            &0u32,
+            &50u32,
+        ),
+        Error::CertificateError,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #44)")]
 fn test_bulk_revoke_zero_limit_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -15097,11 +15456,14 @@ fn test_bulk_revoke_zero_limit_rejected() {
         "CERT-BULK-ZERO-LIMIT",
     );
 
-    client.bulk_revoke_course_certificates(
-        &admin,
-        &String::from_str(&env, "COURSE-BULK-ZERO-LIMIT"),
-        &0u32,
-        &0u32,
+    assert_contract_error(
+        client.try_bulk_revoke_course_certificates(
+            &admin,
+            &String::from_str(&env, "COURSE-BULK-ZERO-LIMIT"),
+            &0u32,
+            &0u32,
+        ),
+        Error::CertificateError,
     );
 }
 
@@ -15270,30 +15632,34 @@ fn test_get_certificates_by_student_paginated_and_includes_revoked() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #40)")]
 fn test_withdraw_tokens_rejects_zero_amount() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
-    client.withdraw_tokens(
-        &admin,
-        &sec_admin,
-        &token_id,
-        &0i128,
-        &Address::generate(&env),
+    assert_contract_error(
+        client.try_withdraw_tokens(
+            &admin,
+            &sec_admin,
+            &token_id,
+            &0i128,
+            &Address::generate(&env),
+        ),
+        Error::InvalidWithdrawal,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #40)")]
 fn test_withdraw_tokens_rejects_negative_amount() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
-    client.withdraw_tokens(
-        &admin,
-        &sec_admin,
-        &token_id,
-        &-1i128,
-        &Address::generate(&env),
+    assert_contract_error(
+        client.try_withdraw_tokens(
+            &admin,
+            &sec_admin,
+            &token_id,
+            &-1i128,
+            &Address::generate(&env),
+        ),
+        Error::InvalidWithdrawal,
     );
 }
 
@@ -15322,12 +15688,14 @@ fn test_withdraw_tokens_accepts_positive_amount() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #5)")]
 fn test_update_default_fee_rejects_same_value() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
     // Platform was initialised with 20% — calling with 20 again must panic.
-    client.update_default_fee(&admin, &20u32);
+    assert_contract_error(
+        client.try_update_default_fee(&admin, &20u32),
+        Error::InvalidFeeConfig,
+    );
 }
 
 #[test]
@@ -15343,7 +15711,6 @@ fn test_update_default_fee_accepts_different_value() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
 fn test_transfer_admin_cooldown_blocks_rapid_rotation() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -15353,7 +15720,10 @@ fn test_transfer_admin_cooldown_blocks_rapid_rotation() {
     // Immediate second call — cooldown not elapsed; must panic.
     let a2 = Address::generate(&env);
     let s2 = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &a2, &s2);
+    assert_contract_error(
+        client.try_transfer_admin(&admin, &sec_admin, &a2, &s2),
+        Error::InvalidAdminConfig,
+    );
 }
 
 #[test]
@@ -15421,20 +15791,22 @@ fn test_paused_course_can_be_unpaused_by_instructor() {
 // =============================================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #11)")]
 fn test_register_course_rejects_zero_content_hash() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-ZERO-HASH"),
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[0u8; 32]),
-        &soroban_sdk::Vec::new(&env),
+    assert_contract_error(
+        client.try_register_course(
+            &instructor,
+            &String::from_str(&env, "COURSE-ZERO-HASH"),
+            &100_000_000,
+            &token_id,
+            &0u32,
+            &None,
+            &BytesN::from_array(&env, &[0u8; 32]),
+            &soroban_sdk::Vec::new(&env),
+        ),
+        Error::InvalidCourseInput,
     );
 }
 
@@ -15479,7 +15851,6 @@ fn test_withdraw_tokens_requires_both_admins() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_withdraw_tokens_rejects_single_admin() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -15487,7 +15858,10 @@ fn test_withdraw_tokens_rejects_single_admin() {
     let destination = Address::generate(&env);
     let other = Address::generate(&env);
     // Second signer is not the secondary admin — must panic.
-    client.withdraw_tokens(&admin, &other, &token_id, &500_000_000, &destination);
+    assert_contract_error(
+        client.try_withdraw_tokens(&admin, &other, &token_id, &500_000_000, &destination),
+        Error::Unauthorized,
+    );
 }
 
 // =============================================================================
@@ -16025,7 +16399,9 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey::InstructorCourseCountPersistent(
+                instructor.clone(),
+            ))
     });
     let instructor_index_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
@@ -16059,14 +16435,15 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     );
 
     // get_courses_by_instructor() must extend the instructor index TTLs.
-    let instructor_courses =
-        client.get_courses_by_instructor(&instructor, &0u32, &u32::MAX);
+    let instructor_courses = client.get_courses_by_instructor(&instructor, &0u32, &u32::MAX);
     assert_eq!(instructor_courses.len(), 1);
     assert_eq!(instructor_courses.get(0).unwrap(), course_id);
     let instructor_count_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey::InstructorCourseCountPersistent(
+                instructor.clone(),
+            ))
     });
     let instructor_index_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
@@ -16296,27 +16673,30 @@ fn test_set_arbitration_fee_config_emits_event() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #5)")]
 fn test_set_arbitration_fee_config_rejects_negative_fee() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.set_arbitration_fee_config(&admin, &token_id, &-1i128);
+    assert_contract_error(
+        client.try_set_arbitration_fee_config(&admin, &token_id, &-1i128),
+        Error::InvalidFeeConfig,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_set_arbitration_fee_config_requires_admin() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.set_arbitration_fee_config(&instructor, &token_id, &1_000_000i128);
+    assert_contract_error(
+        client.try_set_arbitration_fee_config(&instructor, &token_id, &1_000_000i128),
+        Error::Unauthorized,
+    );
 }
 
 /// Escalating before any fee is configured must fail loudly instead of opening
 /// a free arbitration case.
 #[test]
-#[should_panic(expected = "Error(Contract, #47)")]
 fn test_escalate_without_configured_fee_panics() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -16336,12 +16716,14 @@ fn test_escalate_without_configured_fee_panics() {
     client.enroll(&student, &course_id, &i128::MAX);
 
     // Default config is fee_per_case == 0, so this must panic.
-    client.escalate_to_arbitration(&student, &course_id);
+    assert_contract_error(
+        client.try_escalate_to_arbitration(&student, &course_id),
+        Error::ArbitrationError,
+    );
 }
 
 /// A zero fee configured explicitly is treated the same as no config at all.
 #[test]
-#[should_panic(expected = "Error(Contract, #47)")]
 fn test_escalate_with_zero_fee_panics() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -16361,18 +16743,24 @@ fn test_escalate_with_zero_fee_panics() {
     let course_id = String::from_str(&env, "COURSE-ARB-ZEROFEE");
     client.enroll(&student, &course_id, &i128::MAX);
 
-    client.escalate_to_arbitration(&student, &course_id);
+    assert_contract_error(
+        client.try_escalate_to_arbitration(&student, &course_id),
+        Error::ArbitrationError,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #7)")]
 fn test_escalate_unknown_course_panics() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
     client.set_arbitration_fee_config(&admin, &token_id, &1_000_000i128);
 
     let caller = Address::generate(&env);
-    client.escalate_to_arbitration(&caller, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+    assert_contract_error(
+        client
+            .try_escalate_to_arbitration(&caller, &String::from_str(&env, "COURSE-DOES-NOT-EXIST")),
+        Error::CourseNotFound,
+    );
 }
 
 /// The fee is really escrowed: the caller is debited and the contract holds the
@@ -16514,10 +16902,7 @@ fn test_escalation_creates_retrievable_arbitration_case() {
         DisputeStatus::Open,
         "newly created case must be Open"
     );
-    assert_ne!(
-        case.case_id, course_id,
-        "case ID must not be the course ID"
-    );
+    assert_ne!(case.case_id, course_id, "case ID must not be the course ID");
 
     let another_student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&another_student, &100_000_000_000);
@@ -16577,12 +16962,13 @@ fn test_arbitration_allowed_on_archived_course() {
 
     client.escalate_to_arbitration(&instructor, &course_id);
 
-    assert!(client.get_arbitration_case(&instructor, &course_id).is_some());
+    assert!(client
+        .get_arbitration_case(&instructor, &course_id)
+        .is_some());
 }
 
 /// #257 — a second escalation for the same (student, course_id) must be rejected.
 #[test]
-#[should_panic(expected = "Error(Contract, #47)")]
 fn test_duplicate_escalation_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -16602,7 +16988,10 @@ fn test_duplicate_escalation_rejected() {
     client.escalate_to_arbitration(&student, &course_id);
 
     // Second escalation for the same dispute must panic.
-    client.escalate_to_arbitration(&student, &course_id);
+    assert_contract_error(
+        client.try_escalate_to_arbitration(&student, &course_id),
+        Error::ArbitrationError,
+    );
 }
 
 /// #256 — resolve_arbitration() with for_student=true must refund the fee to the caller.
@@ -16888,13 +17277,7 @@ fn test_withdraw_tokens_preserves_refund_reserve() {
 
     let destination = Address::generate(&env);
     assert!(client
-        .try_withdraw_tokens(
-            &admin,
-            &sec_admin,
-            &token_id,
-            &(surplus + 1),
-            &destination,
-        )
+        .try_withdraw_tokens(&admin, &sec_admin, &token_id, &(surplus + 1), &destination,)
         .is_err());
 
     client.withdraw_tokens(&admin, &sec_admin, &token_id, &surplus, &destination);
@@ -16911,7 +17294,6 @@ fn test_withdraw_tokens_preserves_refund_reserve() {
 /// #464 — escalate_to_arbitration() must reject a caller who is neither
 /// enrolled in the course (current or historical) nor its instructor.
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_escalation_rejects_unrelated_caller() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -16933,7 +17315,10 @@ fn test_escalation_rejects_unrelated_caller() {
     let outsider = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&outsider, &100_000_000_000);
 
-    client.escalate_to_arbitration(&outsider, &course_id);
+    assert_contract_error(
+        client.try_escalate_to_arbitration(&outsider, &course_id),
+        Error::Unauthorized,
+    );
 }
 
 /// #464 — the course instructor may escalate_to_arbitration() without being enrolled.
@@ -17258,7 +17643,6 @@ fn test_claim_refund_after_deadline_succeeds() {
     assert_eq!(course.total_enrollments, 0);
     assert_eq!(course.refund_count, 1);
     assert_eq!(course.total_refunded, 1_000_000_000);
-
 }
 
 #[test]
@@ -17283,7 +17667,11 @@ fn test_blocked_student_cannot_claim_refund() {
     client.request_refund(&student, &course_id);
     fund_refund_reserve_for_test(&env, &client, &token_id, 200_000_000);
     let balance_before_claim = token::Client::new(&env, &token_id).balance(&student);
-    client.block_student(&admin, &student, &String::from_str(&env, "policy violation"));
+    client.block_student(
+        &admin,
+        &student,
+        &String::from_str(&env, "policy violation"),
+    );
     env.ledger().with_mut(|ledger| ledger.sequence_number += 11);
 
     assert!(client.try_claim_refund(&student, &course_id).is_err());
@@ -17294,7 +17682,10 @@ fn test_blocked_student_cannot_claim_refund() {
     );
     assert_eq!(client.get_refund_reserve(&token_id), 200_000_000);
     assert_eq!(
-        client.get_refund_request(&student, &course_id).unwrap().status,
+        client
+            .get_refund_request(&student, &course_id)
+            .unwrap()
+            .status,
         RefundStatus::Pending
     );
 }
@@ -17302,7 +17693,6 @@ fn test_blocked_student_cannot_claim_refund() {
 /// Before the deadline elapses the student cannot self-approve — the admin
 /// still has its window to act.
 #[test]
-#[should_panic(expected = "Error(Contract, #71)")]
 fn test_claim_refund_before_deadline_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -17331,13 +17721,15 @@ fn test_claim_refund_before_deadline_rejected() {
         l.sequence_number += 5;
     });
 
-    client.claim_refund(&student, &course_id);
+    assert_contract_error(
+        client.try_claim_refund(&student, &course_id),
+        Error::RefundDeadlineNotElapsed,
+    );
 }
 
 /// A request the admin already resolved cannot be claimed again — not by
 /// the student, not even past the deadline.
 #[test]
-#[should_panic(expected = "Error(Contract, #70)")]
 fn test_claim_refund_on_already_resolved_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -17369,26 +17761,33 @@ fn test_claim_refund_on_already_resolved_rejected() {
     env.ledger().with_mut(|l| {
         l.sequence_number += 100;
     });
-    client.claim_refund(&student, &course_id);
+    assert_contract_error(
+        client.try_claim_refund(&student, &course_id),
+        Error::RefundRequestNotPending,
+    );
 }
 
 /// The deadline parameter is admin-configurable within bounds. Values
 /// below the minimum are rejected.
 #[test]
-#[should_panic(expected = "Error(Contract, #65)")]
 fn test_set_refund_processing_deadline_below_min_rejected() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
-    client.set_refund_processing_deadline(&admin, &9u32);
+    assert_contract_error(
+        client.try_set_refund_processing_deadline(&admin, &9u32),
+        Error::InvalidRefundDeadline,
+    );
 }
 
 /// Values above the maximum are rejected.
 #[test]
-#[should_panic(expected = "Error(Contract, #65)")]
 fn test_set_refund_processing_deadline_above_max_rejected() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
-    client.set_refund_processing_deadline(&admin, &1_000_001u32);
+    assert_contract_error(
+        client.try_set_refund_processing_deadline(&admin, &1_000_001u32),
+        Error::InvalidRefundDeadline,
+    );
 }
 
 /// When the admin has not configured a deadline, the default applies and
@@ -17401,7 +17800,6 @@ fn test_refund_processing_deadline_defaults_when_unset() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_re_enroll_rejects_before_enrollment_start_ledger() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -17433,7 +17831,10 @@ fn test_re_enroll_rejects_before_enrollment_start_ledger() {
     client.set_enrollment_start_ledger(&instructor, &course_id, &Some(enrollment_start));
 
     // Must panic exactly like enroll()
-    client.re_enroll(&student, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_re_enroll(&student, &course_id, &i128::MAX),
+        Error::CourseNotAvailable,
+    );
 }
 
 #[test]
@@ -17579,7 +17980,6 @@ fn test_risk_defaults_and_overflow_match_fee_deduction() {
 // =============================================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #40)")]
 fn test_withdraw_tokens_cannot_drain_unwithdrawn_instructor_earnings() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -17614,7 +18014,10 @@ fn test_withdraw_tokens_cannot_drain_unwithdrawn_instructor_earnings() {
 
     let destination = Address::generate(&env);
     // Even withdrawing 1 stroop must fail because available surplus is 0
-    client.withdraw_tokens(&admin, &sec_admin, &token_id, &1i128, &destination);
+    assert_contract_error(
+        client.try_withdraw_tokens(&admin, &sec_admin, &token_id, &1i128, &destination),
+        Error::InvalidWithdrawal,
+    );
 }
 
 #[test]
@@ -17765,7 +18168,6 @@ fn test_withdraw_earnings_decrements_liability_total_once() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #40)")]
 fn test_withdraw_tokens_cannot_drain_arbitration_fee_liabilities() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -17794,7 +18196,10 @@ fn test_withdraw_tokens_cannot_drain_arbitration_fee_liabilities() {
 
     // Admin attempts to sweep tokens including arbitration fee -> must panic
     let destination = Address::generate(&env);
-    client.withdraw_tokens(&admin, &sec_admin, &token_id, &fee_per_case, &destination);
+    assert_contract_error(
+        client.try_withdraw_tokens(&admin, &sec_admin, &token_id, &fee_per_case, &destination),
+        Error::InvalidWithdrawal,
+    );
 }
 
 #[test]
@@ -17939,7 +18344,6 @@ fn test_update_default_fee_emits_fee_updated_event() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #35)")]
 fn test_enroll_emits_enrollment_failed_event_when_already_enrolled() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -17961,11 +18365,13 @@ fn test_enroll_emits_enrollment_failed_event_when_already_enrolled() {
     client.enroll(&student, &course_id, &i128::MAX);
 
     // Second enrollment attempt must panic and emit EnrollmentFailed
-    client.enroll(&student, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student, &course_id, &i128::MAX),
+        Error::AlreadyEnrolled,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #31)")]
 fn test_enroll_emits_enrollment_failed_event_when_student_blocked() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -17988,7 +18394,10 @@ fn test_enroll_emits_enrollment_failed_event_when_student_blocked() {
     client.block_student(&admin, &student, &String::from_str(&env, "reason"));
 
     // Enrollment must panic and emit EnrollmentFailed
-    client.enroll(&student, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student, &course_id, &i128::MAX),
+        Error::StudentBlocked,
+    );
 }
 
 // ============================================================
@@ -18014,6 +18423,32 @@ fn set_co_instructor_split(
         &addresses,
         &shares,
     );
+}
+
+/// Like `set_co_instructor_split`, but returns the `try_` result so callers can
+/// assert on the typed error.
+fn try_set_co_instructor_split(
+    env: &Env,
+    client: &HamplardContractClient,
+    caller: &Address,
+    course_id: &str,
+    split: &[(Address, u32)],
+) -> Result<
+    Result<(), soroban_sdk::ConversionError>,
+    Result<soroban_sdk::Error, soroban_sdk::InvokeError>,
+> {
+    let mut addresses = soroban_sdk::Vec::new(env);
+    let mut shares = soroban_sdk::Vec::new(env);
+    for (address, share_bps) in split {
+        addresses.push_back(address.clone());
+        shares.push_back(*share_bps);
+    }
+    client.try_set_co_instructors(
+        caller,
+        &String::from_str(env, course_id),
+        &addresses,
+        &shares,
+    )
 }
 
 #[test]
@@ -18183,7 +18618,6 @@ fn test_admin_can_set_co_instructors() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn test_set_co_instructors_rejects_unauthorized_caller() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18200,17 +18634,19 @@ fn test_set_co_instructors_rejects_unauthorized_caller() {
 
     let attacker = Address::generate(&env);
     let co_instructor = Address::generate(&env);
-    set_co_instructor_split(
-        &env,
-        &client,
-        &attacker,
-        "COURSE-CO-UNAUTH",
-        &[(co_instructor, 1_000)],
+    assert_contract_error(
+        try_set_co_instructor_split(
+            &env,
+            &client,
+            &attacker,
+            "COURSE-CO-UNAUTH",
+            &[(co_instructor, 1_000)],
+        ),
+        Error::Unauthorized,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #11)")]
 fn test_set_co_instructors_rejects_length_mismatch() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18231,16 +18667,18 @@ fn test_set_co_instructors_rejects_length_mismatch() {
     let mut shares = soroban_sdk::Vec::new(&env);
     shares.push_back(2_000u32);
 
-    client.set_co_instructors(
-        &instructor,
-        &String::from_str(&env, "COURSE-CO-LENGTH"),
-        &addresses,
-        &shares,
+    assert_contract_error(
+        client.try_set_co_instructors(
+            &instructor,
+            &String::from_str(&env, "COURSE-CO-LENGTH"),
+            &addresses,
+            &shares,
+        ),
+        Error::InvalidCourseInput,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #61)")]
 fn test_set_co_instructors_rejects_duplicates() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18256,17 +18694,19 @@ fn test_set_co_instructors_rejects_duplicates() {
     );
 
     let co_instructor = Address::generate(&env);
-    set_co_instructor_split(
-        &env,
-        &client,
-        &instructor,
-        "COURSE-CO-DUP",
-        &[(co_instructor.clone(), 1_000), (co_instructor, 1_000)],
+    assert_contract_error(
+        try_set_co_instructor_split(
+            &env,
+            &client,
+            &instructor,
+            "COURSE-CO-DUP",
+            &[(co_instructor.clone(), 1_000), (co_instructor, 1_000)],
+        ),
+        Error::DuplicateCoInstructor,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #57)")]
 fn test_set_co_instructors_rejects_more_than_ten() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18288,16 +18728,18 @@ fn test_set_co_instructors_rejects_more_than_ten() {
         shares.push_back(100u32);
     }
 
-    client.set_co_instructors(
-        &instructor,
-        &String::from_str(&env, "COURSE-CO-MANY"),
-        &addresses,
-        &shares,
+    assert_contract_error(
+        client.try_set_co_instructors(
+            &instructor,
+            &String::from_str(&env, "COURSE-CO-MANY"),
+            &addresses,
+            &shares,
+        ),
+        Error::CoInstructorLimitExceeded,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #58)")]
 fn test_set_co_instructors_rejects_single_share_above_10000_bps() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18312,17 +18754,19 @@ fn test_set_co_instructors_rejects_single_share_above_10000_bps() {
         100_000_000,
     );
 
-    set_co_instructor_split(
-        &env,
-        &client,
-        &instructor,
-        "COURSE-CO-SHARE",
-        &[(Address::generate(&env), 10_001)],
+    assert_contract_error(
+        try_set_co_instructor_split(
+            &env,
+            &client,
+            &instructor,
+            "COURSE-CO-SHARE",
+            &[(Address::generate(&env), 10_001)],
+        ),
+        Error::CoInstructorShareTooLarge,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #59)")]
 fn test_set_co_instructors_rejects_total_shares_above_10000_bps() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18337,20 +18781,22 @@ fn test_set_co_instructors_rejects_total_shares_above_10000_bps() {
         100_000_000,
     );
 
-    set_co_instructor_split(
-        &env,
-        &client,
-        &instructor,
-        "COURSE-CO-TOTAL",
-        &[
-            (Address::generate(&env), 6_000),
-            (Address::generate(&env), 5_000),
-        ],
+    assert_contract_error(
+        try_set_co_instructor_split(
+            &env,
+            &client,
+            &instructor,
+            "COURSE-CO-TOTAL",
+            &[
+                (Address::generate(&env), 6_000),
+                (Address::generate(&env), 5_000),
+            ],
+        ),
+        Error::CoInstructorSharesExceedTotal,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #9)")]
 fn test_set_co_instructors_locked_after_enrollment() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18370,17 +18816,19 @@ fn test_set_co_instructors_locked_after_enrollment() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000);
     client.enroll(&student, &course_id, &i128::MAX);
 
-    set_co_instructor_split(
-        &env,
-        &client,
-        &instructor,
-        "COURSE-CO-LOCKED",
-        &[(Address::generate(&env), 1_000)],
+    assert_contract_error(
+        try_set_co_instructor_split(
+            &env,
+            &client,
+            &instructor,
+            "COURSE-CO-LOCKED",
+            &[(Address::generate(&env), 1_000)],
+        ),
+        Error::InstructorState,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #60)")]
 fn test_set_co_instructors_rejects_admin() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18395,17 +18843,19 @@ fn test_set_co_instructors_rejects_admin() {
         100_000_000,
     );
 
-    set_co_instructor_split(
-        &env,
-        &client,
-        &instructor,
-        "COURSE-CO-ADMIN",
-        &[(admin, 1_000)],
+    assert_contract_error(
+        try_set_co_instructor_split(
+            &env,
+            &client,
+            &instructor,
+            "COURSE-CO-ADMIN",
+            &[(admin, 1_000)],
+        ),
+        Error::InvalidCoInstructorAddress,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #60)")]
 fn test_set_co_instructors_rejects_secondary_admin() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18420,17 +18870,19 @@ fn test_set_co_instructors_rejects_secondary_admin() {
         100_000_000,
     );
 
-    set_co_instructor_split(
-        &env,
-        &client,
-        &instructor,
-        "COURSE-CO-SEC-ADMIN",
-        &[(sec_admin, 1_000)],
+    assert_contract_error(
+        try_set_co_instructor_split(
+            &env,
+            &client,
+            &instructor,
+            "COURSE-CO-SEC-ADMIN",
+            &[(sec_admin, 1_000)],
+        ),
+        Error::InvalidCoInstructorAddress,
     );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #60)")]
 fn test_set_co_instructors_rejects_treasury() {
     let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18445,12 +18897,15 @@ fn test_set_co_instructors_rejects_treasury() {
         100_000_000,
     );
 
-    set_co_instructor_split(
-        &env,
-        &client,
-        &instructor,
-        "COURSE-CO-TREASURY",
-        &[(treasury, 1_000)],
+    assert_contract_error(
+        try_set_co_instructor_split(
+            &env,
+            &client,
+            &instructor,
+            "COURSE-CO-TREASURY",
+            &[(treasury, 1_000)],
+        ),
+        Error::InvalidCoInstructorAddress,
     );
 }
 
@@ -18523,7 +18978,6 @@ fn test_accept_co_instructor_activates_address() {
 
 // #402 — co-instructor consent: accepting without an invitation panics
 #[test]
-#[should_panic(expected = "Error(Contract, #62)")]
 fn test_accept_co_instructor_without_invitation_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18541,7 +18995,10 @@ fn test_accept_co_instructor_without_invitation_fails() {
     let stranger = Address::generate(&env);
 
     // Nobody invited `stranger` — must panic.
-    client.accept_co_instructor(&stranger, &course_id);
+    assert_contract_error(
+        client.try_accept_co_instructor(&stranger, &course_id),
+        Error::CoInstructorInvitationNotFound,
+    );
 }
 
 #[test]
@@ -18959,7 +19416,6 @@ fn test_min_review_delay_rejects_values_above_maximum_without_mutation() {
 /// Concurrent mode: a course capped at 2 active seats must reject a third
 /// enrollment while both seats are still active.
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_concurrent_capacity_blocks_enrollment_at_seat_cap() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -19004,7 +19460,10 @@ fn test_concurrent_capacity_blocks_enrollment_at_seat_cap() {
     client.enroll(&student_b, &course_id, &i128::MAX);
 
     // Third enrollment must be rejected — seats are all taken.
-    client.enroll(&student_c, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student_c, &course_id, &i128::MAX),
+        Error::CourseNotAvailable,
+    );
 }
 
 /// Concurrent mode: completing a student frees their seat so the next
@@ -19074,7 +19533,6 @@ fn test_concurrent_capacity_seat_freed_on_completion_allows_next_student() {
 /// Default Lifetime mode is unchanged: max_capacity still counts all-time
 /// total enrollments regardless of how many students have completed.
 #[test]
-#[should_panic(expected = "Error(Contract, #34)")]
 fn test_lifetime_capacity_default_unchanged_counts_completed_students() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -19119,7 +19577,10 @@ fn test_lifetime_capacity_default_unchanged_counts_completed_students() {
     );
 
     // In Lifetime mode this must still be rejected — total_enrollments == cap.
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    assert_contract_error(
+        client.try_enroll(&student_b, &course_id, &i128::MAX),
+        Error::CourseNotAvailable,
+    );
 }
 
 #[test]
@@ -19164,7 +19625,6 @@ fn test_concurrent_capacity_with_a_free_seat_rejects_waitlist_join() {
 
     assert!(client.try_join_waitlist(&student_b, &course_id).is_err());
 }
-
 
 #[test]
 fn test_randomized_token_solvency_after_financial_operations() {
@@ -19627,24 +20087,28 @@ fn issue_cert_for_reason_tests(
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #41)")]
 fn test_revoke_certificate_empty_reason_panics() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
     let cert_id = issue_cert_for_reason_tests(&env, &client, &token_id, &admin, &instructor);
 
-    client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, ""));
+    assert_contract_error(
+        client.try_revoke_certificate(&admin, &cert_id, &String::from_str(&env, "")),
+        Error::InvalidCertificateInput,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #41)")]
 fn test_revoke_certificate_oversize_reason_panics() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
     let cert_id = issue_cert_for_reason_tests(&env, &client, &token_id, &admin, &instructor);
 
     let too_long = "R".repeat(65);
-    client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, &too_long));
+    assert_contract_error(
+        client.try_revoke_certificate(&admin, &cert_id, &String::from_str(&env, &too_long)),
+        Error::InvalidCertificateInput,
+    );
 }
 
 #[test]
@@ -20083,7 +20547,6 @@ fn test_targeted_auth_init_requires_both_admins() {
 }
 
 #[test]
-#[should_panic]
 fn test_init_rejects_missing_secondary_admin_auth() {
     let env = Env::default();
     let contract_id = env.register(HamplardContract, ());
@@ -20112,7 +20575,8 @@ fn test_init_rejects_missing_secondary_admin_auth() {
         invoke: &invoke,
     };
 
-    client.mock_auths(&[admin_auth]).init(
+    // Missing authorization is rejected by the host, not by a contract error code.
+    let result = client.mock_auths(&[admin_auth]).try_init(
         &admin,
         &secondary_admin,
         &treasury,
@@ -20121,6 +20585,7 @@ fn test_init_rejects_missing_secondary_admin_auth() {
         &1000u32,
         &17_280u32,
     );
+    assert!(result.is_err());
 }
 
 #[test]
@@ -21385,36 +21850,44 @@ fn test_set_risk_fee_config_accepts_valid_and_boundary_values() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #5)")]
 fn test_set_risk_fee_config_rejects_large_payment_surcharge_above_max() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
-    client.set_risk_fee_config(&admin, &10_001u32, &0i128, &0u32, &0u32);
+    assert_contract_error(
+        client.try_set_risk_fee_config(&admin, &10_001u32, &0i128, &0u32, &0u32),
+        Error::InvalidFeeConfig,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #5)")]
 fn test_set_risk_fee_config_rejects_new_customer_surcharge_above_max() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
-    client.set_risk_fee_config(&admin, &0u32, &0i128, &10_001u32, &0u32);
+    assert_contract_error(
+        client.try_set_risk_fee_config(&admin, &0u32, &0i128, &10_001u32, &0u32),
+        Error::InvalidFeeConfig,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #5)")]
 fn test_set_risk_fee_config_rejects_btc_eth_surcharge_above_max() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
-    client.set_risk_fee_config(&admin, &0u32, &0i128, &0u32, &10_001u32);
+    assert_contract_error(
+        client.try_set_risk_fee_config(&admin, &0u32, &0i128, &0u32, &10_001u32),
+        Error::InvalidFeeConfig,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #5)")]
 fn test_set_risk_fee_config_rejects_combined_total_above_max() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
     // 2000 (default fee) + 8001 = 10001 bps.
-    client.set_risk_fee_config(&admin, &4000u32, &0i128, &2000u32, &2001u32);
+    assert_contract_error(
+        client.try_set_risk_fee_config(&admin, &4000u32, &0i128, &2000u32, &2001u32),
+        Error::InvalidFeeConfig,
+    );
 }
 
 #[test]
@@ -21803,7 +22276,6 @@ fn test_archive_course_refund_succeeds_with_only_admin_auths() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #75)")]
 fn test_process_refund_requires_funded_refund_reserve() {
     let price: i128 = 1_000_000_000;
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor, student) =
@@ -21811,7 +22283,10 @@ fn test_process_refund_requires_funded_refund_reserve() {
     let client = HamplardContractClient::new(&env, &contract_id);
     let course_id = String::from_str(&env, "COURSE-RESERVE");
 
-    client.process_refund(&admin, &student, &course_id, &true, &None);
+    assert_contract_error(
+        client.try_process_refund(&admin, &student, &course_id, &true, &None),
+        Error::InsufficientRefundReserve,
+    );
 }
 
 #[test]
@@ -21830,11 +22305,13 @@ fn test_fund_refund_reserve_requires_funder_auth() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #73)")]
 fn test_fund_refund_reserve_rejects_non_positive_amount() {
     let (env, contract_id, token_id, _admin, _sec_admin, treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
-    client.fund_refund_reserve(&treasury, &token_id, &0);
+    assert_contract_error(
+        client.try_fund_refund_reserve(&treasury, &token_id, &0),
+        Error::InvalidRefundReserve,
+    );
 }
 
 // ============================================================
@@ -22069,7 +22546,6 @@ fn test_enroll_price_guard_lower_price_succeeds() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #12)")]
 fn test_enroll_price_guard_higher_price_reverts() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -22090,11 +22566,13 @@ fn test_enroll_price_guard_higher_price_reverts() {
     let course_id = String::from_str(&env, "COURSE-GUARD-HIGH");
 
     // Current price is above the student's maximum: revert before payment.
-    client.enroll(&student, &course_id, &(price - 1));
+    assert_contract_error(
+        client.try_enroll(&student, &course_id, &(price - 1)),
+        Error::InvalidPrice,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #12)")]
 fn test_enroll_price_guard_reverts_after_price_increase() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -22120,11 +22598,13 @@ fn test_enroll_price_guard_reverts_after_price_increase() {
     client.update_course(&instructor, &course_id, &Some(price + 1), &None, &None);
 
     // The stale quote no longer covers the current price, so it reverts.
-    client.enroll(&student, &course_id, &student_quote);
+    assert_contract_error(
+        client.try_enroll(&student, &course_id, &student_quote),
+        Error::InvalidPrice,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #12)")]
 fn test_batch_enroll_price_guard_reverts_when_any_course_exceeds_limit() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -22157,7 +22637,10 @@ fn test_batch_enroll_price_guard_reverts_when_any_course_exceeds_limit() {
 
     // The limit only covers the first course, so the whole atomic batch reverts
     // when the second course's price exceeds it.
-    client.batch_enroll(&student, &course_ids, &150_000_000);
+    assert_contract_error(
+        client.try_batch_enroll(&student, &course_ids, &150_000_000),
+        Error::InvalidPrice,
+    );
 }
 
 #[test]
@@ -22200,7 +22683,6 @@ fn test_batch_enroll_price_guard_accepts_when_max_covers_all() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #12)")]
 fn test_re_enroll_price_guard_reverts_after_price_increase() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -22231,7 +22713,10 @@ fn test_re_enroll_price_guard_reverts_after_price_increase() {
     let student_quote = price;
     client.update_course(&instructor, &course_id, &Some(price + 1), &None, &None);
 
-    client.re_enroll(&student, &course_id, &student_quote);
+    assert_contract_error(
+        client.try_re_enroll(&student, &course_id, &student_quote),
+        Error::InvalidPrice,
+    );
 }
 
 #[test]
@@ -22331,7 +22816,6 @@ fn test_reject_then_resubmit_inside_window_succeeds() {
 /// Reject then resubmit outside the window: must fail with the window-closed
 /// message, not the generic "refund request already exists".
 #[test]
-#[should_panic(expected = "Error(Contract, #67)")]
 fn test_reject_then_resubmit_outside_window_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -22364,11 +22848,13 @@ fn test_reject_then_resubmit_outside_window_fails() {
     });
 
     // Must panic with the window-closed message
-    client.request_refund(&student, &course_id);
+    assert_contract_error(
+        client.try_request_refund(&student, &course_id),
+        Error::RefundWindowClosed,
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #45)")]
 fn test_mark_completed_rejects_pending_refund_request() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -22390,17 +22876,19 @@ fn test_mark_completed_rejects_pending_refund_request() {
     client.enroll(&student, &course_id, &i128::MAX);
     client.request_refund(&student, &course_id);
 
-    client.mark_completed(
-        &admin,
-        &student,
-        &course_id,
-        &Some(evidence_hash(&env, "evidence")),
+    assert_contract_error(
+        client.try_mark_completed(
+            &admin,
+            &student,
+            &course_id,
+            &Some(evidence_hash(&env, "evidence")),
+        ),
+        Error::RefundError,
     );
 }
 
 /// A Pending request still blocks a second request from the same student.
 #[test]
-#[should_panic(expected = "Error(Contract, #66)")]
 fn test_pending_request_blocks_second_request() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -22423,7 +22911,10 @@ fn test_pending_request_blocks_second_request() {
     client.request_refund(&student, &course_id);
 
     // Attempt a second request while the first is Pending
-    client.request_refund(&student, &course_id);
+    assert_contract_error(
+        client.try_request_refund(&student, &course_id),
+        Error::RefundRequestAlreadyExists,
+    );
 }
 
 // =============================================================================
@@ -22535,7 +23026,6 @@ fn test_list_courses_by_status_clamps_limit_and_empty_catalog() {
 }
 
 #[test]
-#[should_panic]
 fn test_set_enrollment_start_ledger_rejected_course_panics() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -22553,10 +23043,13 @@ fn test_set_enrollment_start_ledger_rejected_course_panics() {
     );
     client.reject_course(&admin, &course_id, &String::from_str(&env, "rejected"));
 
-    client.set_enrollment_start_ledger(
-        &instructor,
-        &course_id,
-        &Some(env.ledger().sequence() + 10),
+    assert_contract_error(
+        client.try_set_enrollment_start_ledger(
+            &instructor,
+            &course_id,
+            &Some(env.ledger().sequence() + 10),
+        ),
+        Error::CourseNotAvailable,
     );
 }
 #[test]
@@ -22627,7 +23120,6 @@ fn test_get_course_terms_preserves_version_snapshots() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #")]
 fn test_process_refund_rejected_when_enrollment_completed_after_request() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -22652,20 +23144,17 @@ fn test_process_refund_rejected_when_enrollment_completed_after_request() {
     client.enroll(&student, &course_id, &i128::MAX);
     client.request_refund(&student, &course_id);
 
-    // Retrieve the enrollment reference needed for mark_completed.
-    let enrollment_ref = get_enrollment_ref(&env, &client, &student, "COURSE-316");
-
-    // Admin marks the enrollment completed while the refund request is pending.
-    // Supply an evidence hash to satisfy the mark_completed guard.
+    // A pending refund request blocks completion, so the enrollment can never
+    // end up both completed and refundable.
     let hash = evidence_hash(&env, "evidence-316");
-    client.mark_completed(&admin, &student, &course_id, &Some(hash));
-
-    // Fund the refund reserve — this call should not be reached.
-    fund_refund_reserve_for_test(&env, &client, &token_id, price);
-
-    // Admin attempts to approve the refund — must panic because enrollment
-    // is now marked completed.
-    client.process_refund(&admin, &student, &course_id, &true, &None);
+    assert_contract_error(
+        client.try_mark_completed(&admin, &student, &course_id, &Some(hash)),
+        Error::RefundError,
+    );
+    let enrollment = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert!(!enrollment.completed);
 }
 
 // ============================================================
@@ -23113,7 +23602,6 @@ fn test_issue_660_archive_course_none_refund_students_no_payout() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #3)")]
 fn test_accept_admin_rejects_expired_proposal() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -23126,7 +23614,10 @@ fn test_accept_admin_rejects_expired_proposal() {
         l.sequence_number += HamplardContract::ADMIN_PROPOSAL_VALIDITY_LEDGERS;
     });
 
-    client.accept_admin(&new_admin, &new_sec);
+    assert_contract_error(
+        client.try_accept_admin(&new_admin, &new_sec),
+        Error::AdminExpired,
+    );
 }
 
 #[test]
@@ -23192,7 +23683,6 @@ fn test_verify_certificate_for_checks_ownership_and_validity() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #31)")]
 fn test_issue_certificate_rejects_blocked_student() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -23220,15 +23710,18 @@ fn test_issue_certificate_rejects_blocked_student() {
 
     // Completion predates the ban; issuance must still be rejected (#417).
     client.block_student(&admin, &student, &String::from_str(&env, "MISCONDUCT"));
-    client.issue_certificate(
-        &admin,
-        &student,
-        &course_id,
-        &String::from_str(&env, "CERT-BLOCKED"),
-        &String::from_str(&env, "Blocked Course"),
-        &get_enrollment_ref(&env, &client, &student, "COURSE-CERT-BLOCKED"),
-        &None,
-        &None,
+    assert_contract_error(
+        client.try_issue_certificate(
+            &admin,
+            &student,
+            &course_id,
+            &String::from_str(&env, "CERT-BLOCKED"),
+            &String::from_str(&env, "Blocked Course"),
+            &get_enrollment_ref(&env, &client, &student, "COURSE-CERT-BLOCKED"),
+            &None,
+            &None,
+        ),
+        Error::StudentBlocked,
     );
 }
 
@@ -23293,7 +23786,6 @@ fn test_renew_certificate_extends_expiry_and_emits_event() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #44)")]
 fn test_renew_certificate_rejects_revoked_certificate() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -23332,7 +23824,10 @@ fn test_renew_certificate_rejects_revoked_certificate() {
     );
     client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, "ERROR"));
 
-    client.renew_certificate(&admin, &cert_id, &(expiry + 500));
+    assert_contract_error(
+        client.try_renew_certificate(&admin, &cert_id, &(expiry + 500)),
+        Error::CertificateError,
+    );
 }
 
 #[test]
@@ -23574,7 +24069,6 @@ fn test_expired_admin_approve_fails_but_moderator_approve_succeeds() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #3)")]
 fn test_expired_admin_cannot_approve_course() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -23595,7 +24089,10 @@ fn test_expired_admin_cannot_approve_course() {
         &BytesN::from_array(&env, &[1u8; 32]),
         &soroban_sdk::Vec::new(&env),
     );
-    client.approve_course(&admin, &course_id);
+    assert_contract_error(
+        client.try_approve_course(&admin, &course_id),
+        Error::AdminExpired,
+    );
 }
 
 #[test]
@@ -23618,7 +24115,8 @@ fn test_debit_arbitration_fees_held_isolated() {
     client.escalate_to_arbitration(&student, &course_id);
     assert_eq!(client.get_arbitration_fees_held(&token_id), fee_per_case);
 
-    let instructor_lifetime_before = client.get_instructor_lifetime_earnings(&instructor, &token_id);
+    let instructor_lifetime_before =
+        client.get_instructor_lifetime_earnings(&instructor, &token_id);
 
     env.mock_all_auths_allowing_non_root_auth();
     client.resolve_arbitration(&admin, &student, &course_id, &true);
@@ -23657,24 +24155,28 @@ fn test_course_id_keeps_caller_casing_and_spaces() {
 }
 
 #[test]
-#[should_panic]
 fn test_admin_expiry_rejects_too_short_a_recovery_window() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.set_admin_expiry(&admin, &sec_admin, &Some(env.ledger().sequence() + 1));
+    assert_contract_error(
+        client.try_set_admin_expiry(&admin, &sec_admin, &Some(env.ledger().sequence() + 1)),
+        Error::InvalidAdminConfig,
+    );
 }
 
 #[test]
-#[should_panic]
 fn test_admin_expiry_rejects_delay_above_maximum() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.set_admin_expiry(
-        &admin,
-        &sec_admin,
-        &Some(env.ledger().sequence() + 1_000_001),
+    assert_contract_error(
+        client.try_set_admin_expiry(
+            &admin,
+            &sec_admin,
+            &Some(env.ledger().sequence() + 1_000_001),
+        ),
+        Error::InvalidAdminConfig,
     );
 }
 
@@ -23685,7 +24187,8 @@ fn test_expired_admin_pair_can_recover_through_transfer() {
     let expiry = env.ledger().sequence() + 17_280;
     client.set_admin_expiry(&admin, &sec_admin, &Some(expiry));
 
-    env.ledger().with_mut(|ledger| ledger.sequence_number = expiry);
+    env.ledger()
+        .with_mut(|ledger| ledger.sequence_number = expiry);
 
     let new_admin = Address::generate(&env);
     let new_sec_admin = Address::generate(&env);
@@ -23698,12 +24201,14 @@ fn test_expired_admin_pair_can_recover_through_transfer() {
 }
 
 #[test]
-#[should_panic]
 fn test_upgrade_timelock_rejects_zero() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.set_upgrade_timelock(&admin, &sec_admin, &0u32);
+    assert_contract_error(
+        client.try_set_upgrade_timelock(&admin, &sec_admin, &0u32),
+        Error::InvalidAdminConfig,
+    );
 }
 
 #[test]
@@ -23716,12 +24221,14 @@ fn test_upgrade_timelock_accepts_minimum_review_window() {
 }
 
 #[test]
-#[should_panic]
 fn test_upgrade_timelock_rejects_value_above_maximum() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client.set_upgrade_timelock(&admin, &sec_admin, &1_000_001u32);
+    assert_contract_error(
+        client.try_set_upgrade_timelock(&admin, &sec_admin, &1_000_001u32),
+        Error::InvalidAdminConfig,
+    );
 }
 
 #[test]
@@ -23759,4 +24266,143 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
             .unwrap_or(0);
         assert_eq!(failures, 0);
     });
+}
+
+// ============================================================
+// ESCALATION EDGE CASES  (#946)
+// ============================================================
+
+/// Count `dispute_escalated` events emitted by `contract_id` in the most
+/// recent invocation.
+fn count_dispute_escalated_events(env: &Env, contract_id: &Address) -> u32 {
+    let mut seen = 0u32;
+    for (contract, topics, _data) in env.events().all().iter() {
+        if &contract != contract_id {
+            continue;
+        }
+        let sym: Symbol = topics.get(0).unwrap().try_into_val(env).unwrap();
+        if sym == Symbol::new(env, "dispute_escalated") {
+            seen += 1;
+        }
+    }
+    seen
+}
+
+/// #946 — escalating twice for the same enrollment is rejected with
+/// `ArbitrationError`, and the first case and its escrowed fee are untouched.
+#[test]
+fn test_escalate_twice_for_same_enrollment_is_rejected() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let fee_per_case = 5_000_000i128;
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-ARB-946-TWICE",
+        fee_per_case,
+    );
+    let course_id = String::from_str(&env, "COURSE-ARB-946-TWICE");
+    let token_client = token::Client::new(&env, &token_id);
+
+    client.escalate_to_arbitration(&student, &course_id);
+    assert_eq!(count_dispute_escalated_events(&env, &contract_id), 1);
+    let first_case = client.get_arbitration_case(&student, &course_id).unwrap();
+    let balance_after_first = token_client.balance(&student);
+
+    assert_contract_error(
+        client.try_escalate_to_arbitration(&student, &course_id),
+        Error::ArbitrationError,
+    );
+
+    // No second fee was taken and the original case is unchanged.
+    assert_eq!(token_client.balance(&student), balance_after_first);
+    assert_eq!(client.get_total_arbitration_fees(&token_id), fee_per_case);
+    let case_after = client.get_arbitration_case(&student, &course_id).unwrap();
+    assert_eq!(case_after.case_id, first_case.case_id);
+    assert_eq!(case_after.status, DisputeStatus::Open);
+}
+
+/// #946 — a third party who is neither enrolled nor the instructor is rejected
+/// with `Unauthorized`; no case is opened and no fee moves.
+#[test]
+fn test_escalate_by_third_party_is_unauthorized() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-ARB-946-THIRD",
+        5_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-ARB-946-THIRD");
+
+    let outsider = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&outsider, &100_000_000_000);
+    let token_client = token::Client::new(&env, &token_id);
+    let balance_before = token_client.balance(&outsider);
+
+    assert_contract_error(
+        client.try_escalate_to_arbitration(&outsider, &course_id),
+        Error::Unauthorized,
+    );
+
+    assert_eq!(client.get_arbitration_case(&outsider, &course_id), None);
+    assert_eq!(token_client.balance(&outsider), balance_before);
+    assert_eq!(client.get_total_arbitration_fees(&token_id), 0);
+    assert_eq!(count_dispute_escalated_events(&env, &contract_id), 0);
+}
+
+/// #946 — after a refund the active enrollment is archived to history, and a
+/// historical student may still open a dispute. The case opens, the fee is
+/// escrowed, and exactly one `dispute_escalated` event is emitted.
+#[test]
+fn test_escalate_after_refund_opens_case_for_historical_student() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let fee_per_case = 5_000_000i128;
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-ARB-946-REFUND",
+        fee_per_case,
+    );
+    let course_id = String::from_str(&env, "COURSE-ARB-946-REFUND");
+
+    fund_refund_reserve_for_test(&env, &client, &token_id, 1_000_000_000);
+    client.request_refund(&student, &course_id);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    // The refund archived the enrollment: no active record, one in history.
+    assert_eq!(client.get_enrollment(&student, &student, &course_id), None);
+    let history = client.get_enrollment_history(&student, &student, &course_id);
+    assert_eq!(history.len(), 1);
+    assert!(history.get(0).unwrap().is_refunded);
+
+    let token_client = token::Client::new(&env, &token_id);
+    let balance_before = token_client.balance(&student);
+
+    client.escalate_to_arbitration(&student, &course_id);
+
+    let case = client.get_arbitration_case(&student, &course_id).unwrap();
+    assert_eq!(case.status, DisputeStatus::Open);
+    assert_eq!(case.fee_paid, fee_per_case);
+    assert_eq!(
+        token_client.balance(&student),
+        balance_before - fee_per_case
+    );
+    assert_eq!(client.get_total_arbitration_fees(&token_id), fee_per_case);
+    assert_eq!(count_dispute_escalated_events(&env, &contract_id), 1);
 }

@@ -890,9 +890,11 @@ pub enum DataKey {
     /// Populated by `issue_certificate` and consumed by course-wide bulk
     /// operations such as `bulk_revoke_course_certificates()`.
     CourseCertificates(String),
-    /// Legacy reverse-lookup key, retained for storage-key compatibility.
-    /// New enrollments do not write this key; `issue_certificate` accepts the
-    /// student and course ID directly.
+    /// Reverse lookup from a human-readable enrollment reference to the
+    /// `(student, course_id)` pair that owns it. Written by `enroll()` and
+    /// `re_enroll()`; read by `get_enrollment_by_ref()`. Enrollments created
+    /// before this key existed were never indexed and cannot be backfilled
+    /// on-chain, so only new enrollments resolve.
     EnrollmentByRef(String),
     /// Counter for generating unique enrollment references
     EnrollmentRefCounter,
@@ -3738,6 +3740,7 @@ impl HamplardContract {
             &DataKey::Enrollment(student.clone(), course_id.clone()),
             &enrollment,
         );
+        Self::index_enrollment_ref(&env, &enrollment_ref, &student, &course_id);
 
         // Update course stats without rewriting the static Course entry.
         let mut stats = Self::read_course_stats(&env, &course_id, &course);
@@ -3969,6 +3972,7 @@ impl HamplardContract {
             &DataKey::Enrollment(student.clone(), course_id.clone()),
             &enrollment,
         );
+        Self::index_enrollment_ref(&env, &enrollment_ref, &student, &course_id);
 
         // Update course stats without rewriting the static Course entry.
         let mut stats = Self::read_course_stats(&env, &course_id, &course);
@@ -4171,6 +4175,7 @@ impl HamplardContract {
         };
 
         Self::persist(&env, &enrollment_key, &new_enrollment);
+        Self::index_enrollment_ref(&env, &new_enrollment.enrollment_ref, &student, &course_id);
 
         let mut stats = Self::read_course_stats(&env, &course_id, &course);
         stats.total_enrollments = stats
@@ -7534,6 +7539,41 @@ impl HamplardContract {
             .get(&DataKey::Enrollment(student, course_id))
     }
 
+    /// Resolve a human-readable enrollment reference (as returned in
+    /// `Enrollment::enrollment_ref`) back to its enrollment.
+    ///
+    /// Returns `None` for unknown references. If the student has since
+    /// re-enrolled, the archived attempt that carried the reference is
+    /// returned from the enrollment history.
+    ///
+    /// Only enrollments created after this index was introduced resolve:
+    /// earlier ones were never indexed and cannot be backfilled on-chain.
+    pub fn get_enrollment_by_ref(env: Env, enrollment_ref: String) -> Option<Enrollment> {
+        let (student, course_id): (Address, String) = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EnrollmentByRef(enrollment_ref.clone()))?;
+
+        let current: Option<Enrollment> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Enrollment(student.clone(), course_id.clone()));
+        if let Some(enrollment) = current {
+            if enrollment.enrollment_ref == enrollment_ref {
+                return Some(enrollment);
+            }
+        }
+
+        let history: Vec<Enrollment> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EnrollmentHistory(student, course_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        history
+            .iter()
+            .find(|enrollment| enrollment.enrollment_ref == enrollment_ref)
+    }
+
     /// Get the archived enrollment history (past completed or expired
     /// attempts) for a student/course pair, populated by `re_enroll()`.
     /// This history is permissionlessly readable. The `caller` argument is
@@ -8460,6 +8500,21 @@ impl HamplardContract {
             bytes.push_back(byte);
         }
         String::from_bytes(env, &bytes)
+    }
+
+    /// Record `enrollment_ref -> (student, course_id)` so the reference can be
+    /// resolved by `get_enrollment_by_ref()`.
+    fn index_enrollment_ref(
+        env: &Env,
+        enrollment_ref: &String,
+        student: &Address,
+        course_id: &String,
+    ) {
+        Self::persist(
+            env,
+            &DataKey::EnrollmentByRef(enrollment_ref.clone()),
+            &(student.clone(), course_id.clone()),
+        );
     }
 
     /// Generate a unique enrollment reference.

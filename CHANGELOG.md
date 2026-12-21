@@ -22,6 +22,7 @@
 - Contract failures now return stable `Error` codes instead of string panic messages. Clients should match on `HostError: Error(Contract, #N)` and the code table in `README.md`.
 
 ### Added
+- `enroll()` and `re_enroll()` now write `DataKey::EnrollmentByRef(ref) -> (student, course_id)`, and `get_enrollment_by_ref(enrollment_ref)` resolves a reference back to its enrollment (an archived attempt is returned from history after a re-enrollment). Enrollments created before this change were never indexed and cannot be backfilled on-chain, so only new enrollments resolve. (#949)
 - Per-token arbitration fee reserve via `DataKey2::ArbitrationFeesHeld(token)` and `get_arbitration_fees_held()`.
 - Escalation credits the reserve; resolution debits it before payout.
 - `withdraw_tokens()` now excludes reserved arbitration fees from the withdrawable contract balance.
