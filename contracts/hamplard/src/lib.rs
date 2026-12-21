@@ -8451,15 +8451,14 @@ impl HamplardContract {
             .expect("arbitration case ID counter overflow");
         Self::persist(env, &key, &next_counter);
 
-        let mut bytes = course_id.to_bytes();
-        let separator = String::from_str(env, "-arb-").to_bytes();
-        for byte in separator.iter() {
-            bytes.push_back(byte);
-        }
-        for byte in Self::counter_to_string(env, counter).to_bytes().iter() {
-            bytes.push_back(byte);
-        }
-        String::from_bytes(env, &bytes)
+        let counter_string = Self::counter_to_string(env, counter);
+        let mut bytes = [0u8; Self::MAX_COURSE_ID_LEN as usize + 5 + 10];
+        let course_len = course_id.len() as usize;
+        course_id.copy_into_slice(&mut bytes[..course_len]);
+        bytes[course_len..course_len + 5].copy_from_slice(b"-arb-");
+        let counter_end = course_len + 5 + counter_string.len() as usize;
+        counter_string.copy_into_slice(&mut bytes[course_len + 5..counter_end]);
+        String::from_bytes(env, &bytes[..counter_end])
     }
 
     /// Generate a unique enrollment reference.
