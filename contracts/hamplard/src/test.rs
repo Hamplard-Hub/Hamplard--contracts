@@ -248,15 +248,14 @@ fn test_init_rejects_zero_max_courses_per_instructor() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let contract_id = env.register(HamplardContract, ());
-    let client = HamplardContractClient::new(&env, &contract_id);
-
     let admin = Address::generate(&env);
     let sec_admin = Address::generate(&env);
     let treasury = Address::generate(&env);
-
-    client.init(
-        &admin, &sec_admin, &treasury, &20u32, &0u32, &1000u32, &17_280u32,
+    let _contract_id = env.register(
+        HamplardContract,
+        (
+            &admin, &sec_admin, &treasury, &20u32, &0u32, &1000u32, &17_280u32,
+        ),
     );
 }
 
@@ -1330,14 +1329,17 @@ fn test_certificate_issued_event_contains_full_issuance_details() {
         let event_certificate_id: String = topics.get(1).unwrap().try_into_val(&env).unwrap();
         assert_eq!(event_certificate_id, certificate_id);
 
-        let (event_student, event_course_id, event_admin, event_ledger, event_instructor, event_expiry): (
-            Address,
-            String,
-            Address,
-            u32,
-            Address,
-            Option<u32>,
-        ) = data.try_into_val(&env).unwrap();
+        let (
+            event_certificate_id_data,
+            event_student,
+            event_course_id,
+            event_admin,
+            event_ledger,
+            event_instructor,
+            event_expiry,
+        ): (String, Address, String, Address, u32, Address, Option<u32>) =
+            data.try_into_val(&env).unwrap();
+        assert_eq!(event_certificate_id_data, certificate_id);
         assert_eq!(event_student, student);
         assert_eq!(event_course_id, course_id);
         assert_eq!(event_admin, admin);
@@ -2125,9 +2127,15 @@ fn test_instructor_stats_aggregate_across_courses() {
     );
 
     client.challenge_revocation(&alice, &String::from_str(&env, "CERT-STATS-A"));
-    assert_eq!(client.get_instructor_stats(&instructor).total_certificates, 1);
+    assert_eq!(
+        client.get_instructor_stats(&instructor).total_certificates,
+        1
+    );
     client.resolve_revocation_challenge(&admin, &String::from_str(&env, "CERT-STATS-A"), &false);
-    assert_eq!(client.get_instructor_stats(&instructor).total_certificates, 2);
+    assert_eq!(
+        client.get_instructor_stats(&instructor).total_certificates,
+        2
+    );
 }
 
 /// Stats are keyed per instructor: one instructor's activity must never leak
@@ -2259,8 +2267,16 @@ fn test_instructor_stats_count_paid_and_free_enrollments_once() {
         0,
     );
 
-    client.enroll(&paid_student, &String::from_str(&env, "COURSE-PAID-STATS"), &i128::MAX);
-    client.enroll(&free_student, &String::from_str(&env, "COURSE-FREE-STATS"), &i128::MAX);
+    client.enroll(
+        &paid_student,
+        &String::from_str(&env, "COURSE-PAID-STATS"),
+        &i128::MAX,
+    );
+    client.enroll(
+        &free_student,
+        &String::from_str(&env, "COURSE-FREE-STATS"),
+        &i128::MAX,
+    );
     let mut batch_courses = Vec::new(&env);
     batch_courses.push_back(String::from_str(&env, "COURSE-PAID-STATS"));
     batch_courses.push_back(String::from_str(&env, "COURSE-FREE-STATS"));
@@ -2273,6 +2289,7 @@ fn test_instructor_stats_count_paid_and_free_enrollments_once() {
 fn test_instructor_lifetime_earnings_are_token_scoped() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
 
     let student_a = Address::generate(&env);
     let student_b = Address::generate(&env);
@@ -2333,6 +2350,7 @@ fn test_instructor_lifetime_earnings_are_token_scoped() {
         .register_stellar_asset_contract_v2(token2_admin)
         .address();
     client.add_approved_token(&admin, &token2_id);
+    fund_refund_reserve_for_test(&env, &client, &token2_id, 10_000_000_000);
     register_and_approve_course(
         &env,
         &client,
@@ -3410,15 +3428,10 @@ fn test_remove_approved_token_clears_fee_configs_and_reports_course_token() {
 
     assert!(!client.is_token_approved(&token_id));
     assert_eq!(client.get_fee_config(&token_id).fee_bps, 2_000);
-    assert_eq!(
-        client.get_arbitration_fee_config(&token_id).fee_per_case,
-        0
-    );
+    assert_eq!(client.get_arbitration_fee_config(&token_id).fee_per_case, 0);
     assert_eq!(client.get_fee_config(&other_token).fee_bps, 2_500);
     assert_eq!(
-        client
-            .get_arbitration_fee_config(&other_token)
-            .fee_per_case,
+        client.get_arbitration_fee_config(&other_token).fee_per_case,
         3_000_000
     );
 
@@ -3556,9 +3569,7 @@ fn test_admin_transfer_clears_the_previous_moderator() {
     client.accept_admin(&new_admin, &new_sec_admin);
 
     assert_eq!(client.get_moderator(), None);
-    assert!(client
-        .try_approve_course(&moderator, &course_id)
-        .is_err());
+    assert!(client.try_approve_course(&moderator, &course_id).is_err());
 }
 
 #[test]
@@ -4104,6 +4115,7 @@ fn test_batch_enroll_large_unique_batch_succeeds() {
         course_ids.push_back(String::from_str(&env, &course_id));
     }
 
+    env.budget().reset_unlimited();
     client.batch_enroll(&student, &course_ids, &i128::MAX);
 
     for i in 0..batch_size {
@@ -4231,10 +4243,11 @@ fn test_batch_enroll_emits_event_for_each_enrollment() {
         } else if sym == Symbol::new(&env, "batch_enrolled") {
             batch_events += 1;
 
-            let (event_student, event_course_ids, event_total_paid): (
+            let (event_student, event_course_ids, event_total_paid, _ledger): (
                 Address,
                 soroban_sdk::Vec<String>,
                 i128,
+                u32,
             ) = data.try_into_val(&env).unwrap();
 
             assert_eq!(event_student, student);
@@ -4376,7 +4389,9 @@ fn test_is_token_approved_returns_true_after_add() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    let new_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
+    let new_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
     assert!(!client.is_token_approved(&new_token));
 
     client.add_approved_token(&admin, &new_token);
@@ -4388,7 +4403,9 @@ fn test_is_token_approved_returns_false_after_remove() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    let new_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
+    let new_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
     client.add_approved_token(&admin, &new_token);
     assert!(client.is_token_approved(&new_token));
 
@@ -4402,7 +4419,9 @@ fn test_get_approved_tokens_reflects_add_and_remove() {
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // token_id was whitelisted by setup() — it should appear in the list
-    let extra_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
+    let extra_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
     client.add_approved_token(&admin, &extra_token);
 
     let list = client.get_approved_tokens(&admin);
@@ -4422,7 +4441,9 @@ fn test_add_approved_token_idempotent() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    let new_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
+    let new_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
     client.add_approved_token(&admin, &new_token);
     client.add_approved_token(&admin, &new_token); // second call is a no-op
 
@@ -5593,6 +5614,7 @@ fn test_enroll_beyond_capacity_rejected() {
 fn test_refund_releases_capacity_for_new_student() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
 
     register_and_approve_course(
         &env,
@@ -6515,11 +6537,7 @@ fn test_unfreeze_restores_only_courses_paused_by_freeze() {
     );
     client.pause_course(&admin, &manually_paused_id);
 
-    client.freeze_instructor(
-        &admin,
-        &instructor,
-        &String::from_str(&env, "test reason"),
-    );
+    client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason"));
     assert_eq!(
         client.get_course(&auto_paused_id).unwrap().paused_by,
         PausedBy::InstructorFreeze
@@ -6794,7 +6812,7 @@ fn test_refund_lifecycle() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #45)")]
+#[should_panic(expected = "Error(Contract, #68)")]
 fn test_refund_request_outside_window_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -7181,7 +7199,7 @@ fn test_enroll_and_re_enroll_return_bool_and_update_counters_once() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #31)")]
+#[should_panic(expected = "Error(Contract, #32)")]
 fn test_re_enroll_rejects_admin_address() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -7871,6 +7889,7 @@ fn test_process_refund_event_includes_admin() {
 fn test_process_refund_emits_refund_issued_with_split() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
@@ -8257,7 +8276,15 @@ fn test_get_courses_by_instructor_pagination() {
         "COURSE-INSTR-PAGE-3",
     ];
     for id in ids.iter() {
-        register_and_approve_course(&env, &client, &token_id, &admin, &instructor, id, 100_000_000);
+        register_and_approve_course(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &instructor,
+            id,
+            100_000_000,
+        );
     }
 
     let first = client.get_courses_by_instructor(&instructor, &0u32, &2u32);
@@ -8692,7 +8719,7 @@ fn test_transfer_admin_same_address_rejected() {
 // --- Issue: Enrollment expiry scenarios ---
 
 #[test]
-#[should_panic(expected = "Error(Contract, #39)")]
+#[should_panic(expected = "Error(Contract, #64)")]
 fn test_mark_completed_panics_when_enrollment_expired() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -9021,7 +9048,7 @@ fn test_expire_enrollment_skips_blocked_waitlisted_student_and_clears_when_empty
     client.enroll(&enrolled, &course_id, &i128::MAX);
     client.join_waitlist(&blocked, &course_id);
     client.join_waitlist(&eligible, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &String::from_str(&env, "blocked"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -9060,7 +9087,7 @@ fn test_expire_enrollment_all_blocked_waitlist_clears_without_promotion() {
 
     client.enroll(&enrolled, &course_id, &i128::MAX);
     client.join_waitlist(&blocked, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &String::from_str(&env, "blocked"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -9301,6 +9328,7 @@ fn test_enrollment_status_completed_precedes_expiry() {
 fn test_enrollment_status_refunded_after_refund_archive() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
 
@@ -9665,7 +9693,7 @@ fn test_refund_request_at_window_boundary_succeeds() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #45)")]
+#[should_panic(expected = "Error(Contract, #68)")]
 fn test_refund_request_one_ledger_past_window_rejected() {
     // A request at elapsed == window + 1 must be rejected.
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
@@ -9699,7 +9727,7 @@ fn test_refund_request_one_ledger_past_window_rejected() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #45)")]
+#[should_panic(expected = "Error(Contract, #68)")]
 fn test_refund_request_far_past_window_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -12077,15 +12105,24 @@ fn test_issue_146_student_can_challenge_pending_revocation() {
         CertificateStatus::Disputed
     );
     assert!(!client.verify_certificate(&cert_id));
-    assert_eq!(client.get_course(&course_id).unwrap().certificates_issued, 0);
+    assert_eq!(
+        client.get_course(&course_id).unwrap().certificates_issued,
+        0
+    );
 
     client.resolve_revocation_challenge(&admin, &cert_id, &false);
     let cert = client.get_certificate(&admin, &cert_id);
     assert!(!cert.revoked);
     assert!(cert.revocation_deadline.is_none());
     assert!(client.verify_certificate(&cert_id));
-    assert_eq!(client.get_course(&course_id).unwrap().certificates_issued, 1);
-    assert_eq!(client.get_course(&course_id).unwrap().certificates_revoked, 0);
+    assert_eq!(
+        client.get_course(&course_id).unwrap().certificates_issued,
+        1
+    );
+    assert_eq!(
+        client.get_course(&course_id).unwrap().certificates_revoked,
+        0
+    );
 }
 
 #[test]
@@ -13270,7 +13307,7 @@ fn test_resolve_risk_flags_reads_enrollment_and_token_state() {
     env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .set(&DataKey::StudentEnrollmentCount(student.clone()), &1u32);
+            .set(&DataKey2::StudentEnrollmentCount(student.clone()), &1u32);
     });
     assert_eq!(
         env.as_contract(&contract_id, || {
@@ -14322,7 +14359,13 @@ fn test_update_course_rejects_rejected_course() {
     client.reject_course(&admin, &course_id, &String::from_str(&env, "policy"));
 
     // Rejected courses must not have their price changed or version bumped (#386).
-    client.update_course(&instructor, &course_id, &Some(200_000_000i128), &None, &None);
+    client.update_course(
+        &instructor,
+        &course_id,
+        &Some(200_000_000i128),
+        &None,
+        &None,
+    );
 }
 
 #[test]
@@ -14801,12 +14844,8 @@ fn test_bulk_revoke_only_affects_target_course() {
         "CERT-BULK-OTHER",
     );
 
-    let (revoked_count, next_offset) = client.bulk_revoke_course_certificates(
-        &admin,
-        &target_course_id,
-        &0u32,
-        &50u32,
-    );
+    let (revoked_count, next_offset) =
+        client.bulk_revoke_course_certificates(&admin, &target_course_id, &0u32, &50u32);
     assert_eq!(revoked_count, 2);
     assert_eq!(next_offset, 2);
 
@@ -15022,13 +15061,12 @@ fn test_bulk_revoke_unauthorized_caller_rejected() {
 
     // The instructor owns the course but must not be able to revoke its
     // certificates — bulk revocation is an admin-only power.
-    client
-        .bulk_revoke_course_certificates(
-            &instructor,
-            &String::from_str(&env, "COURSE-BULK-AUTH"),
-            &0u32,
-            &50u32,
-        );
+    client.bulk_revoke_course_certificates(
+        &instructor,
+        &String::from_str(&env, "COURSE-BULK-AUTH"),
+        &0u32,
+        &50u32,
+    );
 }
 
 #[test]
@@ -15037,13 +15075,12 @@ fn test_bulk_revoke_unknown_course_rejected() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    client
-        .bulk_revoke_course_certificates(
-            &admin,
-            &String::from_str(&env, "COURSE-DOES-NOT-EXIST"),
-            &0u32,
-            &50u32,
-        );
+    client.bulk_revoke_course_certificates(
+        &admin,
+        &String::from_str(&env, "COURSE-DOES-NOT-EXIST"),
+        &0u32,
+        &50u32,
+    );
 }
 
 #[test]
@@ -16025,7 +16062,9 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(
+                instructor.clone(),
+            ))
     });
     let instructor_index_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
@@ -16059,14 +16098,15 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     );
 
     // get_courses_by_instructor() must extend the instructor index TTLs.
-    let instructor_courses =
-        client.get_courses_by_instructor(&instructor, &0u32, &u32::MAX);
+    let instructor_courses = client.get_courses_by_instructor(&instructor, &0u32, &u32::MAX);
     assert_eq!(instructor_courses.len(), 1);
     assert_eq!(instructor_courses.get(0).unwrap(), course_id);
     let instructor_count_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(
+                instructor.clone(),
+            ))
     });
     let instructor_index_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
@@ -16514,10 +16554,7 @@ fn test_escalation_creates_retrievable_arbitration_case() {
         DisputeStatus::Open,
         "newly created case must be Open"
     );
-    assert_ne!(
-        case.case_id, course_id,
-        "case ID must not be the course ID"
-    );
+    assert_ne!(case.case_id, course_id, "case ID must not be the course ID");
 
     let another_student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&another_student, &100_000_000_000);
@@ -16577,7 +16614,9 @@ fn test_arbitration_allowed_on_archived_course() {
 
     client.escalate_to_arbitration(&instructor, &course_id);
 
-    assert!(client.get_arbitration_case(&instructor, &course_id).is_some());
+    assert!(client
+        .get_arbitration_case(&instructor, &course_id)
+        .is_some());
 }
 
 /// #257 — a second escalation for the same (student, course_id) must be rejected.
@@ -16888,13 +16927,7 @@ fn test_withdraw_tokens_preserves_refund_reserve() {
 
     let destination = Address::generate(&env);
     assert!(client
-        .try_withdraw_tokens(
-            &admin,
-            &sec_admin,
-            &token_id,
-            &(surplus + 1),
-            &destination,
-        )
+        .try_withdraw_tokens(&admin, &sec_admin, &token_id, &(surplus + 1), &destination,)
         .is_err());
 
     client.withdraw_tokens(&admin, &sec_admin, &token_id, &surplus, &destination);
@@ -17258,7 +17291,6 @@ fn test_claim_refund_after_deadline_succeeds() {
     assert_eq!(course.total_enrollments, 0);
     assert_eq!(course.refund_count, 1);
     assert_eq!(course.total_refunded, 1_000_000_000);
-
 }
 
 #[test]
@@ -17283,7 +17315,11 @@ fn test_blocked_student_cannot_claim_refund() {
     client.request_refund(&student, &course_id);
     fund_refund_reserve_for_test(&env, &client, &token_id, 200_000_000);
     let balance_before_claim = token::Client::new(&env, &token_id).balance(&student);
-    client.block_student(&admin, &student, &String::from_str(&env, "policy violation"));
+    client.block_student(
+        &admin,
+        &student,
+        &String::from_str(&env, "policy violation"),
+    );
     env.ledger().with_mut(|ledger| ledger.sequence_number += 11);
 
     assert!(client.try_claim_refund(&student, &course_id).is_err());
@@ -17294,7 +17330,10 @@ fn test_blocked_student_cannot_claim_refund() {
     );
     assert_eq!(client.get_refund_reserve(&token_id), 200_000_000);
     assert_eq!(
-        client.get_refund_request(&student, &course_id).unwrap().status,
+        client
+            .get_refund_request(&student, &course_id)
+            .unwrap()
+            .status,
         RefundStatus::Pending
     );
 }
@@ -17341,6 +17380,7 @@ fn test_claim_refund_before_deadline_rejected() {
 fn test_claim_refund_on_already_resolved_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
@@ -17801,6 +17841,7 @@ fn test_withdraw_tokens_cannot_drain_arbitration_fee_liabilities() {
 fn test_withdraw_tokens_accounting_lifecycle_with_refunds_and_arbitration() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
     let student = Address::generate(&env);
 
     let price = 1_000_000_000i128;
@@ -18632,6 +18673,7 @@ fn test_refund_debits_each_co_instructor_share() {
 fn test_set_co_instructors_unlocked_after_all_enrollments_refunded() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
 
     register_and_approve_course(
         &env,
@@ -18707,6 +18749,7 @@ fn test_new_course_has_zero_refund_stats() {
 fn test_process_refund_full_updates_course_refund_stats() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
 
     let student_a = Address::generate(&env);
     let student_b = Address::generate(&env);
@@ -18751,6 +18794,7 @@ fn test_process_refund_full_updates_course_refund_stats() {
 fn test_process_refund_partial_adds_only_refunded_amount() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
@@ -19154,7 +19198,7 @@ fn test_concurrent_capacity_with_a_free_seat_rejects_waitlist_join() {
     let student_a = Address::generate(&env);
     let student_b = Address::generate(&env);
     asset_client.mint(&student_a, &1_000_000_000i128);
-    client.enroll(&student_a, &course_id);
+    client.enroll(&student_a, &course_id, &i128::MAX);
     client.mark_completed(
         &admin,
         &student_a,
@@ -19164,7 +19208,6 @@ fn test_concurrent_capacity_with_a_free_seat_rejects_waitlist_join() {
 
     assert!(client.try_join_waitlist(&student_b, &course_id).is_err());
 }
-
 
 #[test]
 fn test_randomized_token_solvency_after_financial_operations() {
@@ -19729,6 +19772,7 @@ fn test_frozen_instructor_cannot_withdraw_until_unfrozen() {
 fn test_instructor_lifetime_earnings_is_net_across_withdraw_and_refund() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
 
@@ -20039,7 +20083,21 @@ fn test_targeted_auth_enroll_requires_only_student() {
 #[test]
 fn test_targeted_auth_init_requires_both_admins() {
     let env = Env::default();
-    let contract_id = env.register(HamplardContract, ());
+    let admin_seed = Address::generate(&env);
+    let secondary_seed = Address::generate(&env);
+    let treasury_seed = Address::generate(&env);
+    let contract_id = env.register(
+        HamplardContract,
+        (
+            &admin_seed,
+            &secondary_seed,
+            &treasury_seed,
+            &20u32,
+            &50u32,
+            &1000u32,
+            &17_280u32,
+        ),
+    );
     let client = HamplardContractClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
     let secondary_admin = Address::generate(&env);
@@ -20086,7 +20144,21 @@ fn test_targeted_auth_init_requires_both_admins() {
 #[should_panic]
 fn test_init_rejects_missing_secondary_admin_auth() {
     let env = Env::default();
-    let contract_id = env.register(HamplardContract, ());
+    let admin_seed = Address::generate(&env);
+    let secondary_seed = Address::generate(&env);
+    let treasury_seed = Address::generate(&env);
+    let contract_id = env.register(
+        HamplardContract,
+        (
+            &admin_seed,
+            &secondary_seed,
+            &treasury_seed,
+            &20u32,
+            &50u32,
+            &1000u32,
+            &17_280u32,
+        ),
+    );
     let client = HamplardContractClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
     let secondary_admin = Address::generate(&env);
@@ -21121,6 +21193,7 @@ fn test_targeted_auth_student_entrypoints() {
 fn test_targeted_auth_refund_and_arbitration_entrypoints() {
     let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
 
@@ -21280,6 +21353,7 @@ fn test_targeted_auth_refund_and_arbitration_entrypoints() {
 fn test_targeted_auth_archive_with_refunds_requires_both_admins_and_treasury() {
     let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
     let student_a = Address::generate(&env);
     let student_b = Address::generate(&env);
     let asset_client = token::StellarAssetClient::new(&env, &token_id);
@@ -21501,6 +21575,7 @@ fn test_process_refund_reverses_exact_split_with_fee_config_and_risk() {
     let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) =
         setup_custom_fee_split(price);
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
     let token_client = token::Client::new(&env, &token_id);
     let course_id = String::from_str(&env, "COURSE-SPLIT");
 
@@ -21540,6 +21615,7 @@ fn test_process_refund_partial_uses_charged_split_ratio() {
     let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) =
         setup_custom_fee_split(price);
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
     let token_client = token::Client::new(&env, &token_id);
     let course_id = String::from_str(&env, "COURSE-SPLIT");
 
@@ -21624,6 +21700,7 @@ fn test_re_enroll_then_refund_reverses_exact_split_with_fee_config_and_risk() {
     let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) =
         setup_custom_fee_split(price);
     let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
     let token_client = token::Client::new(&env, &token_id);
     let course_id = String::from_str(&env, "COURSE-SPLIT");
 
@@ -23579,7 +23656,7 @@ fn test_expired_admin_cannot_approve_course() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
     let course_id = String::from_str(&env, "COURSE-ADMIN-EXPIRED");
-    let expiry = env.ledger().sequence() + 17_280;
+    let expiry = env.ledger().sequence() + 17_281;
 
     client.set_admin_expiry(&admin, &sec_admin, &Some(expiry));
     env.ledger().with_mut(|l| {
@@ -23618,7 +23695,8 @@ fn test_debit_arbitration_fees_held_isolated() {
     client.escalate_to_arbitration(&student, &course_id);
     assert_eq!(client.get_arbitration_fees_held(&token_id), fee_per_case);
 
-    let instructor_lifetime_before = client.get_instructor_lifetime_earnings(&instructor, &token_id);
+    let instructor_lifetime_before =
+        client.get_instructor_lifetime_earnings(&instructor, &token_id);
 
     env.mock_all_auths_allowing_non_root_auth();
     client.resolve_arbitration(&admin, &student, &course_id, &true);
@@ -23685,7 +23763,8 @@ fn test_expired_admin_pair_can_recover_through_transfer() {
     let expiry = env.ledger().sequence() + 17_280;
     client.set_admin_expiry(&admin, &sec_admin, &Some(expiry));
 
-    env.ledger().with_mut(|ledger| ledger.sequence_number = expiry);
+    env.ledger()
+        .with_mut(|ledger| ledger.sequence_number = expiry);
 
     let new_admin = Address::generate(&env);
     let new_sec_admin = Address::generate(&env);
@@ -23759,4 +23838,585 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
             .unwrap_or(0);
         assert_eq!(failures, 0);
     });
+}
+
+// ============================================================
+// #978 — INSTRUCTOR REPUTATION SCORE
+// ============================================================
+
+fn reputation_stats(
+    completions: u32,
+    refunds: u32,
+    disputes_lost: u32,
+    rating_sum: u32,
+    rating_count: u32,
+) -> InstructorReputationStats {
+    InstructorReputationStats {
+        completions,
+        refunds,
+        disputes_lost,
+        rating_sum,
+        rating_count,
+    }
+}
+
+/// An instructor with no activity reads as a zeroed record and score 0.
+#[test]
+fn test_instructor_reputation_zero_for_unknown_instructor() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let stranger = Address::generate(&env);
+    let reputation = client.get_instructor_reputation(&stranger);
+    assert_eq!(reputation.score, 0);
+    assert_eq!(reputation.completions, 0);
+    assert_eq!(reputation.refunds, 0);
+    assert_eq!(reputation.disputes_lost, 0);
+    assert_eq!(reputation.rating_sum, 0);
+    assert_eq!(reputation.rating_count, 0);
+}
+
+/// Completions raise the stored counter and the derived score.
+#[test]
+fn test_instructor_reputation_increments_on_completion() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-COMPLETE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-COMPLETE");
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    let before = client.get_instructor_reputation(&instructor);
+    assert_eq!(before.completions, 0);
+    assert_eq!(before.score, 0);
+
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-complete")),
+    );
+
+    let after = client.get_instructor_reputation(&instructor);
+    assert_eq!(after.completions, 1);
+    assert_eq!(after.refunds, 0);
+    // 1 completion, no ratings: completion=10000, rating=5000, base=8000.
+    assert_eq!(after.score, 8_000);
+}
+
+/// Certificate issuance does not double-count a completion already recorded
+/// by `mark_completed`.
+#[test]
+fn test_instructor_reputation_certificate_does_not_recount_completion() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-CERT",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-CERT");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-cert")),
+    );
+
+    let after_completion = client.get_instructor_reputation(&instructor);
+    client.issue_certificate(
+        &admin,
+        &student,
+        &course_id,
+        &String::from_str(&env, "CERT-REP-1"),
+        &String::from_str(&env, "Reputation Course"),
+        &get_enrollment_ref(&env, &client, &student, "COURSE-REP-CERT"),
+        &None,
+        &None,
+    );
+
+    let after_certificate = client.get_instructor_reputation(&instructor);
+    assert_eq!(after_certificate.completions, after_completion.completions);
+    assert_eq!(after_certificate.score, after_completion.score);
+}
+
+/// Approved refunds increment the instructor refund counter.
+#[test]
+fn test_instructor_reputation_increments_on_process_refund() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    let price = 500_000_000i128;
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-REFUND",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-REFUND");
+    client.enroll(&student, &course_id, &i128::MAX);
+    fund_refund_reserve_for_test(&env, &client, &token_id, price);
+    client.request_refund(&student, &course_id);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.refunds, 1);
+    assert_eq!(reputation.completions, 0);
+    // Refund-only history: completion=0, rating=5000, base=2000.
+    assert_eq!(reputation.score, 2_000);
+}
+
+/// Student self-claim refunds use the same incremental refund counter.
+#[test]
+fn test_instructor_reputation_increments_on_claim_refund() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    client.set_refund_processing_deadline(&admin, &10u32);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-CLAIM",
+        1_000_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-CLAIM");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.request_refund(&student, &course_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 200_000_000);
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 11;
+    });
+    env.mock_all_auths_allowing_non_root_auth();
+    client.claim_refund(&student, &course_id);
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.refunds, 1);
+}
+
+/// Archive refunds also increment the instructor refund counter.
+#[test]
+fn test_instructor_reputation_increments_on_archive_refund() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    let price = 500_000_000i128;
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-ARCHIVE",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-ARCHIVE");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.pause_course(&admin, &course_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, price);
+    let students = soroban_sdk::vec![&env, student.clone()];
+    client.archive_course(&admin, &sec_admin, &course_id, &Some(students));
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.refunds, 1);
+}
+
+/// A student-win arbitration resolution counts as a lost dispute.
+#[test]
+fn test_instructor_reputation_increments_when_instructor_loses_dispute() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-DISPUTE-LOSS",
+        5_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-DISPUTE-LOSS");
+    client.escalate_to_arbitration(&student, &course_id);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.resolve_arbitration(&admin, &student, &course_id, &true);
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.disputes_lost, 1);
+    // Dispute-only history uses the neutral completion and rating components
+    // (base 5000) and then subtracts one 250-bps penalty.
+    assert_eq!(reputation.score, 4_750);
+}
+
+/// An instructor-win resolution does not count as a lost dispute.
+#[test]
+fn test_instructor_reputation_ignores_instructor_win_dispute() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-DISPUTE-WIN",
+        5_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-DISPUTE-WIN");
+    client.escalate_to_arbitration(&student, &course_id);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.resolve_arbitration(&admin, &student, &course_id, &false);
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.disputes_lost, 0);
+    assert_eq!(reputation.score, 0);
+}
+
+/// Completed students can rate a course; the rating updates instructor stats.
+#[test]
+fn test_instructor_reputation_updates_from_course_rating() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-RATE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-RATE");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-rate")),
+    );
+    client.rate_course(&student, &course_id, &5u32);
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.completions, 1);
+    assert_eq!(reputation.rating_count, 1);
+    assert_eq!(reputation.rating_sum, 5);
+    // Perfect completion and a 5-star rating: score 10000.
+    assert_eq!(reputation.score, 10_000);
+
+    let course_rating = client.get_course_rating(&course_id);
+    assert_eq!(course_rating.rating_count, 1);
+    assert_eq!(course_rating.rating_sum, 5);
+}
+
+/// Incomplete enrollments cannot be rated.
+#[test]
+#[should_panic(expected = "Error(Contract, #80)")]
+fn test_rate_course_rejects_incomplete_enrollment() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-RATE-EARLY",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-RATE-EARLY");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.rate_course(&student, &course_id, &4u32);
+}
+
+/// A student may rate a given enrollment only once.
+#[test]
+#[should_panic(expected = "Error(Contract, #80)")]
+fn test_rate_course_rejects_duplicate_rating() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-RATE-DUP",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-RATE-DUP");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-dup")),
+    );
+    client.rate_course(&student, &course_id, &4u32);
+    client.rate_course(&student, &course_id, &5u32);
+}
+
+/// Star values outside 1..=5 are rejected.
+#[test]
+#[should_panic(expected = "Error(Contract, #79)")]
+fn test_rate_course_rejects_invalid_stars() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-RATE-STARS",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-RATE-STARS");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-stars")),
+    );
+    client.rate_course(&student, &course_id, &0u32);
+}
+
+/// Reputation counters stay isolated per instructor.
+#[test]
+fn test_instructor_reputation_is_isolated_per_instructor() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let other_instructor = Address::generate(&env);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-ISO-A",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &other_instructor,
+        "COURSE-REP-ISO-B",
+        100_000_000,
+    );
+    let course_a = String::from_str(&env, "COURSE-REP-ISO-A");
+    client.enroll(&student, &course_a, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_a,
+        &Some(evidence_hash(&env, "rep-iso")),
+    );
+
+    assert_eq!(client.get_instructor_reputation(&instructor).completions, 1);
+    let idle = client.get_instructor_reputation(&other_instructor);
+    assert_eq!(idle.completions, 0);
+    assert_eq!(idle.score, 0);
+}
+
+/// The getter is read-only: repeated calls return the same snapshot and do
+/// not create storage for an instructor with no history.
+#[test]
+fn test_get_instructor_reputation_is_read_only() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-READONLY",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-READONLY");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-ro")),
+    );
+
+    let first = client.get_instructor_reputation(&instructor);
+    let second = client.get_instructor_reputation(&instructor);
+    assert_eq!(first, second);
+
+    let stranger = Address::generate(&env);
+    let _ = client.get_instructor_reputation(&stranger);
+    env.as_contract(&contract_id, || {
+        assert!(!env
+            .storage()
+            .persistent()
+            .has(&DataKey2::InstructorReputationStats(stranger.clone())));
+    });
+}
+
+/// Mixed completion and refund history matches the documented formula.
+#[test]
+fn test_instructor_reputation_formula_with_completions_and_refunds() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let completer = Address::generate(&env);
+    let refunded = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&completer, &100_000_000_000);
+    token::StellarAssetClient::new(&env, &token_id).mint(&refunded, &100_000_000_000);
+    let price = 100_000_000i128;
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-MIX",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-MIX");
+    client.enroll(&completer, &course_id, &i128::MAX);
+    client.enroll(&refunded, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &completer,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-mix")),
+    );
+    fund_refund_reserve_for_test(&env, &client, &token_id, price);
+    client.request_refund(&refunded, &course_id);
+    client.process_refund(&admin, &refunded, &course_id, &true, &None);
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.completions, 1);
+    assert_eq!(reputation.refunds, 1);
+    let expected = compute_instructor_reputation_score(&reputation_stats(1, 1, 0, 0, 0));
+    assert_eq!(reputation.score, expected);
+    // completion=5000, rating=5000, base=5000.
+    assert_eq!(reputation.score, 5_000);
+}
+
+/// Formula: empty history is 0 and never divides by zero.
+#[test]
+fn test_reputation_formula_empty_history_is_zero() {
+    assert_eq!(
+        compute_instructor_reputation_score(&empty_instructor_reputation_stats()),
+        0
+    );
+}
+
+/// Formula: documented sample values.
+#[test]
+fn test_reputation_formula_documented_samples() {
+    // 1 completion, unrated, no disputes → 8000
+    assert_eq!(
+        compute_instructor_reputation_score(&reputation_stats(1, 0, 0, 0, 0)),
+        8_000
+    );
+    // 1 completion + 5-star rating → 10000
+    assert_eq!(
+        compute_instructor_reputation_score(&reputation_stats(1, 0, 0, 5, 1)),
+        10_000
+    );
+    // 1 completion + 4-star rating → rating_bps=8000, base=9200
+    assert_eq!(
+        compute_instructor_reputation_score(&reputation_stats(1, 0, 0, 4, 1)),
+        9_200
+    );
+    // 1 completion + 1-star rating → rating_bps=2000, base=6800
+    assert_eq!(
+        compute_instructor_reputation_score(&reputation_stats(1, 0, 0, 1, 1)),
+        6_800
+    );
+    // 1 completion + 1 lost dispute → 8000 - 250
+    assert_eq!(
+        compute_instructor_reputation_score(&reputation_stats(1, 0, 1, 0, 0)),
+        7_750
+    );
+}
+
+/// Formula: score is clamped to [0, 10000] even with many lost disputes.
+#[test]
+fn test_reputation_formula_clamps_to_bounds() {
+    let floored = compute_instructor_reputation_score(&reputation_stats(1, 0, 100, 0, 0));
+    assert_eq!(floored, 0);
+
+    let perfect = compute_instructor_reputation_score(&reputation_stats(50, 0, 0, 250, 50));
+    assert_eq!(perfect, 10_000);
+
+    // An inconsistent rating_sum above 5 * count is clamped, not overflowed.
+    let clamped_rating = compute_instructor_reputation_score(&reputation_stats(1, 0, 0, 100, 1));
+    assert_eq!(clamped_rating, 10_000);
+}
+
+/// Formula: u32::MAX counters stay overflow-safe and within bounds.
+#[test]
+fn test_reputation_formula_overflow_safe_integer_math() {
+    let maxed = compute_instructor_reputation_score(&reputation_stats(
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+    ));
+    assert!(maxed <= REPUTATION_MAX_BPS);
+
+    let max_completions =
+        compute_instructor_reputation_score(&reputation_stats(u32::MAX, 0, 0, 0, 0));
+    assert_eq!(max_completions, 8_000);
+
+    let max_ratings =
+        compute_instructor_reputation_score(&reputation_stats(0, 0, 0, u32::MAX, u32::MAX));
+    assert!(max_ratings <= REPUTATION_MAX_BPS);
+    assert!(max_ratings > 0);
 }

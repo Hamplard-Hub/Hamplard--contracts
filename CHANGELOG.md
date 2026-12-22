@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Instructor reputation scoring (#978). Completions, refunds, lost arbitration disputes, and course ratings are stored incrementally per instructor. `get_instructor_reputation` is a read-only getter that returns those counters and a deterministic integer score in basis points. Completed students can submit a 1–5 star rating with `rate_course`. The formula is documented in `README.md` and on `compute_instructor_reputation_score`.
+
 ### Storage layout change
 
 - `Course` gains two fields, `total_refunded: i128` and `refund_count: u32`, updated by both refund paths (`process_refund` and `archive_course`) so admins can read per-course refund rates on-chain via `get_course`. `Course` is a `#[contracttype]` struct, so courses stored before this change lack the new keys and will not deserialize against the new type; redeploy fresh, or migrate existing `Course` / `ArchivedCourse` entries before upgrading a live contract.

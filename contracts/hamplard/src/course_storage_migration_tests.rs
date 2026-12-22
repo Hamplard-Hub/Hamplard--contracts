@@ -1,9 +1,19 @@
 use super::*;
+use soroban_sdk::testutils::Address as _;
 
 #[test]
 fn legacy_course_record_is_migrated_with_defaults() {
     let env = Env::default();
-    let contract_id = Address::generate(&env);
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let sec_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let contract_id = env.register(
+        HamplardContract,
+        (
+            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
+        ),
+    );
     let course_id = String::from_str(&env, "LEGACY-COURSE");
     let instructor = Address::generate(&env);
     let token = Address::generate(&env);

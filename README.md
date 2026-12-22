@@ -32,6 +32,7 @@ The contract provides the core rules for:
 - refund requests with proportional debits across every revenue recipient
 - certificate issuance, revocation challenges, and expiry tracking
 - arbitration cases, course waitlists, and platform-level safety controls
+- instructor reputation scoring from completions, refunds, lost disputes, and ratings
 - Soroban event emission for off-chain systems and indexers
 
 The detailed documentation below expands on the architecture, data model, contract functions, and deployment flow.
@@ -56,6 +57,7 @@ This is **Repo 1 of 3** in the Hamplard project:
 - [Revenue Split Logic](#revenue-split-logic)
 - [Refunds](#refunds)
 - [Certificate Verification](#certificate-verification)
+- [Instructor Reputation](#instructor-reputation)
 - [Events](#events)
 - [Error Codes](#error-codes)
 - [Project Structure](#project-structure)
@@ -257,6 +259,9 @@ pub struct Certificate {
 | `PendingUpgrade` | Proposed Wasm hash and upgrade time-lock ledger |
 | `EnrollmentStatus` | Enrollment lifecycle view returned by `get_enrollment_status` |
 | `InstructorStats` | Aggregate students, completions, and certificates per instructor |
+| `InstructorReputationStats` | Incremental completions, refunds, lost disputes, and rating totals per instructor |
+| `InstructorReputation` | Read-only reputation view: stored counters plus the computed score |
+| `CourseRatingStats` | Aggregate star-rating count and sum for a course |
 | `CertificateStatus` | Public verification state: `NotFound`, `Valid`, `Disputed`, `Revoked`, or `Expired` |
 
 ### `CourseStatus` state machine
@@ -321,7 +326,8 @@ Initialises the contract atomically at deployment time. The admin must sign.
 
 | Function | Signer | Description |
 |---|---|---|
-| `mark_completed(admin, student, course_id, evidence_hash)` | Admin (+ student when `evidence_hash` is `None`) | Mark an enrollment completed |
+| `mark_completed(admin, student, course_id, evidence_hash)` | Admin (+ student when `evidence_hash` is `None`) | Mark an enrollment completed and increment the instructor completion counter |
+| `rate_course(student, course_id, stars)` | Student | Rate a completed enrollment from 1 to 5 stars; updates course and instructor rating totals |
 | `issue_certificate(admin, student, course_id, certificate_id, course_title, enrollment_reference, expires_at_ledger, instructor_signature)` | Admin | Issue an on-chain certificate after completion |
 | `revoke_certificate(admin, certificate_id, reason)` | Admin | Start a revocation; an unchallenged revocation becomes permanent after the challenge period |
 | `challenge_revocation(student, certificate_id)` | Certificate holder | Record a dispute before the deadline; the certificate remains unverifiable pending admin review |
@@ -373,6 +379,9 @@ Initialises the contract atomically at deployment time. The admin must sign.
 | `get_approved_tokens(admin)` | `Vec<Address>` — current approved-token list (permissionless; `admin` is retained for client compatibility and ignored) |
 | `get_all_instructors(admin)` | `Vec<Address>` — registered instructor list (permissionless; `admin` is retained for client compatibility and ignored) |
 | `get_instructor_earnings(instructor, token)` | `i128` — withdrawable balance |
+| `get_instructor_stats(instructor)` | `InstructorStats` — students, completions, and certificates |
+| `get_instructor_reputation(instructor)` | `InstructorReputation` — stored reputation counters and computed score |
+| `get_course_rating(course_id)` | `CourseRatingStats` — aggregate star-rating count and sum |
 
 > The full, generated interface includes many more configuration and query
 > entrypoints. See the `#[contractimpl]` block in `lib.rs` for the exhaustive
@@ -496,6 +505,50 @@ Returns `true` only if the certificate exists, has not expired, and has no unres
 
 ---
 
+## Instructor Reputation
+
+Refund rate, dispute outcomes, and ratings are combined into a single on-chain trust signal. Counters are stored per lead instructor under `DataKey2::InstructorReputationStats` and updated incrementally:
+
+| Event | Counter |
+|---|---|
+| `mark_completed` | `completions += 1` |
+| `process_refund`, `claim_refund`, or archive refund | `refunds += 1` |
+| `resolve_arbitration(..., for_student = true)` | `disputes_lost += 1` |
+| `rate_course` after completion | `rating_sum += stars`, `rating_count += 1` |
+
+Certificate issuance does not increment `completions` again; the completion was already recorded by `mark_completed`. An instructor-win arbitration resolution does not increment `disputes_lost`.
+
+`get_instructor_reputation(instructor)` is read-only. It returns the stored counters and a `score` in basis points on `[0, 10_000]`. Instructors with no history return zeros and a score of `0`. The getter never panics and never divides by zero.
+
+### Formula
+
+Let `C` = completions, `R` = refunds, `D` = disputes lost, `S` = rating sum, and `N` = rating count.
+
+1. If `C = R = D = N = 0`, score = `0`.
+2. Completion component:
+   - if `C + R = 0`, use `5_000`
+   - otherwise `min(10_000, C * 10_000 / (C + R))`
+3. Rating component:
+   - if `N = 0`, use `5_000`
+   - otherwise `min(10_000, S * 10_000 / (N * 5))`
+4. Weighted base: `(completion_bps * 60 + rating_bps * 40) / 100`
+5. Each lost dispute subtracts `250` bps, floored at `0`.
+
+All arithmetic uses integer `u64` intermediates. Worked examples:
+
+| History | Score |
+|---|---:|
+| No activity | 0 |
+| 1 completion, unrated | 8_000 |
+| 1 completion and 1 refund, unrated | 5_000 |
+| 1 completion and one 5-star rating | 10_000 |
+| 1 completion and one 4-star rating | 9_200 |
+| 1 completion and 1 lost dispute, unrated | 7_750 |
+
+`rate_course(student, course_id, stars)` is allowed once per completed `(student, course_id)` enrollment. Stars must be in `1..=5`. The same rating updates `get_course_rating(course_id)`.
+
+---
+
 ## Events
 
 | Event name                    | Payload                                     | When                                      |
@@ -507,6 +560,7 @@ Returns `true` only if the certificate exists, has not expired, and has no unres
 | `course_archived`             | `course_id`                                 | Course archived                           |
 | `student_enrolled` | `(student, course_id, amount_paid, platform_fee, instructor_amount, ledger, treasury, payouts)` | Student enrolls and pays (single canonical enrollment event) |
 | `course_completed`            | `(course_id, student)`                      | Completion marked by admin                |
+| `course_rated`                | `(course_id, student, ledger, stars, instructor)` | Completed student rates a course     |
 | `certificate_issued`          | `(certificate_id, student, course_id, admin, issued_at_ledger, instructor, expires_at_ledger)` | Certificate issued |
 | `certificate_revoked`         | `certificate_id`                            | Certificate revoked                       |
 | `revocation_challenged`       | `(student, certificate_id, ledger)`          | Certificate holder disputes a revocation  |
@@ -603,6 +657,8 @@ Clients should match on `N`; the numeric values are part of the public interface
 | 48 | `WaitlistError` | Waitlist operation is invalid |
 | 49 | `UpgradeError` | Upgrade proposal, timelock, or execution state is invalid |
 | 50 | `InconsistentState` | Internal invariant or reserved-balance check failed |
+| 79 | `InvalidRating` | Star rating is outside the inclusive range 1–5 |
+| 80 | `RatingError` | Rating rejected because the enrollment is incomplete or already rated |
 
 ---
 
