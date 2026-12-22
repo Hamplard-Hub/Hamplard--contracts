@@ -714,6 +714,61 @@ fn test_enroll_uses_registered_course_fee_when_default_fee_changes() {
 }
 
 #[test]
+fn test_zero_course_fee_waiver_matches_quote_and_charge() {
+    let (env, contract_id, token_id, admin, _, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 1_000_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+
+    // Register while the token fee is zero to create a legacy zero fee field.
+    client.set_fee_config(&admin, &token_id, &0);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-FEE-WAIVER",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-FEE-WAIVER");
+    client.set_fee_config(&admin, &token_id, &2_000);
+    client.set_risk_fee_config(&admin, &500, &500_000_000, &700, &900);
+    client.set_risk_config_enabled(&admin, &true);
+
+    let legacy_quote = client.quote_enrollment(&course_id, &student);
+    assert!(legacy_quote.1 > price / 5);
+    assert!(client
+        .try_set_course_fee_waiver(&instructor, &course_id, &true)
+        .is_err());
+    assert_eq!(client.quote_enrollment(&course_id, &student), legacy_quote);
+
+    client.set_course_fee_waiver(&admin, &course_id, &true);
+    client.set_course_fee_waiver(&admin, &course_id, &false);
+    assert_eq!(client.quote_enrollment(&course_id, &student), legacy_quote);
+
+    client.set_course_fee_waiver(&admin, &course_id, &true);
+    let quote = client.quote_enrollment(&course_id, &student);
+    assert_eq!(quote, (price, 0, price));
+    assert!(client.enroll(&student, &course_id, &price));
+    let enrollment = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert_eq!(
+        (
+            enrollment.amount_paid,
+            enrollment.platform_amount,
+            enrollment.instructor_amount,
+        ),
+        quote,
+    );
+    assert_eq!(token::Client::new(&env, &token_id).balance(&treasury), 0);
+    assert_eq!(client.get_platform_fees_collected(&token_id), 0);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), price);
+}
+
+#[test]
 fn test_enroll_fee_honors_registered_override_as_floor() {
     let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
