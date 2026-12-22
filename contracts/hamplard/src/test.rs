@@ -527,6 +527,7 @@ fn test_enroll_success_with_payment_split() {
         &student,
         &String::from_str(&env, "COURSE-FASHION-001"),
         &i128::MAX,
+        &None,
     );
 
     // Check payment split: 20% to treasury, 80% credited as instructor earnings
@@ -587,7 +588,7 @@ fn test_enroll_rejects_before_enrollment_start_ledger() {
     let enrollment_start = env.ledger().sequence() + 10;
     client.set_enrollment_start_ledger(&instructor, &course_id, &Some(enrollment_start));
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 }
 
 #[test]
@@ -615,7 +616,7 @@ fn test_enroll_succeeds_at_enrollment_start_ledger() {
         l.sequence_number = enrollment_start;
     });
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let enrollment = client
         .get_enrollment(&student, &student, &course_id)
@@ -651,6 +652,7 @@ fn test_enroll_succeeds_when_instructor_is_contract_address() {
         &student,
         &String::from_str(&env, "COURSE-CONTRACT-INSTRUCTOR-001"),
         &i128::MAX,
+        &None,
     );
 
     let platform_share = price * 20 / 100;
@@ -700,6 +702,7 @@ fn test_enroll_uses_registered_course_fee_when_default_fee_changes() {
         &student,
         &String::from_str(&env, "COURSE-FEE-UPDATE-001"),
         &i128::MAX,
+        &None,
     );
 
     // Platform fee should now be 35% (new default), not 20%
@@ -755,7 +758,7 @@ fn test_enroll_fee_honors_registered_override_as_floor() {
     let instructor_share = price - platform_share;
     assert_eq!(quote, (price, platform_share, instructor_share));
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Platform fee should be 40% (registered override), not 10% (live
     // default): the rate validated at register_course() is the rate charged.
@@ -843,7 +846,7 @@ fn test_re_enroll_honors_registered_override_as_floor() {
         l.sequence_number += 1;
     });
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -885,6 +888,7 @@ fn test_enroll_zero_price_free_course() {
         &student,
         &String::from_str(&env, "COURSE-FREE-001"),
         &i128::MAX,
+        &None,
     );
 
     let enrollment = client
@@ -947,7 +951,7 @@ fn test_enroll_fee_overflow() {
     client.update_default_fee(&admin, &100u32);
 
     // This enroll should panic due to overflow in fee calculation
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 }
 
 #[test]
@@ -970,8 +974,8 @@ fn test_enroll_duplicate() {
     );
 
     let course_id = String::from_str(&env, "COURSE-PHOTO-001");
-    client.enroll(&student, &course_id, &i128::MAX);
-    client.enroll(&student, &course_id, &i128::MAX); // second enroll — should panic
+    client.enroll(&student, &course_id, &i128::MAX, &None);
+    client.enroll(&student, &course_id, &i128::MAX, &None); // second enroll — should panic
 }
 
 #[test]
@@ -993,7 +997,7 @@ fn test_enroll_admin_rejected() {
     );
 
     let course_id = String::from_str(&env, "COURSE-PHOTO-001");
-    client.enroll(&admin, &course_id, &i128::MAX); // should panic
+    client.enroll(&admin, &course_id, &i128::MAX, &None); // should panic
 }
 
 #[test]
@@ -1019,7 +1023,7 @@ fn test_enrollment_receipt_event_emitted_with_payment_breakdown() {
     let course_id = String::from_str(&env, "COURSE-EVENT-001");
     let ledger_before = env.ledger().sequence();
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Verify enrollment event was emitted with correct payment breakdown
     let events = env.events().all();
@@ -1123,6 +1127,7 @@ fn test_enroll_pending_course() {
         &student,
         &String::from_str(&env, "COURSE-PENDING"),
         &i128::MAX,
+        &None,
     );
 }
 
@@ -1151,7 +1156,7 @@ fn test_enroll_same_ledger_as_registration_rejected() {
     // Enrolling in the very same ledger the course was registered in must
     // be rejected, even though the course is already Active — a review
     // delay of at least one ledger sequence is required.
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 }
 
 #[test]
@@ -1178,6 +1183,7 @@ fn test_instructor_self_enrollment_rejected() {
         &instructor,
         &String::from_str(&env, "COURSE-SELF-ENROLL"),
         &i128::MAX,
+        &None,
     );
 }
 
@@ -1202,7 +1208,7 @@ fn test_is_enrolled_check() {
     let course_id = String::from_str(&env, "COURSE-LASH-001");
     assert!(!client.is_enrolled(&student, &course_id));
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     assert!(client.is_enrolled(&student, &course_id));
 }
 
@@ -1235,7 +1241,7 @@ fn test_full_lifecycle_enroll_complete_certify() {
     assert_eq!(client.has_completed(&student, &course_id), None);
 
     // Enroll
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     assert_eq!(client.has_completed(&student, &course_id), Some(false));
 
     // Mark completed
@@ -1294,7 +1300,7 @@ fn test_certificate_issued_event_contains_full_issuance_details() {
         500_000_000,
     );
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -1374,6 +1380,7 @@ fn test_certificate_requires_completion() {
         &student,
         &String::from_str(&env, "COURSE-NAILS-001"),
         &i128::MAX,
+        &None,
     );
 
     // Try to issue certificate without completing — should panic
@@ -1409,7 +1416,7 @@ fn test_issue_certificate_empty_course_title_rejected() {
     );
 
     let course_id = String::from_str(&env, "COURSE-EMPTY-TITLE-001");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -1451,7 +1458,7 @@ fn test_revoke_certificate() {
     let course_id = String::from_str(&env, "COURSE-MAKEUP-001");
     let cert_id = String::from_str(&env, "CERT-REVOKE-TEST");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -1514,7 +1521,7 @@ fn test_event_certificate_revoked() {
     let course_id = String::from_str(&env, "COURSE-EVENT-REVOKE");
     let cert_id = String::from_str(&env, "CERT-REVOKE-123");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -1602,7 +1609,7 @@ fn test_revoke_certificate_metadata_persisted() {
     let course_id = String::from_str(&env, "COURSE-AUDIT-001");
     let cert_id = String::from_str(&env, "CERT-AUDIT-TEST");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -1665,7 +1672,7 @@ fn test_reissue_certificate_after_issued_in_error_revocation() {
     let orig_cert_id = String::from_str(&env, "CERT-ORIG-001");
     let new_cert_id = String::from_str(&env, "CERT-NEW-001");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -1739,7 +1746,7 @@ fn test_reissue_blocked_after_non_error_revocation() {
     let cert_id = String::from_str(&env, "CERT-DISHONESTY-001");
     let replacement_id = String::from_str(&env, "CERT-DISHONESTY-002");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -1799,7 +1806,7 @@ fn test_issue_certificate_with_instructor_attestation() {
     let course_id = String::from_str(&env, "COURSE-SIGNED-001");
     let cert_id = String::from_str(&env, "CERT-SIGNED-001");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -1846,7 +1853,7 @@ fn test_issue_certificate_without_instructor_attestation() {
     let course_id = String::from_str(&env, "COURSE-UNSIGNED-001");
     let cert_id = String::from_str(&env, "CERT-UNSIGNED-001");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -1985,7 +1992,7 @@ fn test_multiple_students_same_course() {
     for _ in 0..5 {
         let s = Address::generate(&env);
         asset_client.mint(&s, &1_000_000_000);
-        client.enroll(&s, &course_id, &i128::MAX);
+        client.enroll(&s, &course_id, &i128::MAX, &None);
     }
 
     let course = client.get_course(&course_id).unwrap();
@@ -2051,9 +2058,9 @@ fn test_instructor_stats_aggregate_across_courses() {
     for s in [&alice, &bob, &carol] {
         asset_client.mint(s, &100_000_000_000);
     }
-    client.enroll(&alice, &course_a, &i128::MAX);
-    client.enroll(&bob, &course_a, &i128::MAX);
-    client.enroll(&carol, &course_b, &i128::MAX);
+    client.enroll(&alice, &course_a, &i128::MAX, &None);
+    client.enroll(&bob, &course_a, &i128::MAX, &None);
+    client.enroll(&carol, &course_b, &i128::MAX, &None);
 
     let stats = client.get_instructor_stats(&instructor);
     assert_eq!(
@@ -2164,6 +2171,7 @@ fn test_instructor_stats_are_isolated_per_instructor() {
         &student,
         &String::from_str(&env, "COURSE-ISO-A"),
         &i128::MAX,
+        &None,
     );
     client.mark_completed(
         &admin,
@@ -2204,7 +2212,7 @@ fn test_instructor_stats_track_re_enrollment() {
         100_000_000,
     );
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -2259,8 +2267,8 @@ fn test_instructor_stats_count_paid_and_free_enrollments_once() {
         0,
     );
 
-    client.enroll(&paid_student, &String::from_str(&env, "COURSE-PAID-STATS"), &i128::MAX);
-    client.enroll(&free_student, &String::from_str(&env, "COURSE-FREE-STATS"), &i128::MAX);
+    client.enroll(&paid_student, &String::from_str(&env, "COURSE-PAID-STATS"), &i128::MAX, &None);
+    client.enroll(&free_student, &String::from_str(&env, "COURSE-FREE-STATS"), &i128::MAX, &None);
     let mut batch_courses = Vec::new(&env);
     batch_courses.push_back(String::from_str(&env, "COURSE-PAID-STATS"));
     batch_courses.push_back(String::from_str(&env, "COURSE-FREE-STATS"));
@@ -2303,11 +2311,13 @@ fn test_instructor_lifetime_earnings_are_token_scoped() {
         &student_a,
         &String::from_str(&env, "COURSE-TOTAL-1"),
         &i128::MAX,
+        &None,
     );
     client.enroll(
         &student_b,
         &String::from_str(&env, "COURSE-TOTAL-2"),
         &i128::MAX,
+        &None,
     );
 
     let price1: i128 = 400_000_000;
@@ -2349,6 +2359,7 @@ fn test_instructor_lifetime_earnings_are_token_scoped() {
         &student_c,
         &String::from_str(&env, "COURSE-TOTAL-3"),
         &i128::MAX,
+        &None,
     );
 
     let price3: i128 = 300_000_000;
@@ -2410,7 +2421,7 @@ fn test_mark_completed_no_evidence_requires_student_auth() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-AUTH-1");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Call mark_completed with None.
     client.mark_completed(&admin, &student, &course_id, &None);
@@ -2448,7 +2459,7 @@ fn test_mark_completed_with_evidence_does_not_require_student_auth() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-AUTH-2");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Call mark_completed with evidence hash.
     let hash = evidence_hash(&env, "some_evidence_hash");
@@ -2495,7 +2506,7 @@ fn test_mark_completed_rejects_mismatched_enrollment_course_id() {
         "COURSE-COMPLETE-MISMATCH",
         100_000_000,
     );
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let mut enrollment = client
         .get_enrollment(&admin, &student, &course_id)
@@ -2535,7 +2546,7 @@ fn test_archive_course_blocked_by_active_enrollment() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-ARCHIVE-1");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Try to archive an Active course — must be Paused first
     client.archive_course(&admin, &sec_admin, &course_id, &None);
@@ -2565,8 +2576,8 @@ fn test_archive_course_with_refunds() {
     );
     let course_id = String::from_str(&env, "COURSE-REFUND");
 
-    client.enroll(&student_a, &course_id, &i128::MAX);
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
 
     assert_eq!(token_client.balance(&student_a), 500_000_000);
     assert_eq!(token_client.balance(&student_b), 500_000_000);
@@ -2631,8 +2642,8 @@ fn test_archive_course_emits_refund_issued_per_student() {
         price,
     );
     let course_id = String::from_str(&env, "course-refund-events");
-    client.enroll(&student_a, &course_id, &i128::MAX);
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
     client.pause_course(&admin, &course_id);
 
     fund_refund_reserve_for_test(&env, &client, &token_id, price * 20 / 100 * 2);
@@ -2708,7 +2719,7 @@ fn test_archive_course_incremental_refunds() {
     let course_id = String::from_str(&env, "COURSE-INCREMENTAL-REFUND");
 
     for student in &students {
-        client.enroll(student, &course_id, &i128::MAX);
+        client.enroll(student, &course_id, &i128::MAX, &None);
     }
 
     fund_refund_reserve_for_test(&env, &client, &token_id, price * 20 / 100 * 5);
@@ -2800,7 +2811,7 @@ fn test_enroll_insufficient_funds_rollback() {
 
     // The token transfer fails, so enroll() emits an EnrollmentFailed event
     // and returns without recording an enrollment or moving any funds.
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     assert!(!client.is_enrolled(&student, &course_id));
     // The failure trace records the scoped reason for off-chain consumers.
@@ -2859,7 +2870,7 @@ fn test_treasury_update_delay() {
     client.update_treasury(&admin, &sec_admin, &new_treasury);
 
     // Enroll student_1 immediately - fee should still go to the old treasury
-    client.enroll(&student_1, &course_id, &i128::MAX);
+    client.enroll(&student_1, &course_id, &i128::MAX, &None);
     let platform_fee = price * 20 / 100;
     assert_eq!(token_client.balance(&treasury), platform_fee);
     assert_eq!(token_client.balance(&new_treasury), 0);
@@ -2870,7 +2881,7 @@ fn test_treasury_update_delay() {
     });
 
     // Enroll student_2 - fee should now go to the new treasury
-    client.enroll(&student_2, &course_id, &i128::MAX);
+    client.enroll(&student_2, &course_id, &i128::MAX, &None);
     assert_eq!(token_client.balance(&treasury), platform_fee); // unchanged
     assert_eq!(token_client.balance(&new_treasury), platform_fee); // new treasury receives it
 }
@@ -3002,7 +3013,7 @@ fn test_issue_certificate_title_too_long() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-TITLE-LEN");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -3041,7 +3052,7 @@ fn test_issue_certificate_id_too_long() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-CERT-ID-LEN");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -3352,6 +3363,7 @@ fn test_enroll_with_non_whitelisted_token_fails() {
         &student,
         &String::from_str(&env, "COURSE-DELISTED"),
         &i128::MAX,
+        &None,
     );
 }
 
@@ -3377,7 +3389,7 @@ fn test_enroll_succeeds_after_token_removed_from_whitelist_is_re_added() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     assert!(client.is_enrolled(&student, &course_id));
 }
 
@@ -3468,7 +3480,7 @@ fn test_certificate_id_collision_across_courses() {
     // Student A completes course A and receives cert
     let student_a = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student_a, &1_000_000_000);
-    client.enroll(&student_a, &course_a, &i128::MAX);
+    client.enroll(&student_a, &course_a, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student_a,
@@ -3489,7 +3501,7 @@ fn test_certificate_id_collision_across_courses() {
     // Student B completes course B — attempt to reuse the same cert ID must fail
     let student_b = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student_b, &1_000_000_000);
-    client.enroll(&student_b, &course_b, &i128::MAX);
+    client.enroll(&student_b, &course_b, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student_b,
@@ -3663,7 +3675,7 @@ fn test_old_admin_rejected_for_all_admin_only_functions_after_transfer() {
 
     // New admin approves for real so downstream calls have an active course.
     client.approve_course(&new_admin, &course_id);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // mark_completed — old admin must be rejected
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3764,7 +3776,7 @@ fn test_old_admin_rejected_for_all_admin_only_functions_after_transfer() {
         l.sequence_number += 1;
     });
     client.approve_course(&new_admin, &refund_course_id);
-    client.enroll(&refund_student, &refund_course_id, &i128::MAX);
+    client.enroll(&refund_student, &refund_course_id, &i128::MAX, &None);
     client.request_refund(&refund_student, &refund_course_id);
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3862,7 +3874,7 @@ fn test_get_enrollment_returns_none_after_ttl_expiry() {
     let course_id = String::from_str(&env, "COURSE-TTL-EXPIRY");
 
     // Enroll the student — record is written with PERSISTENT_TTL_EXTEND_TO ledgers of TTL.
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Confirm the record exists before simulating expiry.
     let before = client.get_enrollment(&student, &student, &course_id);
@@ -3905,7 +3917,7 @@ fn test_enrollment_persists_after_long_ledger_advance() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-TTL-001");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Advance ledger well beyond the old 100_000 minimum TTL threshold
     env.ledger().with_mut(|l| {
@@ -3940,7 +3952,7 @@ fn test_enrollment_ttl_extended_on_write() {
         200_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-TTL-002");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 5_000_000;
@@ -4274,7 +4286,7 @@ fn test_mark_completed_unauthorized_includes_operation() {
     );
 
     let course_id = String::from_str(&env, "COURSE-COMPLETE-UNAUTH");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Instructor (not admin) tries to mark as completed — should panic with operation name
     client.mark_completed(&instructor, &student, &course_id, &None);
@@ -4474,7 +4486,7 @@ fn test_revoke_certificate_unauthorized_includes_operation() {
     );
 
     let course_id = String::from_str(&env, "COURSE-REVOKE-UNAUTH");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
     let cert_id = String::from_str(&env, "CERT-REVOKE-UNAUTH-001");
     let course_title = String::from_str(&env, "Revoke Test Course");
@@ -4522,7 +4534,7 @@ fn test_instructor_earnings_accumulate_and_withdraw() {
     );
     let course_id = String::from_str(&env, "COURSE-EARN-001");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let instructor_share = price * 80 / 100;
     assert_eq!(
@@ -4597,7 +4609,7 @@ fn test_multiple_enrollments_aggregate_earnings() {
     for _ in 0..3 {
         let s = Address::generate(&env);
         asset_client.mint(&s, &1_000_000_000);
-        client.enroll(&s, &course_id, &i128::MAX);
+        client.enroll(&s, &course_id, &i128::MAX, &None);
     }
 
     let instructor_share_per = price * 80 / 100;
@@ -4629,6 +4641,7 @@ fn test_unauthorized_instructor_withdraw_fails() {
         &student,
         &String::from_str(&env, "COURSE-EARN-AUTH"),
         &i128::MAX,
+        &None,
     );
 
     let impostor = Address::generate(&env);
@@ -4657,6 +4670,7 @@ fn test_double_withdrawal_prevented() {
         &student,
         &String::from_str(&env, "COURSE-EARN-DBL"),
         &i128::MAX,
+        &None,
     );
 
     client.withdraw_all_earnings(&instructor, &token_id, &None);
@@ -4696,7 +4710,7 @@ fn enroll_one(
         course,
         500_000_000,
     );
-    client.enroll(&student, &String::from_str(env, course), &i128::MAX);
+    client.enroll(&student, &String::from_str(env, course), &i128::MAX, &None);
     500_000_000 * 80 / 100
 }
 
@@ -5169,7 +5183,7 @@ fn test_verify_certificate_returns_true_for_valid_cert() {
     let course_id = String::from_str(&env, "COURSE-VERIFY-001");
     let cert_id = String::from_str(&env, "CERT-VERIFY-001");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -5211,7 +5225,7 @@ fn test_verify_certificate_returns_false_for_revoked_cert() {
     let course_id = String::from_str(&env, "COURSE-VERIFY-002");
     let cert_id = String::from_str(&env, "CERT-VERIFY-002");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -5279,7 +5293,7 @@ fn test_verify_certificate_false_does_not_mutate_state() {
     let course_id = String::from_str(&env, "COURSE-VERIFY-003");
     let cert_id = String::from_str(&env, "CERT-VERIFY-003");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -5349,7 +5363,7 @@ fn test_get_certificate_status_valid_and_revoked() {
     let course_id = String::from_str(&env, "COURSE-STATUS-001");
     let cert_id = String::from_str(&env, "CERT-STATUS-001");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -5418,7 +5432,7 @@ fn test_get_certificate_status_expired() {
     let course_id = String::from_str(&env, "COURSE-STATUS-002");
     let cert_id = String::from_str(&env, "CERT-STATUS-002");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -5476,7 +5490,7 @@ fn test_get_certificate_status_expired_before_pending_revocation() {
     let course_id = String::from_str(&env, "COURSE-STATUS-003");
     let cert_id = String::from_str(&env, "CERT-STATUS-003");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -5549,6 +5563,7 @@ fn test_enroll_at_capacity_succeeds() {
         &student,
         &String::from_str(&env, "COURSE-CAP-EXACT"),
         &i128::MAX,
+        &None,
     );
 
     let course = client
@@ -5585,8 +5600,8 @@ fn test_enroll_beyond_capacity_rejected() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student_b, &1_000_000_000);
 
     let course_id = String::from_str(&env, "COURSE-CAP-FULL");
-    client.enroll(&student_a, &course_id, &i128::MAX); // fills the one seat
-    client.enroll(&student_b, &course_id, &i128::MAX); // must panic
+    client.enroll(&student_a, &course_id, &i128::MAX, &None); // fills the one seat
+    client.enroll(&student_b, &course_id, &i128::MAX, &None); // must panic
 }
 
 #[test]
@@ -5612,7 +5627,7 @@ fn test_refund_releases_capacity_for_new_student() {
     asset_client.mint(&student_a, &1_000_000_000);
     asset_client.mint(&student_b, &1_000_000_000);
 
-    client.enroll(&student_a, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
     assert_eq!(client.get_course(&course_id).unwrap().total_enrollments, 1);
 
     client.request_refund(&student_a, &course_id);
@@ -5623,7 +5638,7 @@ fn test_refund_releases_capacity_for_new_student() {
     assert_eq!(after_refund.total_enrollments, 0);
     assert_eq!(after_refund.active_enrollments, 0);
 
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
     let after_enroll = client.get_course(&course_id).unwrap();
     assert_eq!(after_enroll.total_enrollments, 1);
     assert_eq!(after_enroll.active_enrollments, 1);
@@ -5657,7 +5672,7 @@ fn test_enroll_unlimited_capacity() {
     for _ in 0..5 {
         let s = Address::generate(&env);
         asset_client.mint(&s, &1_000_000_000);
-        client.enroll(&s, &course_id, &i128::MAX);
+        client.enroll(&s, &course_id, &i128::MAX, &None);
     }
 
     let course = client.get_course(&course_id).unwrap();
@@ -5705,6 +5720,7 @@ fn test_batch_enroll_respects_capacity() {
         &first_student,
         &String::from_str(&env, "COURSE-BATCH-CAP-FULL"),
         &i128::MAX,
+        &None,
     );
 
     let student = Address::generate(&env);
@@ -5781,7 +5797,7 @@ fn test_enroll_total_earned_overflow() {
         env.storage().persistent().set(&course_key, &course);
     });
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 }
 
 #[test]
@@ -5928,7 +5944,7 @@ fn test_get_enrollment_authorized_access() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-AUTH-GET");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Student can access
     let enrollment = client
@@ -5965,7 +5981,7 @@ fn test_get_enrollment_is_permissionless() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-AUTH-GET-UNAUTH");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     env.mock_auths(&[]);
     let enrollment = client
@@ -6036,7 +6052,7 @@ fn test_concurrent_completion() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-CONCURRENCY");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     client.mark_completed(
         &admin,
@@ -6245,7 +6261,7 @@ fn test_course_certificate_id_collision_verification() {
     });
 
     // Enroll and complete
-    client.enroll(&student, &matching_id, &i128::MAX);
+    client.enroll(&student, &matching_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -6356,7 +6372,7 @@ fn test_certificate_expiry_behavior() {
         "COURSE-EXPIRY",
         100_000_000,
     );
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
 
     // Issue certificate with expiry at ledger 1000
@@ -6407,7 +6423,7 @@ fn test_issue_certificate_past_expiry_panics() {
         "COURSE-PAST-EXP",
         100_000_000,
     );
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
 
     env.ledger().with_mut(|l| {
@@ -6446,7 +6462,7 @@ fn test_issue_certificate_current_ledger_expiry_panics() {
         "COURSE-CUR-EXP",
         100_000_000,
     );
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
 
     env.ledger().with_mut(|l| {
@@ -6689,6 +6705,7 @@ fn test_blocked_student_cannot_enroll() {
         &student,
         &String::from_str(&env, "BLOCKED-STUDENT-COURSE"),
         &i128::MAX,
+        &None,
     );
 }
 
@@ -6771,7 +6788,7 @@ fn test_refund_lifecycle() {
     assert_eq!(client.get_refund_window(), 10u32);
 
     // Enroll
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     assert!(client.is_enrolled(&student, &course_id));
 
     // Request refund
@@ -6815,7 +6832,7 @@ fn test_refund_request_outside_window_fails() {
     let course_id = String::from_str(&env, "COURSE-REFUND-EXP");
     client.update_refund_window(&admin, &5u32);
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Advance ledger sequence by 6
     env.ledger().with_mut(|l| {
@@ -6844,7 +6861,7 @@ fn test_refund_rejection() {
     );
 
     let course_id = String::from_str(&env, "COURSE-REJECT");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     client.request_refund(&student, &course_id);
     env.mock_all_auths_allowing_non_root_auth();
@@ -6882,6 +6899,7 @@ fn test_frozen_instructor_enrollment_blocked() {
         &student,
         &String::from_str(&env, "PRE-FREEZE-COURSE"),
         &i128::MAX,
+        &None,
     );
 }
 
@@ -6910,7 +6928,7 @@ fn test_has_completed_distinguishes_absent_enrollment_from_incomplete() {
 
     assert_eq!(client.has_completed(&student, &course_id), None);
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     assert_eq!(client.has_completed(&student, &course_id), Some(false));
 
     client.mark_completed(
@@ -6949,7 +6967,7 @@ fn test_re_enroll_rejected_when_platform_enrollment_cap_reached() {
         100_000_000,
     );
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -7003,7 +7021,7 @@ fn test_re_enroll_revalidates_prerequisite_certificate() {
     client.set_prerequisite_courses(&instructor, &advanced_id, &prereqs);
 
     // Complete the prerequisite and earn its certificate.
-    client.enroll(&student, &prereq_id, &i128::MAX);
+    client.enroll(&student, &prereq_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -7022,7 +7040,7 @@ fn test_re_enroll_revalidates_prerequisite_certificate() {
     );
 
     // The student is then allowed into the advanced course and finishes it.
-    client.enroll(&student, &advanced_id, &i128::MAX);
+    client.enroll(&student, &advanced_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -7063,7 +7081,7 @@ fn test_re_enroll_still_succeeds_when_guards_pass() {
         200_000_000,
     );
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -7107,7 +7125,7 @@ fn test_re_enroll_after_completion_succeeds() {
     );
     let course_id = String::from_str(&env, "COURSE-REENROLL-001");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -7163,7 +7181,7 @@ fn test_enroll_and_re_enroll_return_bool_and_update_counters_once() {
     );
     let course_id = String::from_str(&env, "COURSE-REENROLL-BOOL");
 
-    assert!(client.enroll(&student, &course_id, &i128::MAX));
+    assert!(client.enroll(&student, &course_id, &i128::MAX, &None));
     assert_eq!(client.get_total_active_enrollments(), 1);
 
     client.mark_completed(
@@ -7221,7 +7239,7 @@ fn test_re_enroll_archives_original_completion_and_certificate() {
     let course_id = String::from_str(&env, "COURSE-REENROLL-002");
     let cert_id = String::from_str(&env, "CERT-REENROLL-002");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -7325,7 +7343,7 @@ fn test_events_emitted_for_admin_operations() {
     env.ledger().with_mut(|l| {
         l.sequence_number += 1;
     });
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     let expected_evidence = Some(evidence_hash(&env, "evidence"));
     client.mark_completed(&admin, &student, &course_id, &expected_evidence);
     let (event_course_id, event_student, event_admin, event_evidence, event_ledger): (
@@ -7568,7 +7586,7 @@ fn test_re_enroll_before_completion_fails() {
     );
     let course_id = String::from_str(&env, "COURSE-REENROLL-004");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     // Not completed — must panic
     client.re_enroll(&student, &course_id, &i128::MAX);
 }
@@ -7593,7 +7611,7 @@ fn test_re_enroll_multiple_times_accumulates_history() {
     let course_id = String::from_str(&env, "COURSE-REENROLL-005");
 
     // First attempt: normal enroll, complete, then re-enroll (archives attempt 1)
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -7650,7 +7668,7 @@ fn test_get_enrollment_history_is_permissionless() {
     );
     let course_id = String::from_str(&env, "COURSE-REENROLL-006");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -7686,7 +7704,7 @@ fn test_get_enrollment_student_succeeds_without_course_entry() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-NO-ENTRY-374");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Simulate the course entry being removed (TTL expiry).
     env.storage()
@@ -7719,7 +7737,7 @@ fn test_get_enrollment_admin_succeeds_without_course_entry() {
         200_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-NO-ENTRY-ADM-374");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -7838,7 +7856,7 @@ fn test_process_refund_event_includes_admin() {
     );
     let course_id = String::from_str(&env, "COURSE-REFUND-ATTR");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
     env.mock_all_auths_allowing_non_root_auth();
     client.process_refund(&admin, &student, &course_id, &true, &None);
@@ -7886,7 +7904,7 @@ fn test_process_refund_emits_refund_issued_with_split() {
         price,
     );
     let course_id = String::from_str(&env, "COURSE-REFUND-EVENT-SPLIT");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
     env.mock_all_auths_allowing_non_root_auth();
     client.process_refund(&admin, &student, &course_id, &true, &None);
@@ -7968,7 +7986,7 @@ fn test_get_certificate_authorized_roles() {
         500_000_000,
     );
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -8020,7 +8038,7 @@ fn test_get_certificate_is_permissionless() {
         500_000_000,
     );
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -8082,7 +8100,7 @@ fn test_certificate_student_b_without_enrollment_panics() {
     let cert_id = String::from_str(&env, "CERT-SECURE-B");
 
     // Enroll and complete student_a only
-    client.enroll(&student_a, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student_a,
@@ -8127,7 +8145,7 @@ fn test_certificate_student_matches_enrollment() {
     let cert_id = String::from_str(&env, "CERT-SECURE");
 
     // Enroll and complete student_a
-    client.enroll(&student_a, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student_a,
@@ -8302,7 +8320,7 @@ fn test_mark_completed_before_min_duration_fails() {
     );
     let course_id = String::from_str(&env, "COURSE-MIN-DURATION-1");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Only 1 ledger has elapsed since enrollment — far short of the 50
     // required — so this must panic.
@@ -8335,7 +8353,7 @@ fn test_mark_completed_after_min_duration_succeeds() {
     );
     let course_id = String::from_str(&env, "COURSE-MIN-DURATION-2");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 50;
@@ -8395,7 +8413,7 @@ fn test_mark_completed_default_zero_delay_allows_immediate_completion() {
     );
     let course_id = String::from_str(&env, "COURSE-MIN-DURATION-3");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -8433,7 +8451,7 @@ fn test_enroll_rejected_for_just_paused_course() {
     // Course is paused in the same call frame just before enrollment is
     // attempted — must still be rejected.
     client.pause_course(&admin, &course_id);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 }
 
 // ============================================================
@@ -8462,7 +8480,7 @@ fn test_issue_certificate_empty_id_rejected() {
     );
 
     let course_id = String::from_str(&env, "COURSE-EMPTY-CERT");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -8505,7 +8523,7 @@ fn test_revoke_certificate_double_revocation_rejected() {
     );
 
     let course_id = String::from_str(&env, "COURSE-REVOKE-DBL");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -8558,7 +8576,7 @@ fn test_revoke_certificate_metadata_unchanged_after_rejected_double_revoke() {
 
     let course_id = String::from_str(&env, "COURSE-IMMUTABLE-001");
     let cert_id = String::from_str(&env, "CERT-IMMUTABLE-001");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -8636,7 +8654,7 @@ fn test_revoke_certificate_id_cannot_be_reused_to_unrevoke() {
     let cert_id = String::from_str(&env, "CERT-REUSE-SHARED");
 
     // Issue and revoke a certificate under course A.
-    client.enroll(&student_a, &course_a, &i128::MAX);
+    client.enroll(&student_a, &course_a, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student_a,
@@ -8658,7 +8676,7 @@ fn test_revoke_certificate_id_cannot_be_reused_to_unrevoke() {
     // A completely unrelated enrollment must not be able to reuse the same
     // certificate ID to create a fresh, non-revoked record — doing so would
     // effectively "un-revoke" the credential under that ID.
-    client.enroll(&student_b, &course_b, &i128::MAX);
+    client.enroll(&student_b, &course_b, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student_b,
@@ -8716,7 +8734,7 @@ fn test_mark_completed_panics_when_enrollment_expired() {
     client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
 
     // Student enrolls
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Advance ledger past the expiry window
     env.ledger().with_mut(|l| {
@@ -8756,7 +8774,7 @@ fn test_has_completed_returns_false_when_enrollment_expired() {
     client.set_enrollment_expiry(&instructor, &course_id, &Some(50u32));
 
     // Student enrolls
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Before expiry: has_completed should be false (not completed yet)
     assert_ne!(client.has_completed(&student, &course_id), Some(true));
@@ -8794,7 +8812,7 @@ fn test_has_completed_returns_true_when_completed_before_expiry() {
     client.set_enrollment_expiry(&instructor, &course_id, &Some(1000u32));
 
     // Student enrolls and completes within the window
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -8831,7 +8849,7 @@ fn test_enrollment_expiry_none_allows_completion_at_any_time() {
     let course_id = String::from_str(&env, "COURSE-NO-EXPIRY");
 
     // No expiry set (default None) — student enrolls
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Advance many ledgers
     env.ledger().with_mut(|l| {
@@ -8873,11 +8891,11 @@ fn test_set_enrollment_expiry_does_not_apply_retroactively() {
 
     // Initial expiry is 100 ledgers; student_before snapshots 100 ledgers
     client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
-    client.enroll(&student_before, &course_id, &i128::MAX);
+    client.enroll(&student_before, &course_id, &i128::MAX, &None);
 
     // Instructor shortens expiry to 10 ledgers; only student_after snapshots 10 ledgers
     client.set_enrollment_expiry(&instructor, &course_id, &Some(10u32));
-    client.enroll(&student_after, &course_id, &i128::MAX);
+    client.enroll(&student_after, &course_id, &i128::MAX, &None);
 
     // Advance 20 ledgers: student_after is expired, student_before is still within 100 ledgers
     env.ledger().with_mut(|l| {
@@ -8923,7 +8941,7 @@ fn test_expire_enrollment_releases_active_counters_and_emits_event() {
     );
     let course_id = String::from_str(&env, "COURSE-EXPIRE-COUNTERS");
     client.set_enrollment_expiry(&instructor, &course_id, &Some(50u32));
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let before = client.get_course(&course_id).unwrap();
     assert_eq!(before.active_enrollments, 1);
@@ -8975,7 +8993,7 @@ fn test_expire_enrollment_promotes_next_waitlisted_student() {
     client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
     client.set_enrollment_expiry(&instructor, &course_id, &Some(50u32));
 
-    client.enroll(&enrolled, &course_id, &i128::MAX);
+    client.enroll(&enrolled, &course_id, &i128::MAX, &None);
     client.join_waitlist(&first, &course_id);
     client.join_waitlist(&second, &course_id);
 
@@ -9018,10 +9036,10 @@ fn test_expire_enrollment_skips_blocked_waitlisted_student_and_clears_when_empty
     client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
     client.set_enrollment_expiry(&instructor, &course_id, &Some(50u32));
 
-    client.enroll(&enrolled, &course_id, &i128::MAX);
+    client.enroll(&enrolled, &course_id, &i128::MAX, &None);
     client.join_waitlist(&blocked, &course_id);
     client.join_waitlist(&eligible, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &String::from_str(&env, "blocked"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -9058,9 +9076,9 @@ fn test_expire_enrollment_all_blocked_waitlist_clears_without_promotion() {
     client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
     client.set_enrollment_expiry(&instructor, &course_id, &Some(50u32));
 
-    client.enroll(&enrolled, &course_id, &i128::MAX);
+    client.enroll(&enrolled, &course_id, &i128::MAX, &None);
     client.join_waitlist(&blocked, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &String::from_str(&env, "blocked"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -9096,7 +9114,7 @@ fn test_expire_enrollment_before_expiry_rejected() {
     );
     let course_id = String::from_str(&env, "COURSE-EXPIRE-EARLY");
     client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     client.expire_enrollment(&student, &course_id);
 }
@@ -9120,7 +9138,7 @@ fn test_expire_enrollment_cannot_decrement_twice() {
     );
     let course_id = String::from_str(&env, "COURSE-EXPIRE-TWICE");
     client.set_enrollment_expiry(&instructor, &course_id, &Some(10u32));
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 20;
@@ -9148,7 +9166,7 @@ fn test_expire_enrollment_rejects_completed_enrollment() {
     );
     let course_id = String::from_str(&env, "COURSE-EXPIRE-COMPLETED");
     client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -9180,7 +9198,7 @@ fn test_expire_enrollment_requires_course_expiry() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-EXPIRE-NONE");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 10_000;
@@ -9222,7 +9240,7 @@ fn test_enrollment_status_active_after_enroll() {
     );
     let course_id = String::from_str(&env, "COURSE-STATUS-ACTIVE");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     assert_eq!(
         client.get_enrollment_status(&student, &course_id),
@@ -9248,7 +9266,7 @@ fn test_enrollment_status_expired_after_ledger_advances() {
     );
     let course_id = String::from_str(&env, "COURSE-STATUS-EXPIRED");
     client.set_enrollment_expiry(&instructor, &course_id, &Some(10u32));
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 20;
@@ -9279,7 +9297,7 @@ fn test_enrollment_status_completed_precedes_expiry() {
     );
     let course_id = String::from_str(&env, "COURSE-STATUS-COMPLETED");
     client.set_enrollment_expiry(&instructor, &course_id, &Some(10u32));
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -9315,7 +9333,7 @@ fn test_enrollment_status_refunded_after_refund_archive() {
     );
     let course_id = String::from_str(&env, "COURSE-STATUS-REFUNDED");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
     env.mock_all_auths_allowing_non_root_auth();
     client.process_refund(&admin, &student, &course_id, &true, &None);
@@ -9352,7 +9370,7 @@ fn test_certificate_issued_by_matches_contract_address() {
     let course_id = String::from_str(&env, "COURSE-ISSUED-BY-001");
     let cert_id = String::from_str(&env, "CERT-ISSUED-BY-001");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -9398,7 +9416,7 @@ fn test_certificate_issued_by_is_not_admin_or_instructor() {
     let course_id = String::from_str(&env, "COURSE-ISSUED-BY-002");
     let cert_id = String::from_str(&env, "CERT-ISSUED-BY-002");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -9455,7 +9473,7 @@ fn test_certificate_issued_by_persists_after_revocation() {
     let course_id = String::from_str(&env, "COURSE-ISSUED-BY-003");
     let cert_id = String::from_str(&env, "CERT-ISSUED-BY-003");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -9516,7 +9534,7 @@ fn test_multiple_certificates_share_same_issued_by() {
     let cert_a = String::from_str(&env, "CERT-MULTI-ISSUED-A");
     let cert_b = String::from_str(&env, "CERT-MULTI-ISSUED-B");
 
-    client.enroll(&student_a, &course_a, &i128::MAX);
+    client.enroll(&student_a, &course_a, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student_a,
@@ -9534,7 +9552,7 @@ fn test_multiple_certificates_share_same_issued_by() {
         &None,
     );
 
-    client.enroll(&student_b, &course_b, &i128::MAX);
+    client.enroll(&student_b, &course_b, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student_b,
@@ -9612,7 +9630,7 @@ fn test_refund_request_within_window_succeeds() {
     );
     let course_id = String::from_str(&env, "COURSE-WINDOW-IN");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Advance well within the window
     env.ledger().with_mut(|l| {
@@ -9649,7 +9667,7 @@ fn test_refund_request_at_window_boundary_succeeds() {
     );
     let course_id = String::from_str(&env, "COURSE-WINDOW-BOUND");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     let enrolled_at = env.ledger().sequence();
 
     // Advance to exactly enrolled_at + window
@@ -9687,7 +9705,7 @@ fn test_refund_request_one_ledger_past_window_rejected() {
     );
     let course_id = String::from_str(&env, "COURSE-WINDOW-PAST");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     let enrolled_at = env.ledger().sequence();
 
     // One ledger beyond the window
@@ -9721,7 +9739,7 @@ fn test_refund_request_far_past_window_rejected() {
     );
     let course_id = String::from_str(&env, "COURSE-WINDOW-FAR");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Advance far past the window while keeping the instance accessible.
     env.ledger().with_mut(|l| {
@@ -9755,7 +9773,7 @@ fn test_admin_can_extend_refund_window_after_init() {
     );
     let course_id = String::from_str(&env, "COURSE-WINDOW-EXT");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     let enrolled_at = env.ledger().sequence();
 
     // Advance 6 ledgers — would exceed the old window of 5
@@ -9796,7 +9814,7 @@ fn test_refund_window_zero_rejects_all_requests() {
     );
     let course_id = String::from_str(&env, "COURSE-WINDOW-ZERO");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     // Even a single ledger advance places elapsed > 0 == window
     env.ledger().with_mut(|l| {
         l.sequence_number += 1;
@@ -9954,7 +9972,7 @@ fn test_enroll_insufficient_balance_emits_event_and_returns_gracefully() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &100);
 
     // Enroll should return gracefully (not panic) when try_transfer fails
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Verify enrollment_failed event was emitted with INSUFFICIENT_BALANCE
     let mut found_event = false;
@@ -10059,7 +10077,7 @@ fn test_enroll_failure_leaves_no_state_changes() {
     let contract_balance_before = token_client.balance(&contract_id);
 
     // Attempt enrollment (will fail due to insufficient balance)
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Verify no enrollment record exists
     assert!(!client.is_enrolled(&student, &course_id));
@@ -10113,7 +10131,7 @@ fn test_enrollment_failed_event_payload_structure() {
 
     let ledger_before = env.ledger().sequence();
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Verify event structure matches EnrollmentFailed type
     let mut found = false;
@@ -10172,9 +10190,9 @@ fn test_multiple_failed_enrollments_emit_separate_events() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student_c, &300);
 
     // All three enrollments should fail
-    client.enroll(&student_a, &course_id, &i128::MAX);
-    client.enroll(&student_b, &course_id, &i128::MAX);
-    client.enroll(&student_c, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
+    client.enroll(&student_c, &course_id, &i128::MAX, &None);
 
     // Count enrollment_failed events
     let mut event_count = 0;
@@ -10223,7 +10241,7 @@ fn test_re_enroll_insufficient_balance_emits_event() {
 
     // First enrollment: give sufficient balance, enroll, complete
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -10303,7 +10321,7 @@ fn test_enroll_failure_does_not_increment_circuit_breaker_counter() {
     for i in 0..5 {
         let student = Address::generate(&env);
         token::StellarAssetClient::new(&env, &token_id).mint(&student, &100);
-        client.enroll(&student, &course_id, &i128::MAX);
+        client.enroll(&student, &course_id, &i128::MAX, &None);
     }
 
     // The 6th attempt should trigger the circuit breaker panic (threshold is 5)
@@ -10311,7 +10329,7 @@ fn test_enroll_failure_does_not_increment_circuit_breaker_counter() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student_6, &100);
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.enroll(&student_6, &course_id, &i128::MAX);
+        client.enroll(&student_6, &course_id, &i128::MAX, &None);
     }));
 
     assert!(
@@ -10626,7 +10644,7 @@ fn test_content_hash_survives_enroll_and_completion() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -10728,6 +10746,7 @@ fn test_platform_pause_lifecycle_end_to_end() {
         &student,
         &String::from_str(&env, "COURSE-PAUSE-TEST"),
         &i128::MAX,
+        &None,
     );
     assert!(client.is_enrolled(&student, &String::from_str(&env, "COURSE-PAUSE-TEST")));
 
@@ -10751,6 +10770,7 @@ fn test_platform_pause_lifecycle_end_to_end() {
             &student2,
             &String::from_str(&env, "COURSE-PAUSE-TEST"),
             &i128::MAX,
+        &None,
         );
     }));
     assert!(result.is_err());
@@ -10780,6 +10800,7 @@ fn test_platform_pause_lifecycle_end_to_end() {
         &student2,
         &String::from_str(&env, "COURSE-PAUSE-TEST"),
         &i128::MAX,
+        &None,
     );
     assert!(client.is_enrolled(&student2, &String::from_str(&env, "COURSE-PAUSE-TEST")));
 }
@@ -10804,7 +10825,7 @@ fn test_enroll_blocked_during_platform_pause() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
 
     client.pause_platform(&admin);
-    client.enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    client.enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
 }
 
 #[test]
@@ -10860,11 +10881,11 @@ fn test_enrollment_succeeds_below_platform_cap() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student2, &1_000_000_000);
 
     // First enrollment should succeed
-    client.enroll(&student1, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    client.enroll(&student1, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 1);
 
     // Second enrollment should succeed
-    client.enroll(&student2, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    client.enroll(&student2, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 2);
 }
 
@@ -10893,11 +10914,11 @@ fn test_enrollment_blocked_at_platform_cap() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student2, &1_000_000_000);
 
     // First enrollment should succeed
-    client.enroll(&student1, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    client.enroll(&student1, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 1);
 
     // Second enrollment should be rejected
-    client.enroll(&student2, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    client.enroll(&student2, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
 }
 
 #[test]
@@ -10922,8 +10943,8 @@ fn test_platform_counter_decrements_on_completion() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student1, &1_000_000_000);
     token::StellarAssetClient::new(&env, &token_id).mint(&student2, &1_000_000_000);
 
-    client.enroll(&student1, &String::from_str(&env, "COURSE-001"), &i128::MAX);
-    client.enroll(&student2, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    client.enroll(&student1, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
+    client.enroll(&student2, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 2);
 
     // Mark one as completed
@@ -10940,7 +10961,7 @@ fn test_platform_counter_decrements_on_completion() {
     // New enrollment should now succeed
     let student3 = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student3, &1_000_000_000);
-    client.enroll(&student3, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    client.enroll(&student3, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 2);
 }
 
@@ -10967,8 +10988,8 @@ fn test_platform_counter_decrements_on_refund() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student1, &1_000_000_000);
     token::StellarAssetClient::new(&env, &token_id).mint(&student2, &1_000_000_000);
 
-    client.enroll(&student1, &String::from_str(&env, "COURSE-001"), &i128::MAX);
-    client.enroll(&student2, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    client.enroll(&student1, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
+    client.enroll(&student2, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 2);
 
     // Request and approve refund
@@ -10988,7 +11009,7 @@ fn test_platform_counter_decrements_on_refund() {
     // New enrollment should now succeed
     let student3 = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student3, &1_000_000_000);
-    client.enroll(&student3, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    client.enroll(&student3, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 2);
 }
 
@@ -11029,19 +11050,19 @@ fn test_free_enrollments_do_not_consume_platform_cap() {
     token_client.mint(&paid1, &1_000_000_000);
     token_client.mint(&paid2, &1_000_000_000);
 
-    client.enroll(&free1, &free_id, &i128::MAX);
-    client.enroll(&free2, &free_id, &i128::MAX);
+    client.enroll(&free1, &free_id, &i128::MAX, &None);
+    client.enroll(&free2, &free_id, &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 0);
 
-    client.enroll(&paid1, &paid_id, &i128::MAX);
+    client.enroll(&paid1, &paid_id, &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 1);
 
     // Free enrollment still works while the paid cap is full.
-    client.enroll(&free3, &free_id, &i128::MAX);
+    client.enroll(&free3, &free_id, &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 1);
 
     // Paid capacity remains exhausted independently of free enrollments.
-    assert!(client.try_enroll(&paid2, &paid_id, &i128::MAX).is_err());
+    assert!(client.try_enroll(&paid2, &paid_id, &i128::MAX, &None).is_err());
     assert_eq!(client.get_total_active_enrollments(), 1);
 }
 
@@ -11076,9 +11097,9 @@ fn test_free_enrollment_completion_and_refund_do_not_decrement_paid_counter() {
     let free_refunded = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&paid, &1_000_000_000);
 
-    client.enroll(&paid, &paid_id, &i128::MAX);
-    client.enroll(&free_completed, &free_id, &i128::MAX);
-    client.enroll(&free_refunded, &free_id, &i128::MAX);
+    client.enroll(&paid, &paid_id, &i128::MAX, &None);
+    client.enroll(&free_completed, &free_id, &i128::MAX, &None);
+    client.enroll(&free_refunded, &free_id, &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 1);
 
     client.mark_completed(
@@ -11117,7 +11138,7 @@ fn test_mark_completed_on_archived_course_rejected() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-    client.enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    client.enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
 
     // Mark completed first
     client.mark_completed(
@@ -11167,7 +11188,7 @@ fn test_mark_completed_rejects_archived_course_even_with_active_enrollment() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
 
     // Enroll while course is active
-    client.enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    client.enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
 
     // Pause and archive the course
     client.pause_course(&admin, &String::from_str(&env, "COURSE-001"));
@@ -11209,7 +11230,7 @@ fn test_mark_completed_succeeds_on_paused_course() {
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
 
     // Enroll while course is active
-    client.enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX);
+    client.enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX, &None);
 
     // Pause the course
     client.pause_course(&admin, &String::from_str(&env, "COURSE-001"));
@@ -11390,7 +11411,7 @@ fn test_enroll_blocked_without_completed_prerequisite() {
     client.set_prerequisite_courses(&instructor, &course_b, &prereqs);
 
     // Student never enrolled/completed course A — direct enrollment in B must fail.
-    client.enroll(&student, &course_b, &i128::MAX);
+    client.enroll(&student, &course_b, &i128::MAX, &None);
 }
 
 #[test]
@@ -11429,7 +11450,7 @@ fn test_enroll_blocked_when_prerequisite_completed_but_not_certified() {
     client.set_prerequisite_courses(&instructor, &course_b, &prereqs);
 
     // Student completes A but no certificate is ever issued.
-    client.enroll(&student, &course_a, &i128::MAX);
+    client.enroll(&student, &course_a, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -11437,7 +11458,7 @@ fn test_enroll_blocked_when_prerequisite_completed_but_not_certified() {
         &Some(evidence_hash(&env, "evidence")),
     );
 
-    client.enroll(&student, &course_b, &i128::MAX);
+    client.enroll(&student, &course_b, &i128::MAX, &None);
 }
 
 #[test]
@@ -11474,7 +11495,7 @@ fn test_enroll_succeeds_with_completed_and_certified_prerequisite() {
     prereqs.push_back(course_a.clone());
     client.set_prerequisite_courses(&instructor, &course_b, &prereqs);
 
-    client.enroll(&student, &course_a, &i128::MAX);
+    client.enroll(&student, &course_a, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -11492,7 +11513,7 @@ fn test_enroll_succeeds_with_completed_and_certified_prerequisite() {
         &None,
     );
 
-    client.enroll(&student, &course_b, &i128::MAX);
+    client.enroll(&student, &course_b, &i128::MAX, &None);
     assert!(client.is_enrolled(&student, &course_b));
 }
 
@@ -11532,7 +11553,7 @@ fn test_enroll_blocked_when_prerequisite_certificate_revoked() {
     prereqs.push_back(course_a.clone());
     client.set_prerequisite_courses(&instructor, &course_b, &prereqs);
 
-    client.enroll(&student, &course_a, &i128::MAX);
+    client.enroll(&student, &course_a, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -11552,7 +11573,7 @@ fn test_enroll_blocked_when_prerequisite_certificate_revoked() {
     client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, "ISSUED_IN_ERROR"));
 
     // The prerequisite's certificate has been revoked — enrollment must still be blocked.
-    client.enroll(&student, &course_b, &i128::MAX);
+    client.enroll(&student, &course_b, &i128::MAX, &None);
 }
 
 // ============================================================
@@ -11581,7 +11602,7 @@ fn test_issue_certificate_after_revoke_is_rejected() {
     let course_id = String::from_str(&env, "COURSE-REVOKE-REISSUE");
     let first_cert_id = String::from_str(&env, "CERT-ORIGINAL");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -11654,7 +11675,7 @@ fn test_reissue_certificate_allowed_after_re_enroll() {
     let first_cert_id = String::from_str(&env, "CERT-FIRST-ATTEMPT");
     let second_cert_id = String::from_str(&env, "CERT-SECOND-ATTEMPT");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -11871,7 +11892,7 @@ fn test_issue_141_certificate_course_id_matches_enrollment() {
     let course_id = String::from_str(&env, "COURSE-141-TEST");
     let cert_id = String::from_str(&env, "CERT-141-TEST");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -11946,7 +11967,7 @@ fn test_issue_141_enrollment_ref_is_unique_per_enrollment() {
     let course_id = String::from_str(&env, "COURSE-UNIQUE-REF");
 
     // First enrollment
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     let ref1 = get_enrollment_ref(&env, &client, &student, "COURSE-UNIQUE-REF");
 
     // Complete and issue cert for first enrollment
@@ -12000,7 +12021,7 @@ fn test_issue_146_revocation_starts_pending() {
     let course_id = String::from_str(&env, "COURSE-PENDING-REV");
     let cert_id = String::from_str(&env, "CERT-PENDING-REV");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
     client.issue_certificate(
         &admin,
@@ -12050,7 +12071,7 @@ fn test_issue_146_student_can_challenge_pending_revocation() {
     let course_id = String::from_str(&env, "COURSE-CHALLENGE-OK");
     let cert_id = String::from_str(&env, "CERT-CHALLENGE-OK");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
     client.issue_certificate(
         &admin,
@@ -12111,7 +12132,7 @@ fn test_issue_146_unauthorized_challenge_fails() {
     let course_id = String::from_str(&env, "COURSE-UNAUTH-CHAL");
     let cert_id = String::from_str(&env, "CERT-UNAUTH-CHAL");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
     client.issue_certificate(
         &admin,
@@ -12152,7 +12173,7 @@ fn test_issue_146_challenge_without_revocation_fails() {
     let course_id = String::from_str(&env, "COURSE-NO-REV");
     let cert_id = String::from_str(&env, "CERT-NO-REV");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
     client.issue_certificate(
         &admin,
@@ -12191,7 +12212,7 @@ fn test_issue_146_late_challenge_fails() {
     let course_id = String::from_str(&env, "COURSE-LATE-CHAL");
     let cert_id = String::from_str(&env, "CERT-LATE-CHAL");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
     client.issue_certificate(
         &admin,
@@ -12238,7 +12259,7 @@ fn test_issue_146_revocation_becomes_permanent_after_deadline() {
     let course_id = String::from_str(&env, "COURSE-PERM-REV");
     let cert_id = String::from_str(&env, "CERT-PERM-REV");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
     client.issue_certificate(
         &admin,
@@ -12289,7 +12310,7 @@ fn test_issue_146_double_revocation_rejected() {
     let course_id = String::from_str(&env, "COURSE-DBL-REV");
     let cert_id = String::from_str(&env, "CERT-DBL-REV");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
     client.issue_certificate(
         &admin,
@@ -12329,7 +12350,7 @@ fn test_issue_146_challenge_boundary_condition() {
     let course_id = String::from_str(&env, "COURSE-BOUNDARY");
     let cert_id = String::from_str(&env, "CERT-BOUNDARY");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
     client.issue_certificate(
         &admin,
@@ -12383,7 +12404,7 @@ fn test_issue_146_rerevocation_after_successful_challenge() {
     let course_id = String::from_str(&env, "COURSE-RE-REV");
     let cert_id = String::from_str(&env, "CERT-RE-REV");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
     client.issue_certificate(
         &admin,
@@ -12449,7 +12470,7 @@ fn test_issue_146_configurable_challenge_period() {
     let course_id = String::from_str(&env, "COURSE-SHORT-PERIOD");
     let cert_id = String::from_str(&env, "CERT-SHORT-PERIOD");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
     client.issue_certificate(
         &admin,
@@ -12497,7 +12518,7 @@ fn test_enrollment_rejected_event_emitted_for_paused_course() {
 
     // Attempt enrollment - should panic with rejection event emitted
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.enroll(&student, &course_id, &i128::MAX);
+        client.enroll(&student, &course_id, &i128::MAX, &None);
     }));
     assert!(
         result.is_err(),
@@ -12550,7 +12571,7 @@ fn test_enrollment_rejected_event_emitted_for_pending_course() {
 
     // Attempt enrollment - should panic with rejection event emitted
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.enroll(&student, &course_id, &i128::MAX);
+        client.enroll(&student, &course_id, &i128::MAX, &None);
     }));
     assert!(
         result.is_err(),
@@ -12603,7 +12624,7 @@ fn test_enrollment_rejected_event_emitted_for_archived_course() {
 
     // Attempt enrollment - should panic with rejection event emitted
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.enroll(&student, &course_id, &i128::MAX);
+        client.enroll(&student, &course_id, &i128::MAX, &None);
     }));
     assert!(
         result.is_err(),
@@ -12772,7 +12793,7 @@ fn test_mark_completed_twice_rejected() {
     );
     let course_id = String::from_str(&env, "COURSE-DBL-COMPLETE");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // First completion - should succeed
     client.mark_completed(
@@ -12815,7 +12836,7 @@ fn test_mark_completed_twice_idempotency_check() {
     );
     let course_id = String::from_str(&env, "COURSE-IDEMPOTENT");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let evidence = Some(evidence_hash(&env, "same_evidence"));
 
@@ -13148,6 +13169,7 @@ fn test_risk_pricing_effective_fee_capped_at_10000_bps() {
         &student,
         &String::from_str(&env, "COURSE-RISK-CAP"),
         &i128::MAX,
+        &None,
     );
 
     // The clamp holds end-to-end: treasury takes everything, instructor nothing.
@@ -13184,6 +13206,7 @@ fn test_risk_fee_applied_event_emitted_on_enroll() {
         &student,
         &String::from_str(&env, "COURSE-RISK-EVENT"),
         &i128::MAX,
+        &None,
     );
 
     let mut applied_events = 0u32;
@@ -13231,6 +13254,7 @@ fn test_risk_fee_applied_event_absent_without_surcharge() {
         &student,
         &String::from_str(&env, "COURSE-RISK-QUIET"),
         &i128::MAX,
+        &None,
     );
 
     for (contract, topics, _data) in env.events().all().iter() {
@@ -13270,7 +13294,7 @@ fn test_resolve_risk_flags_reads_enrollment_and_token_state() {
     env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .set(&DataKey::StudentEnrollmentCount(student.clone()), &1u32);
+            .set(&DataKey2::StudentEnrollmentCount(student.clone()), &1u32);
     });
     assert_eq!(
         env.as_contract(&contract_id, || {
@@ -13345,6 +13369,7 @@ fn test_fee_preview_matches_actual_enroll_deduction() {
         &student,
         &String::from_str(&env, "COURSE-FEE-PREVIEW"),
         &i128::MAX,
+        &None,
     );
 
     // The preview must equal what enroll() actually deducted.
@@ -13485,7 +13510,7 @@ fn test_issue_certificate_with_uuid_enrollment_reference() {
     );
     let course_id = String::from_str(&env, "COURSE-UUID-REF");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -13532,7 +13557,7 @@ fn test_mark_completed_accepts_zeroed_evidence_hash() {
         500_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-EMPTY-EVIDENCE");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let evidence = Some(BytesN::from_array(&env, &[0u8; 32]));
     client.mark_completed(&admin, &student, &course_id, &evidence);
@@ -13562,7 +13587,7 @@ fn test_mark_completed_with_evidence_needs_no_student_signature() {
         500_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-EVIDENCE-ONLY");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Only the admin signs; the student's auth is deliberately not mocked.
     let evidence = Some(evidence_hash(&env, "sha256:9f86d081884c7d65"));
@@ -13605,7 +13630,7 @@ fn test_get_certificate_allows_student_instructor_and_admin() {
         500_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-CERT-ALLOW");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -14018,8 +14043,8 @@ fn test_update_course_rejects_max_capacity_below_total_enrollments() {
     asset_client.mint(&student_a, &1_000_000_000i128);
     asset_client.mint(&student_b, &1_000_000_000i128);
 
-    client.enroll(&student_a, &course_id, &i128::MAX);
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
 
     // total_enrollments == 2 in Lifetime mode; setting max_capacity to Some(1) must panic.
     client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
@@ -14047,8 +14072,8 @@ fn test_update_course_allows_max_capacity_equal_to_current_enrollments() {
     asset_client.mint(&student_a, &1_000_000_000i128);
     asset_client.mint(&student_b, &1_000_000_000i128);
 
-    client.enroll(&student_a, &course_id, &i128::MAX);
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
 
     client.update_course(&instructor, &course_id, &None, &Some(Some(2u32)), &None);
     let course = client.get_course(&course_id).unwrap();
@@ -14086,8 +14111,8 @@ fn test_update_course_rejects_max_capacity_below_active_enrollments_in_concurren
     asset_client.mint(&student_a, &1_000_000_000i128);
     asset_client.mint(&student_b, &1_000_000_000i128);
 
-    client.enroll(&student_a, &course_id, &i128::MAX);
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
 
     // active_enrollments == 2 in Concurrent mode; setting max_capacity to Some(1) must panic.
     client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
@@ -14560,7 +14585,7 @@ fn enroll_and_certify(
     token::StellarAssetClient::new(env, token_id).mint(student, &100_000_000_000);
 
     let course = String::from_str(env, course_id);
-    client.enroll(student, &course, &i128::MAX);
+    client.enroll(student, &course, &i128::MAX, &None);
     client.mark_completed(
         admin,
         student,
@@ -15513,7 +15538,7 @@ fn test_mark_completed_extends_enrollment_and_course_ttl() {
         100_000_000,
     );
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 100;
@@ -15550,7 +15575,7 @@ fn test_issue_certificate_extends_enrollment_ttl() {
         100_000_000,
     );
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 100;
@@ -15616,7 +15641,7 @@ fn test_extend_certificate_ttl_keeps_certificate_live() {
         100_000_000,
     );
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
 
     let cert_id = String::from_str(&env, "CERT-BUMP-001");
@@ -15699,7 +15724,7 @@ fn test_verify_certificate_extends_ttl_for_valid_certificate() {
         100_000_000,
     );
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
 
     let cert_id = String::from_str(&env, "CERT-VERIFY-TTL-001");
@@ -15758,7 +15783,7 @@ fn test_course_ttl_extended_with_get_course_allows_enrollment() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     assert!(client.is_enrolled(&student, &course_id));
 }
 
@@ -16025,7 +16050,7 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(instructor.clone()))
     });
     let instructor_index_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
@@ -16066,7 +16091,7 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(instructor.clone()))
     });
     let instructor_index_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
@@ -16132,7 +16157,7 @@ fn setup_arbitration(
     );
     let student = Address::generate(env);
     token::StellarAssetClient::new(env, token_id).mint(&student, &100_000_000_000);
-    client.enroll(&student, &String::from_str(env, course_id), &i128::MAX);
+    client.enroll(&student, &String::from_str(env, course_id), &i128::MAX, &None);
     student
 }
 
@@ -16170,7 +16195,7 @@ fn test_enrollment_accumulates_platform_fee_instead_of_transferring() {
     let treasury_before = token::Client::new(&env, &token_id).balance(&treasury);
 
     // Enroll: full price leaves student, platform fee stays in contract.
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Treasury must NOT have received anything yet.
     let treasury_after = token::Client::new(&env, &token_id).balance(&treasury);
@@ -16209,7 +16234,7 @@ fn test_sweep_platform_fees_sends_accrued_amount_to_treasury() {
     let course_id = String::from_str(&env, "COURSE-FEE-SWEEP-368");
 
     // Two enrollments accumulate fees.
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -16333,7 +16358,7 @@ fn test_escalate_without_configured_fee_panics() {
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
     let course_id = String::from_str(&env, "COURSE-ARB-NOFEE");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Default config is fee_per_case == 0, so this must panic.
     client.escalate_to_arbitration(&student, &course_id);
@@ -16359,7 +16384,7 @@ fn test_escalate_with_zero_fee_panics() {
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
     let course_id = String::from_str(&env, "COURSE-ARB-ZEROFEE");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     client.escalate_to_arbitration(&student, &course_id);
 }
@@ -16521,7 +16546,7 @@ fn test_escalation_creates_retrievable_arbitration_case() {
 
     let another_student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&another_student, &100_000_000_000);
-    client.enroll(&another_student, &course_id, &i128::MAX);
+    client.enroll(&another_student, &course_id, &i128::MAX, &None);
     client.escalate_to_arbitration(&another_student, &course_id);
     let another_case = client
         .get_arbitration_case(&another_student, &course_id)
@@ -17037,7 +17062,7 @@ fn test_process_refund_archives_enrollment_to_history() {
     let course_id = String::from_str(&env, "COURSE-REFUND-ARCHIVE");
 
     // Capture the amount paid at enrollment.
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     let enrollment = client
         .get_enrollment(&student, &student, &course_id)
         .unwrap();
@@ -17101,7 +17126,7 @@ fn test_archive_course_refund_archives_enrollment_to_history() {
     let course_id = String::from_str(&env, "COURSE-ARCHIVE-REFUND-HISTORY");
 
     // Capture the amount paid at enrollment.
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     let enrollment = client
         .get_enrollment(&student, &student, &course_id)
         .unwrap();
@@ -17181,7 +17206,7 @@ fn test_refund_request_records_deadline_ledger() {
     );
     let course_id = String::from_str(&env, "COURSE-DEADLINE");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
 
     let request = client.get_refund_request(&student, &course_id).unwrap();
@@ -17218,7 +17243,7 @@ fn test_claim_refund_after_deadline_succeeds() {
     );
     let course_id = String::from_str(&env, "COURSE-CLAIM");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
     fund_refund_reserve_for_test(&env, &client, &token_id, 200_000_000);
 
@@ -17279,7 +17304,7 @@ fn test_blocked_student_cannot_claim_refund() {
         1_000_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-CLAIM-BLOCKED");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
     fund_refund_reserve_for_test(&env, &client, &token_id, 200_000_000);
     let balance_before_claim = token::Client::new(&env, &token_id).balance(&student);
@@ -17323,7 +17348,7 @@ fn test_claim_refund_before_deadline_rejected() {
     );
     let course_id = String::from_str(&env, "COURSE-CLAIM-EARLY");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
 
     // Only partway toward the deadline.
@@ -17358,7 +17383,7 @@ fn test_claim_refund_on_already_resolved_rejected() {
     );
     let course_id = String::from_str(&env, "COURSE-CLAIM-DONE");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
 
     // Admin resolves first.
@@ -17420,7 +17445,7 @@ fn test_re_enroll_rejects_before_enrollment_start_ledger() {
     );
     let course_id = String::from_str(&env, "COURSE-REENROLL-START");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -17455,7 +17480,7 @@ fn test_re_enroll_succeeds_at_enrollment_start_ledger() {
     );
     let course_id = String::from_str(&env, "COURSE-REENROLL-START-OK");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -17600,7 +17625,7 @@ fn test_withdraw_tokens_cannot_drain_unwithdrawn_instructor_earnings() {
     let course_id = String::from_str(&env, "COURSE-EARNINGS-PROTECT");
 
     // Student enrolls: platform fee is 20% (200_000_000), instructor gets 80% (800_000_000)
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Verify contract balance is 800_000_000 and total liabilities is 800_000_000
     assert_eq!(
@@ -17638,7 +17663,7 @@ fn test_withdraw_tokens_caps_withdrawal_to_surplus_above_liabilities() {
     let course_id = String::from_str(&env, "COURSE-SURPLUS-TEST");
 
     // Student enrolls: 800_000_000 instructor earnings held in contract
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Mint surplus of 500_000_000 directly to contract
     token::StellarAssetClient::new(&env, &token_id).mint(&contract_id, &500_000_000);
@@ -17701,7 +17726,7 @@ fn test_withdraw_earnings_decrements_liability_total_once() {
         price,
     );
     let course_id = String::from_str(&env, "COURSE-WITHDRAW-LIABILITY");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let instructor_share = price * 80 / 100;
     assert_eq!(
@@ -17737,7 +17762,7 @@ fn test_withdraw_earnings_decrements_liability_total_once() {
         price,
     );
     let course_id_b = String::from_str(&env, "COURSE-WITHDRAW-LIABILITY-B");
-    client.enroll(&student_b, &course_id_b, &i128::MAX);
+    client.enroll(&student_b, &course_id_b, &i128::MAX, &None);
 
     assert_eq!(
         client.get_instructor_earnings(&instructor_b, &token_id),
@@ -17817,7 +17842,7 @@ fn test_withdraw_tokens_accounting_lifecycle_with_refunds_and_arbitration() {
     );
     let course_id = String::from_str(&env, "COURSE-ACCOUNTING");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     // 800_000_000 credited to instructor
     assert_eq!(client.get_total_liabilities(&token_id), 800_000_000);
 
@@ -17958,10 +17983,10 @@ fn test_enroll_emits_enrollment_failed_event_when_already_enrolled() {
         100_000_000,
     );
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Second enrollment attempt must panic and emit EnrollmentFailed
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 }
 
 #[test]
@@ -17988,7 +18013,7 @@ fn test_enroll_emits_enrollment_failed_event_when_student_blocked() {
     client.block_student(&admin, &student, &String::from_str(&env, "reason"));
 
     // Enrollment must panic and emit EnrollmentFailed
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 }
 
 // ============================================================
@@ -18054,7 +18079,7 @@ fn test_set_co_instructors_and_credit_split_on_enroll() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // 20% platform fee leaves 800_000_000 for the instructor side. The
     // co-instructors take 30% and 20% of that; the lead instructor keeps the
@@ -18111,7 +18136,7 @@ fn test_frozen_co_instructor_blocks_enrollment_until_unfrozen() {
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
 
-    let res = client.try_enroll(&student, &course_id, &i128::MAX);
+    let res = client.try_enroll(&student, &course_id, &i128::MAX, &None);
     assert!(
         res.is_err(),
         "enrollment must fail while any co-instructor is frozen"
@@ -18127,7 +18152,7 @@ fn test_frozen_co_instructor_blocks_enrollment_until_unfrozen() {
     assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 0);
 
     client.unfreeze_instructor(&admin, &co_instructor_a);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     assert_eq!(
         client.get_instructor_earnings(&co_instructor_a, &token_id),
@@ -18368,7 +18393,7 @@ fn test_set_co_instructors_locked_after_enrollment() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     set_co_instructor_split(
         &env,
@@ -18579,7 +18604,7 @@ fn test_refund_debits_each_co_instructor_share() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     assert_eq!(
         client.get_instructor_earnings(&co_instructor_a, &token_id),
@@ -18611,7 +18636,7 @@ fn test_refund_debits_each_co_instructor_share() {
 
     let archive_student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&archive_student, &1_000_000_000);
-    client.enroll(&archive_student, &course_id, &i128::MAX);
+    client.enroll(&archive_student, &course_id, &i128::MAX, &None);
     fund_refund_reserve_for_test(&env, &client, &token_id, 200_000_000);
     client.pause_course(&admin, &course_id);
     let students = soroban_sdk::vec![&env, archive_student];
@@ -18646,7 +18671,7 @@ fn test_set_co_instructors_unlocked_after_all_enrollments_refunded() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Locked while a non-refunded enrollment exists.
     let co_a = Address::generate(&env);
@@ -18725,8 +18750,8 @@ fn test_process_refund_full_updates_course_refund_stats() {
     );
     let course_id = String::from_str(&env, "COURSE-STATS-FULL");
 
-    client.enroll(&student_a, &course_id, &i128::MAX);
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
 
     // Refund only student_a; student_b stays enrolled.
     client.request_refund(&student_a, &course_id);
@@ -18766,7 +18791,7 @@ fn test_process_refund_partial_adds_only_refunded_amount() {
     );
     let course_id = String::from_str(&env, "COURSE-STATS-PARTIAL");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
     env.mock_all_auths_allowing_non_root_auth();
     client.process_refund(&admin, &student, &course_id, &true, &Some(400_000_000));
@@ -18795,7 +18820,7 @@ fn test_process_refund_rejection_leaves_refund_stats_unchanged() {
     );
     let course_id = String::from_str(&env, "COURSE-STATS-REJECT");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
     env.mock_all_auths_allowing_non_root_auth();
     client.process_refund(&admin, &student, &course_id, &false, &None);
@@ -18829,8 +18854,8 @@ fn test_archive_course_refunds_update_course_refund_stats() {
     );
     let course_id = String::from_str(&env, "COURSE-STATS-ARCHIVE");
 
-    client.enroll(&student_a, &course_id, &i128::MAX);
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
     client.pause_course(&admin, &course_id);
 
     fund_refund_reserve_for_test(&env, &client, &token_id, price * 20 / 100 * 2);
@@ -18872,7 +18897,7 @@ fn test_archive_course_incremental_batches_accumulate_refund_stats() {
     let course_id = String::from_str(&env, "COURSE-STATS-BATCHES");
 
     for student in &students {
-        client.enroll(student, &course_id, &i128::MAX);
+        client.enroll(student, &course_id, &i128::MAX, &None);
     }
     fund_refund_reserve_for_test(&env, &client, &token_id, price * 20 / 100 * 5);
     client.pause_course(&admin, &course_id);
@@ -19000,11 +19025,11 @@ fn test_concurrent_capacity_blocks_enrollment_at_seat_cap() {
     asset_client.mint(&student_c, &1_000_000_000i128);
 
     // Fill both concurrent seats.
-    client.enroll(&student_a, &course_id, &i128::MAX);
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
 
     // Third enrollment must be rejected — seats are all taken.
-    client.enroll(&student_c, &course_id, &i128::MAX);
+    client.enroll(&student_c, &course_id, &i128::MAX, &None);
 }
 
 /// Concurrent mode: completing a student frees their seat so the next
@@ -19048,7 +19073,7 @@ fn test_concurrent_capacity_seat_freed_on_completion_allows_next_student() {
     asset_client.mint(&student_b, &1_000_000_000i128);
 
     // Student A takes the one seat.
-    client.enroll(&student_a, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
 
     // Complete student A — frees the concurrent seat.
     client.mark_completed(
@@ -19064,7 +19089,7 @@ fn test_concurrent_capacity_seat_freed_on_completion_allows_next_student() {
     assert_eq!(course.total_enrollments, 1); // lifetime total unchanged
 
     // Student B must now be admitted into the freed seat.
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
 
     let course = client.get_course(&course_id).unwrap();
     assert_eq!(course.active_enrollments, 1);
@@ -19108,7 +19133,7 @@ fn test_lifetime_capacity_default_unchanged_counts_completed_students() {
     asset_client.mint(&student_b, &1_000_000_000i128);
 
     // Student A takes the one lifetime seat.
-    client.enroll(&student_a, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
 
     // Complete student A — active_enrollments drops, but lifetime total stays at 1.
     client.mark_completed(
@@ -19119,7 +19144,7 @@ fn test_lifetime_capacity_default_unchanged_counts_completed_students() {
     );
 
     // In Lifetime mode this must still be rejected — total_enrollments == cap.
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
 }
 
 #[test]
@@ -19154,7 +19179,7 @@ fn test_concurrent_capacity_with_a_free_seat_rejects_waitlist_join() {
     let student_a = Address::generate(&env);
     let student_b = Address::generate(&env);
     asset_client.mint(&student_a, &1_000_000_000i128);
-    client.enroll(&student_a, &course_id);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student_a,
@@ -19237,7 +19262,7 @@ fn test_randomized_token_solvency_after_financial_operations() {
     let mut open_arbitration = [[false; COURSE_IDS.len()]; STUDENT_COUNT];
 
     for course_index in 0..COURSE_IDS.len() {
-        client.enroll(&students[0], &course_ids[course_index], &i128::MAX);
+        client.enroll(&students[0], &course_ids[course_index], &i128::MAX, &None);
         enrolled[0][course_index] = true;
         assert_solvency("initial enrollment");
     }
@@ -19284,6 +19309,7 @@ fn test_randomized_token_solvency_after_financial_operations() {
                             &students[student_index],
                             &course_ids[course_index],
                             &i128::MAX,
+        &None,
                         );
                         enrolled[student_index][course_index] = true;
                         break;
@@ -19479,6 +19505,7 @@ fn benchmark_enroll_single_course() {
         &student,
         &String::from_str(&env, "BENCH-ENROLL"),
         &i128::MAX,
+        &None,
     );
 
     print_budget(&env, "enroll");
@@ -19535,7 +19562,7 @@ fn benchmark_archive_course_with_10_refunds() {
     for _ in 0..10u32 {
         let student = Address::generate(&env);
         asset_client.mint(&student, &1_000_000_000);
-        client.enroll(&student, &course_id, &i128::MAX);
+        client.enroll(&student, &course_id, &i128::MAX, &None);
         students.push_back(student);
     }
 
@@ -19606,7 +19633,7 @@ fn issue_cert_for_reason_tests(
     let course_id = String::from_str(env, "COURSE-REASON");
     let cert_id = String::from_str(env, "CERT-REASON");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         admin,
         &student,
@@ -19696,7 +19723,7 @@ fn test_frozen_instructor_cannot_withdraw_until_unfrozen() {
         500_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-FROZEN-WITHDRAW");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let instructor_share = 500_000_000i128 * 80 / 100;
     assert_eq!(
@@ -19743,7 +19770,7 @@ fn test_instructor_lifetime_earnings_is_net_across_withdraw_and_refund() {
         price,
     );
     let course_id = String::from_str(&env, "COURSE-TOTAL-LIFETIME");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let instructor_share = price * 80 / 100;
     let platform_share = price - instructor_share;
@@ -19810,7 +19837,7 @@ fn test_expired_enrollment_does_not_release_capacity_slot() {
     client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
     client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
 
-    client.enroll(&first_student, &course_id, &i128::MAX);
+    client.enroll(&first_student, &course_id, &i128::MAX, &None);
     let course = client.get_course(&course_id).unwrap();
     assert_eq!(course.total_enrollments, 1);
     assert_eq!(course.active_enrollments, 1);
@@ -19823,7 +19850,7 @@ fn test_expired_enrollment_does_not_release_capacity_slot() {
         Some(false)
     );
 
-    let result = client.try_enroll(&second_student, &course_id, &i128::MAX);
+    let result = client.try_enroll(&second_student, &course_id, &i128::MAX, &None);
     assert!(
         result.is_err(),
         "expiry must not free a max_capacity slot on its own"
@@ -19865,7 +19892,7 @@ fn test_enrollment_writes_course_stats_without_rewriting_course() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Static Course entry in storage was not rewritten during enrollment.
     env.as_contract(&contract_id, || {
@@ -19913,7 +19940,7 @@ fn test_expired_enrollment_can_re_enroll_and_is_archived() {
     let course_id = String::from_str(&env, "COURSE-EXPIRY-REENROLL");
     client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     let original = client
         .get_enrollment(&student, &student, &course_id)
         .unwrap();
@@ -19966,13 +19993,13 @@ fn test_expired_enrollment_still_blocks_enroll_and_mark_completed() {
     );
     let course_id = String::from_str(&env, "COURSE-EXPIRY-ENTRYPOINTS");
     client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 200;
     });
 
-    let enroll_result = client.try_enroll(&student, &course_id, &i128::MAX);
+    let enroll_result = client.try_enroll(&student, &course_id, &i128::MAX, &None);
     assert!(
         enroll_result.is_err(),
         "enroll() must keep rejecting an existing expired enrollment"
@@ -20030,7 +20057,7 @@ fn test_targeted_auth_enroll_requires_only_student() {
 
     client
         .mock_auths(&[student_auth])
-        .enroll(&student, &course_id, &i128::MAX);
+        .enroll(&student, &course_id, &i128::MAX, &None);
 
     assert_only_auths(&env, &[student.clone()]);
     assert!(client.is_enrolled(&student, &course_id));
@@ -20399,7 +20426,7 @@ fn test_targeted_auth_mark_completed_without_evidence_requires_student() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-AUTH-NO-EVIDENCE");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let args = (
         admin.clone(),
@@ -20497,7 +20524,7 @@ fn test_targeted_auth_completion_and_certificate_entrypoints() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-AUTH-CERT");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let evidence = Some(evidence_hash(&env, "targeted-auth"));
     invoke_with_auth!(
@@ -20858,7 +20885,7 @@ fn test_targeted_auth_multi_admin_entrypoints() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-AUTH-MULTI");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let destination = Address::generate(&env);
     invoke_with_auths!(
@@ -21041,7 +21068,7 @@ fn test_targeted_auth_student_entrypoints() {
         "COURSE-AUTH-REENROLL",
         100_000_000,
     );
-    client.enroll(&student, &remaining_course_id, &i128::MAX);
+    client.enroll(&student, &remaining_course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -21091,7 +21118,7 @@ fn test_targeted_auth_student_entrypoints() {
     );
     let first_student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&first_student, &1_000_000_000);
-    client.enroll(&first_student, &waitlist_course_id, &i128::MAX);
+    client.enroll(&first_student, &waitlist_course_id, &i128::MAX, &None);
 
     let waitlisted_student = Address::generate(&env);
     invoke_with_auth!(
@@ -21134,7 +21161,7 @@ fn test_targeted_auth_refund_and_arbitration_entrypoints() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-AUTH-REFUND");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     invoke_with_auth!(
         &env,
@@ -21297,8 +21324,8 @@ fn test_targeted_auth_archive_with_refunds_requires_both_admins_and_treasury() {
         price,
     );
     let course_id = String::from_str(&env, "COURSE-AUTH-ARCHIVE-REFUND");
-    client.enroll(&student_a, &course_id, &i128::MAX);
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
     client.pause_course(&admin, &course_id);
 
     let platform_amount = price * 20 / 100;
@@ -21507,7 +21534,7 @@ fn test_process_refund_reverses_exact_split_with_fee_config_and_risk() {
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let platform_charged = price * 17 / 100;
     let instructor_charged = price - platform_charged;
@@ -21545,7 +21572,7 @@ fn test_process_refund_partial_uses_charged_split_ratio() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     client.request_refund(&student, &course_id);
     env.mock_all_auths_allowing_non_root_auth();
@@ -21574,7 +21601,7 @@ fn test_archive_course_refund_reverses_exact_split_with_fee_config_and_risk() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     assert_eq!(token_client.balance(&treasury), price * 17 / 100);
 
     client.pause_course(&admin, &course_id);
@@ -21600,7 +21627,7 @@ fn test_archive_course_refund_resolves_pending_refund_request() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
 
     let pending_req = client.get_refund_request(&student, &course_id).unwrap();
@@ -21629,7 +21656,7 @@ fn test_re_enroll_then_refund_reverses_exact_split_with_fee_config_and_risk() {
 
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &(price * 2));
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(&admin, &student, &course_id, &None);
     client.re_enroll(&student, &course_id, &i128::MAX);
 
@@ -21683,7 +21710,7 @@ fn setup_pending_refund(
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
     let course_id = String::from_str(&env, "COURSE-RESERVE");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
     (
         env,
@@ -21983,6 +22010,7 @@ fn test_enroll_routes_fee_to_new_treasury_after_effective_ledger() {
         &student,
         &String::from_str(&env, "COURSE-TREASURY-LAZY"),
         &i128::MAX,
+        &None,
     );
 
     let platform_fee = price * 20 / 100;
@@ -22036,7 +22064,7 @@ fn test_enroll_price_guard_equal_price_succeeds() {
     let course_id = String::from_str(&env, "COURSE-GUARD-EQ");
 
     // max_price exactly equal to the current price is accepted.
-    client.enroll(&student, &course_id, &price);
+    client.enroll(&student, &course_id, &price, &None);
     assert!(client.is_enrolled(&student, &course_id));
 }
 
@@ -22061,7 +22089,7 @@ fn test_enroll_price_guard_lower_price_succeeds() {
     let course_id = String::from_str(&env, "COURSE-GUARD-LOW");
 
     // Current price is below the student's maximum, so it is accepted.
-    client.enroll(&student, &course_id, &(price + 1));
+    client.enroll(&student, &course_id, &(price + 1), &None);
     let enrollment = client
         .get_enrollment(&student, &student, &course_id)
         .unwrap();
@@ -22090,7 +22118,7 @@ fn test_enroll_price_guard_higher_price_reverts() {
     let course_id = String::from_str(&env, "COURSE-GUARD-HIGH");
 
     // Current price is above the student's maximum: revert before payment.
-    client.enroll(&student, &course_id, &(price - 1));
+    client.enroll(&student, &course_id, &(price - 1), &None);
 }
 
 #[test]
@@ -22120,7 +22148,7 @@ fn test_enroll_price_guard_reverts_after_price_increase() {
     client.update_course(&instructor, &course_id, &Some(price + 1), &None, &None);
 
     // The stale quote no longer covers the current price, so it reverts.
-    client.enroll(&student, &course_id, &student_quote);
+    client.enroll(&student, &course_id, &student_quote, &None);
 }
 
 #[test]
@@ -22220,7 +22248,7 @@ fn test_re_enroll_price_guard_reverts_after_price_increase() {
     );
     let course_id = String::from_str(&env, "COURSE-GUARD-REENROLL");
 
-    client.enroll(&student, &course_id, &price);
+    client.enroll(&student, &course_id, &price, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -22254,7 +22282,7 @@ fn test_re_enroll_price_guard_allows_matching_max_price() {
     );
     let course_id = String::from_str(&env, "COURSE-GUARD-REENROLL-OK");
 
-    client.enroll(&student, &course_id, &price);
+    client.enroll(&student, &course_id, &price, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -22301,7 +22329,7 @@ fn test_reject_then_resubmit_inside_window_succeeds() {
     );
     let course_id = String::from_str(&env, "COURSE-320-RESUBMIT");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // First request
     client.request_refund(&student, &course_id);
@@ -22352,7 +22380,7 @@ fn test_reject_then_resubmit_outside_window_fails() {
     );
     let course_id = String::from_str(&env, "COURSE-320-RESUBMIT-EXP");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     client.request_refund(&student, &course_id);
     env.mock_all_auths_allowing_non_root_auth();
@@ -22387,7 +22415,7 @@ fn test_mark_completed_rejects_pending_refund_request() {
     );
     let course_id = String::from_str(&env, "COURSE-318-PENDING-REFUND");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
 
     client.mark_completed(
@@ -22419,7 +22447,7 @@ fn test_pending_request_blocks_second_request() {
     );
     let course_id = String::from_str(&env, "COURSE-320-PENDING-BLOCK");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
 
     // Attempt a second request while the first is Pending
@@ -22579,7 +22607,7 @@ fn test_get_course_terms_preserves_version_snapshots() {
 
     let student1 = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student1, &v1_price);
-    client.enroll(&student1, &course_id, &v1_price);
+    client.enroll(&student1, &course_id, &v1_price, &None);
     let e1 = client
         .get_enrollment(&student1, &student1, &course_id)
         .unwrap();
@@ -22597,7 +22625,7 @@ fn test_get_course_terms_preserves_version_snapshots() {
 
     let student2 = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student2, &v2_price);
-    client.enroll(&student2, &course_id, &v2_price);
+    client.enroll(&student2, &course_id, &v2_price, &None);
     let e2 = client
         .get_enrollment(&student2, &student2, &course_id)
         .unwrap();
@@ -22649,7 +22677,7 @@ fn test_process_refund_rejected_when_enrollment_completed_after_request() {
     let course_id = String::from_str(&env, "COURSE-316");
 
     // Student enrolls and immediately files a refund request.
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.request_refund(&student, &course_id);
 
     // Retrieve the enrollment reference needed for mark_completed.
@@ -22694,7 +22722,7 @@ fn test_instructor_stats_total_students_decremented_on_process_refund() {
     let course_id = String::from_str(&env, "COURSE-323A");
 
     // Enroll; total_students should be 1.
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     let stats_before = client.get_instructor_stats(&instructor);
     assert_eq!(
         stats_before.total_students, 1,
@@ -22738,7 +22766,7 @@ fn test_instructor_stats_total_students_decremented_on_archive_refund() {
     let course_id = String::from_str(&env, "COURSE-323B");
 
     // Enroll; total_students should be 1.
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     let stats_before = client.get_instructor_stats(&instructor);
     assert_eq!(
         stats_before.total_students, 1,
@@ -22791,7 +22819,7 @@ fn test_refund_uses_new_treasury_after_pending_treasury_matures() {
     let course_id = String::from_str(&env, "COURSE-326");
 
     // Enroll student so a refund request can be filed.
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     // Schedule treasury update and request the refund before it matures.
     client.update_treasury(&admin, &sec_admin, &new_treasury);
@@ -22870,7 +22898,7 @@ fn test_get_instructor_earning_tokens_tracks_credit_debit_and_withdrawal() {
     );
     let student2 = Address::generate(&env);
     token2_admin_client.mint(&student2, &price);
-    client.enroll(&student2, &course2, &i128::MAX);
+    client.enroll(&student2, &course2, &i128::MAX, &None);
     let tokens = client.get_instructor_earning_tokens(&instructor);
     assert_eq!(tokens.len(), 2);
     assert!(tokens.contains(&token_id));
@@ -22921,11 +22949,11 @@ fn test_platform_fees_collected_tracks_enrollments_and_refunds() {
     token_admin_client.mint(&student1, &price);
     token_admin_client.mint(&student2, &price);
 
-    client.enroll(&student1, &course_id, &i128::MAX);
+    client.enroll(&student1, &course_id, &i128::MAX, &None);
     let fee_one = client.get_platform_fees_collected(&token_id);
     assert!(fee_one > 0);
 
-    client.enroll(&student2, &course_id, &i128::MAX);
+    client.enroll(&student2, &course_id, &i128::MAX, &None);
     assert_eq!(client.get_platform_fees_collected(&token_id), fee_one * 2);
 
     // Fund refund reserve and process a full refund for student1
@@ -22965,8 +22993,8 @@ fn test_issue_660_archive_course_single_payout_and_stats_update() {
     asset_client.mint(&student_a, &1_000_000_000i128);
     asset_client.mint(&student_b, &1_000_000_000i128);
 
-    client.enroll(&student_a, &course_id, &i128::MAX);
-    client.enroll(&student_b, &course_id, &i128::MAX);
+    client.enroll(&student_a, &course_id, &i128::MAX, &None);
+    client.enroll(&student_b, &course_id, &i128::MAX, &None);
 
     // Student A submits a refund request before archival
     client.request_refund(&student_a, &course_id);
@@ -23087,7 +23115,7 @@ fn test_issue_660_archive_course_none_refund_students_no_payout() {
 
     let student = Address::generate(&env);
     asset_client.mint(&student, &1_000_000_000i128);
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
 
     let bal_before = token_client.balance(&student);
 
@@ -23168,7 +23196,7 @@ fn test_verify_certificate_for_checks_ownership_and_validity() {
     let course_id = String::from_str(&env, "COURSE-VERIFY-FOR");
     let cert_id = String::from_str(&env, "CERT-VERIFY-FOR");
 
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -23210,7 +23238,7 @@ fn test_issue_certificate_rejects_blocked_student() {
         100_000_000,
     );
     let course_id = String::from_str(&env, "COURSE-CERT-BLOCKED");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -23251,7 +23279,7 @@ fn test_renew_certificate_extends_expiry_and_emits_event() {
     );
     let course_id = String::from_str(&env, "COURSE-CERT-RENEW");
     let cert_id = String::from_str(&env, "CERT-RENEW");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -23312,7 +23340,7 @@ fn test_renew_certificate_rejects_revoked_certificate() {
     );
     let course_id = String::from_str(&env, "COURSE-CERT-RENEW-REVOKED");
     let cert_id = String::from_str(&env, "CERT-RENEW-REVOKED");
-    client.enroll(&student, &course_id, &i128::MAX);
+    client.enroll(&student, &course_id, &i128::MAX, &None);
     client.mark_completed(
         &admin,
         &student,
@@ -23445,7 +23473,7 @@ fn test_leave_waitlist_persists_remaining_students() {
     let first = Address::generate(&env);
     let second = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&enrolled, &1_000_000_000);
-    client.enroll(&enrolled, &course_id, &i128::MAX);
+    client.enroll(&enrolled, &course_id, &i128::MAX, &None);
     client.join_waitlist(&first, &course_id);
     client.join_waitlist(&second, &course_id);
 
@@ -23476,7 +23504,7 @@ fn test_leave_waitlist_removes_key_when_empty() {
     let enrolled = Address::generate(&env);
     let waitlisted = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&enrolled, &1_000_000_000);
-    client.enroll(&enrolled, &course_id, &i128::MAX);
+    client.enroll(&enrolled, &course_id, &i128::MAX, &None);
     client.join_waitlist(&waitlisted, &course_id);
 
     client.leave_waitlist(&waitlisted, &course_id);
@@ -23744,7 +23772,7 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
         let student = Address::generate(&env);
         token::StellarAssetClient::new(&env, &token_id).mint(&student, &100);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            client.enroll(&student, &course_id, &i128::MAX);
+            client.enroll(&student, &course_id, &i128::MAX, &None);
         }));
         assert!(result.is_err(), "an underfunded enrollment must fail");
     }
@@ -23759,4 +23787,202 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
             .unwrap_or(0);
         assert_eq!(failures, 0);
     });
+}
+
+#[test]
+fn test_issue956_referral_reward_and_withdrawal() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REFERRAL",
+        1_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REFERRAL");
+    let student = Address::generate(&env);
+    let referrer = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+
+    client.set_referral_share_bps(&admin, &2_500u32);
+    assert_eq!(client.get_referral_share_bps(), 2_500);
+
+    client.enroll(&student, &course_id, &i128::MAX, &Some(referrer.clone()));
+
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 800_000);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&treasury), 150_000);
+    assert_eq!(client.get_referral_earnings(&referrer, &token_id), 50_000);
+    assert_eq!(client.get_enrollment(&student, &student, &course_id).unwrap().referrer, Some(referrer.clone()));
+
+    client.withdraw_referral_earnings(&referrer, &token_id, &50_000, &Some(referrer.clone()));
+    assert_eq!(client.get_referral_earnings(&referrer, &token_id), 0);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&referrer), 50_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #79)")]
+fn test_issue956_self_referral_rejected() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-SELFREF",
+        1_000_000,
+    );
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+    client.enroll(
+        &student,
+        &String::from_str(&env, "COURSE-SELFREF"),
+        &i128::MAX,
+        &Some(student.clone()),
+    );
+}
+
+#[test]
+fn test_issue957_subscription_access_renewal_and_enrollment_bypass() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-SUB",
+        5_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-SUB");
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+
+    let plan_id = client.create_subscription_plan(&instructor, &1_000_000, &100u32);
+    assert_eq!(plan_id, 1);
+    let plan = client.get_subscription_plan(&plan_id).unwrap();
+    assert_eq!(plan.instructor, instructor);
+    assert_eq!(plan.price, 1_000_000);
+    assert_eq!(plan.period_ledgers, 100);
+
+    assert!(client.subscribe(&student, &plan_id));
+    let now = env.ledger().sequence();
+    let sub = client.get_subscription(&student, &instructor).unwrap();
+    assert_eq!(sub.expires_at_ledger, now + 100);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 800_000);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&treasury), 200_000);
+
+    assert!(client.enroll(&student, &course_id, &i128::MAX, &None));
+    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(enrollment.amount_paid, 0);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 800_000);
+
+    env.ledger().with_mut(|l| { l.sequence_number += 50; });
+    assert!(client.subscribe(&student, &plan_id));
+    let renewed = client.get_subscription(&student, &instructor).unwrap();
+    assert_eq!(renewed.expires_at_ledger, now + 200);
+}
+
+#[test]
+fn test_issue958_cohort_selection_and_completion_gate() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-COHORT",
+        1_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-COHORT");
+    let now = env.ledger().sequence();
+    let start = now + 20;
+    let end = start + 10;
+    let cohort_id = String::from_str(&env, "COHORT-1");
+    assert!(client.create_cohort(
+        &instructor,
+        &course_id,
+        &cohort_id,
+        &start,
+        &end,
+        &5u32,
+    ));
+    assert_eq!(client.get_course_cohorts(&course_id).len(), 1);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+    env.ledger().with_mut(|l| { l.sequence_number = start - 6; });
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.enroll(&student, &course_id, &i128::MAX, &None);
+    }));
+    assert!(rejected.is_err());
+
+    env.ledger().with_mut(|l| { l.sequence_number = start - 1; });
+    assert!(client.enroll(&student, &course_id, &i128::MAX, &None));
+    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(enrollment.cohort_id, Some(cohort_id.clone()));
+
+    let early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.mark_completed(
+            &admin,
+            &student,
+            &course_id,
+            &Some(evidence_hash(&env, "cohort-proof")),
+        );
+    }));
+    assert!(early.is_err());
+
+    env.ledger().with_mut(|l| { l.sequence_number = end; });
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "cohort-proof")),
+    );
+    assert!(client.has_completed(&student, &course_id).unwrap_or(false));
+}
+
+#[test]
+fn test_issue959_enrollment_transfer_respects_policy() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TRANSFER",
+        1_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-TRANSFER");
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&from, &2_000_000);
+
+    assert!(client.enroll(&from, &course_id, &i128::MAX, &None));
+    client.set_transfer_policy(&instructor, &course_id, &true, &10u32);
+    let policy = client.get_transfer_policy(&course_id).unwrap();
+    assert!(policy.enabled);
+    assert_eq!(policy.max_progress_ledgers, 10);
+
+    assert!(client.transfer_enrollment(&from, &to, &course_id));
+    assert!(!client.is_enrolled(&from, &course_id));
+    assert!(client.is_enrolled(&to, &course_id));
+    let transferred = client.get_enrollment(&to, &to, &course_id).unwrap();
+    assert_eq!(transferred.student, to);
+    assert_eq!(transferred.amount_paid, 1_000_000);
+
+    client.set_transfer_policy(&instructor, &course_id, &false, &10u32);
+    let blocked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.transfer_enrollment(&to, &Address::generate(&env), &course_id);
+    }));
+    assert!(blocked.is_err());
 }
