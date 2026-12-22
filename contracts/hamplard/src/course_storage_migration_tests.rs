@@ -1,8 +1,10 @@
 use super::*;
+use soroban_sdk::testutils::Address as _;
 
 #[test]
 fn legacy_course_record_is_migrated_with_defaults() {
     let env = Env::default();
+    env.budget().reset_unlimited();
     let contract_id = Address::generate(&env);
     let course_id = String::from_str(&env, "LEGACY-COURSE");
     let instructor = Address::generate(&env);

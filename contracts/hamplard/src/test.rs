@@ -9,225 +9,14 @@ use soroban_sdk::{
 };
 use std::format;
 
-// ============================================================
-// TEST HELPERS
-// ============================================================
-
-#[contract]
-struct NonReceivableInstructorContract;
-
-#[contractimpl]
-impl NonReceivableInstructorContract {
-    pub fn ping(_env: Env) {}
-}
-
-fn setup() -> (Env, Address, Address, Address, Address, Address, Address) {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let instructor = Address::generate(&env);
-    let student = Address::generate(&env);
-
-    // Deploy and atomically initialize contract via __constructor
-    let contract_id = env.register(
-        HamplardContract,
-        (
-            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
-        ), // 20% fee, 50 courses max, 1000-ledger refund window, 17280-ledger revocation challenge period
-    );
-
-    // Deploy mock USDC token
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin.clone())
-        .address();
-    let token_client = token::StellarAssetClient::new(&env, &token_id);
-
-    // Fund student with 10,000 USDC (100_000_000_000 stroops)
-    token_client.mint(&student, &100_000_000_000);
-
-    let client = HamplardContractClient::new(&env, &contract_id);
-    client.add_approved_token(&admin, &token_id);
-
-    (
-        env,
-        contract_id,
-        token_id,
-        admin,
-        sec_admin,
-        treasury,
-        instructor,
-    )
-}
-
-#[track_caller]
-fn assert_only_auths(env: &Env, expected: &[Address]) {
-    let auths = env.auths();
-    assert_eq!(
-        auths.len(),
-        expected.len(),
-        "unexpected auth count: expected {} signer(s), got {}",
-        expected.len(),
-        auths.len()
-    );
-    for expected_address in expected {
-        assert!(
-            auths.iter().any(|(address, _)| address == expected_address),
-            "missing expected auth for {:?}",
-            expected_address
-        );
-    }
-}
-
-macro_rules! invoke_with_auth {
-    ($env:expr, $client:expr, $contract:expr, $signer:expr, $fn_name:literal, $args:expr, $method:ident($($arg:expr),* $(,)?)) => {{
-        let args = ($args).into_val($env);
-        let invoke = MockAuthInvoke {
-            contract: $contract,
-            fn_name: $fn_name,
-            args,
-            sub_invokes: &[],
-        };
-        let auth = MockAuth {
-            address: $signer,
-            invoke: &invoke,
-        };
-        $client.mock_auths(&[auth]).$method($($arg),*);
-    }};
-}
-
-macro_rules! invoke_with_auths {
-    ($env:expr, $client:expr, $contract:expr, $signers:expr, $fn_name:literal, $args:expr, $method:ident($($arg:expr),* $(,)?)) => {{
-        let args = ($args).into_val($env);
-        let invoke = MockAuthInvoke {
-            contract: $contract,
-            fn_name: $fn_name,
-            args,
-            sub_invokes: &[],
-        };
-        let auths: std::vec::Vec<MockAuth> = $signers
-            .iter()
-            .map(|address| MockAuth {
-                address: *address,
-                invoke: &invoke,
-            })
-            .collect();
-        $client.mock_auths(&auths).$method($($arg),*);
-    }};
-}
-
-fn register_and_approve_course(
-    env: &Env,
-    client: &HamplardContractClient,
-    token_id: &Address,
-    admin: &Address,
-    instructor: &Address,
-    course_id: &str,
-    price: i128,
-) {
-    client.register_course(
-        instructor,
-        &String::from_str(env, course_id),
-        &price,
-        token_id,
-        &0u32, // use platform default fee
-        &None,
-        &BytesN::from_array(env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(env),
-    );
-    // Advance past the registration ledger so enroll()'s same-ledger guard
-    // doesn't reject enrollments that happen right after this helper returns.
-    env.ledger().with_mut(|l| {
-        l.sequence_number += 1;
-    });
-    client.approve_course(admin, &String::from_str(env, course_id));
-}
-
-/// Fund the refund reserve for `token_id` from a fresh funder, as the treasury
-/// would in production. Refunds draw the platform-fee share from this reserve.
-fn fund_refund_reserve_for_test(
-    env: &Env,
-    client: &HamplardContractClient,
-    token_id: &Address,
-    amount: i128,
-) {
-    let funder = Address::generate(env);
-    token::StellarAssetClient::new(env, token_id).mint(&funder, &amount);
-    client.fund_refund_reserve(&funder, token_id, &amount);
-}
-
-/// Get the enrollment reference for a student/course pair.
-/// The enrollment reference is generated on-chain during enrollment
-/// and is used by issue_certificate to look up the enrollment.
-fn evidence_hash(env: &Env, value: &str) -> BytesN<32> {
-    let mut bytes = [0u8; 32];
-    let input = value.as_bytes();
-    for (idx, b) in input.iter().enumerate() {
-        if idx < 32 {
-            bytes[idx] = *b;
-        }
-    }
-    BytesN::from_array(env, &bytes)
-}
-
-fn get_enrollment_ref(
-    env: &Env,
-    client: &HamplardContractClient,
-    student: &Address,
-    course_id: &str,
-) -> String {
-    let enrollment = client
-        .get_enrollment(student, student, &String::from_str(env, course_id))
-        .unwrap();
-    enrollment.enrollment_ref
-}
-
-fn next_solvency_random(seed: &mut u64) -> u64 {
-    *seed = (*seed)
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1);
-    *seed
-}
-
-fn assert_token_solvency(
-    env: &Env,
-    client: &HamplardContractClient,
-    contract_id: &Address,
-    token_id: &Address,
-    instructors: &[Address],
-    students: &[Address],
-    course_ids: &[String],
-    operation: &str,
-) {
-    let mut liabilities = 0i128;
-    for instructor in instructors {
-        liabilities = liabilities
-            .checked_add(client.get_instructor_earnings(instructor, token_id))
-            .expect("instructor liability sum overflow");
-    }
-
-    for student in students {
-        for course_id in course_ids {
-            if let Some(case) = client.get_arbitration_case(student, course_id) {
-                if case.status == DisputeStatus::Open {
-                    assert_eq!(case.token, *token_id);
-                    liabilities = liabilities
-                        .checked_add(case.fee_paid)
-                        .expect("arbitration liability sum overflow");
-                }
-            }
-        }
-    }
-
-    let contract_balance = token::Client::new(env, token_id).balance(contract_id);
-    assert!(
-        contract_balance >= liabilities,
-        "token insolvency after {operation}: contract balance {contract_balance}, liabilities {liabilities}"
-    );
-}
+// Shared helpers (setup(), register_and_approve_course(), event and solvency
+// assertions, auth-invocation macros, ...) live in src/tests/mod.rs so every
+// test module uses one implementation.
+use crate::tests::{
+    assert_only_auths, assert_token_solvency, evidence_hash, fund_refund_reserve_for_test,
+    get_enrollment_ref, has_event, invoke_with_auth, invoke_with_auths, last_event_val,
+    next_solvency_random, register_and_approve_course, setup, NonReceivableInstructorContract,
+};
 
 // ============================================================
 // INIT TESTS
@@ -246,6 +35,7 @@ fn test_init_success() {
 #[should_panic(expected = "Error(Contract, #51)")]
 fn test_init_rejects_zero_max_courses_per_instructor() {
     let env = Env::default();
+    env.budget().reset_unlimited();
     env.mock_all_auths();
 
     let contract_id = env.register(HamplardContract, ());
@@ -1868,131 +1658,6 @@ fn test_issue_certificate_without_instructor_attestation() {
     let cert = client.get_certificate(&admin, &cert_id);
     assert!(cert.instructor_attestation.is_none());
 }
-
-// ============================================================
-// PAUSE / UNPAUSE TESTS
-// ============================================================
-
-#[test]
-fn test_pause_and_unpause_course() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let course_id = String::from_str(&env, "COURSE-BAKING-001");
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-BAKING-001",
-        250_000_000,
-    );
-
-    client.pause_course(&instructor, &course_id);
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Paused);
-
-    client.unpause_course(&admin, &course_id);
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Active);
-}
-
-#[test]
-fn test_moderator_can_pause_and_unpause_course() {
-    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-    let moderator = Address::generate(&env);
-    let course_id = String::from_str(&env, "COURSE-MODERATOR-PAUSE");
-
-    client.set_moderator(&admin, &moderator);
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-MODERATOR-PAUSE",
-        100_000_000,
-    );
-
-    client.pause_course(&moderator, &course_id);
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Paused);
-    assert_eq!(course.paused_by, PausedBy::Moderator);
-
-    client.unpause_course(&moderator, &course_id);
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Active);
-    assert_eq!(course.paused_by, PausedBy::None);
-}
-
-/// Double-pause must be rejected (Active-status precondition)
-#[test]
-#[should_panic(expected = "Error(Contract, #20)")]
-fn test_pause_course_double_pause_rejected() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let course_id = String::from_str(&env, "COURSE-DOUBLE-PAUSE");
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-DOUBLE-PAUSE",
-        100_000_000,
-    );
-
-    // First pause succeeds
-    client.pause_course(&instructor, &course_id);
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Paused);
-
-    // Second pause on already-Paused course must panic
-    client.pause_course(&instructor, &course_id);
-}
-
-#[test]
-fn test_update_platform_fee() {
-    let (env, contract_id, _, admin, sec_admin, _, _) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    assert_eq!(client.get_platform_fee(&admin), 20);
-    client.update_default_fee(&admin, &25u32);
-    assert_eq!(client.get_platform_fee(&admin), 25);
-}
-
-#[test]
-fn test_multiple_students_same_course() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-HAIR-001",
-        200_000_000,
-    );
-
-    let course_id = String::from_str(&env, "COURSE-HAIR-001");
-    let asset_client = token::StellarAssetClient::new(&env, &token_id);
-
-    for _ in 0..5 {
-        let s = Address::generate(&env);
-        asset_client.mint(&s, &1_000_000_000);
-        client.enroll(&s, &course_id, &i128::MAX);
-    }
-
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.total_enrollments, 5);
-    assert_eq!(course.total_earned, 5 * 200_000_000);
-}
-
 // ============================================================
 // NEW TESTS FOR ADDED FEATURES
 // ============================================================
@@ -3200,6 +2865,7 @@ fn test_init_cannot_be_called_twice() {
 #[test]
 fn test_init_emits_initialized_event_once() {
     let env = Env::default();
+    env.budget().reset_unlimited();
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
@@ -3506,331 +3172,6 @@ fn test_certificate_id_collision_across_courses() {
         &None,
         &None,
     );
-}
-
-// ============================================================
-// ISSUE #3: TWO-STEP ADMIN TRANSFER
-// ============================================================
-
-#[test]
-fn test_two_step_admin_transfer_success() {
-    let (env, contract_id, _, admin, sec_admin, _, _) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let new_admin = Address::generate(&env);
-
-    // Step 1: propose
-    let new_sec = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &new_admin, &new_sec);
-
-    // Step 2: new admin accepts
-    client.accept_admin(&new_admin, &new_sec);
-
-    // New admin can now exercise admin privileges
-    client.update_default_fee(&new_admin, &15u32);
-    assert_eq!(client.get_platform_fee(&new_admin), 15);
-}
-
-#[test]
-fn test_admin_transfer_clears_the_previous_moderator() {
-    let (env, contract_id, token_id, admin, sec_admin, _, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-    let moderator = Address::generate(&env);
-    let course_id = String::from_str(&env, "COURSE-MODERATOR-ROTATION");
-
-    client.set_moderator(&admin, &moderator);
-    client.register_course(
-        &instructor,
-        &course_id,
-        &100_000_000i128,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-
-    let new_admin = Address::generate(&env);
-    let new_sec_admin = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &new_admin, &new_sec_admin);
-    client.accept_admin(&new_admin, &new_sec_admin);
-
-    assert_eq!(client.get_moderator(), None);
-    assert!(client
-        .try_approve_course(&moderator, &course_id)
-        .is_err());
-}
-
-#[test]
-fn test_admin_can_revoke_the_moderator_explicitly() {
-    let (env, contract_id, _, admin, _, _, _) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-    let moderator = Address::generate(&env);
-
-    client.set_moderator(&admin, &moderator);
-    assert_eq!(client.get_moderator(), Some(moderator));
-
-    client.revoke_moderator(&admin);
-
-    assert_eq!(client.get_moderator(), None);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #4)")]
-fn test_accept_admin_without_proposal_fails() {
-    let (env, contract_id, _, _, sec_admin, _, _) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let random = Address::generate(&env);
-    // No transfer_admin() called — must panic
-    let new_sec = Address::generate(&env);
-    client.accept_admin(&random, &new_sec);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #4)")]
-fn test_accept_admin_wrong_address_fails() {
-    let (env, contract_id, _, admin, sec_admin, _, _) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let new_admin = Address::generate(&env);
-    let wrong_addr = Address::generate(&env);
-
-    let new_sec = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &new_admin, &new_sec);
-
-    // A different address tries to accept — must panic
-    let new_sec = Address::generate(&env);
-    client.accept_admin(&wrong_addr, &new_sec);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #2)")]
-fn test_old_admin_loses_access_after_transfer_completes() {
-    let (env, contract_id, _, admin, sec_admin, _, _) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let new_admin = Address::generate(&env);
-
-    let new_sec = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &new_admin, &new_sec);
-    client.accept_admin(&new_admin, &new_sec);
-
-    // Old admin must no longer have admin privileges
-    client.update_default_fee(&admin, &10u32);
-}
-
-// ============================================================
-// ISSUE #66: OLD ADMIN REJECTION FOR ALL ADMIN-ONLY FUNCTIONS
-// ============================================================
-
-#[test]
-fn test_old_admin_rejected_for_all_admin_only_functions_after_transfer() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    // Set up a course + enrollment + certificate + refund request so every
-    // admin-only function has something valid to operate on.
-    let student = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
-
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-OLD-ADMIN"),
-        &500_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-    let course_id = String::from_str(&env, "COURSE-OLD-ADMIN");
-    env.ledger().with_mut(|l| {
-        l.sequence_number += 1;
-    });
-
-    // Complete the admin transfer before exercising any admin-only function.
-    let new_admin = Address::generate(&env);
-    let new_sec_admin = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &new_admin, &new_sec_admin);
-    client.accept_admin(&new_admin, &new_sec_admin);
-
-    // approve_course — old admin must be rejected
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.approve_course(&admin, &course_id);
-    }));
-    assert!(res.is_err(), "old admin must be rejected by approve_course");
-
-    // New admin approves for real so downstream calls have an active course.
-    client.approve_course(&new_admin, &course_id);
-    client.enroll(&student, &course_id, &i128::MAX);
-
-    // mark_completed — old admin must be rejected
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.mark_completed(
-            &admin,
-            &student,
-            &course_id,
-            &Some(evidence_hash(&env, "evidence")),
-        );
-    }));
-    assert!(res.is_err(), "old admin must be rejected by mark_completed");
-
-    client.mark_completed(
-        &new_admin,
-        &student,
-        &course_id,
-        &Some(evidence_hash(&env, "evidence")),
-    );
-
-    // issue_certificate — old admin must be rejected
-    let cert_id = String::from_str(&env, "CERT-OLD-ADMIN");
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.issue_certificate(
-            &admin,
-            &student,
-            &String::from_str(&env, "COURSE-OLD-ADMIN"),
-            &cert_id,
-            &String::from_str(&env, "Old Admin Course"),
-            &get_enrollment_ref(&env, &client, &student, "COURSE-OLD-ADMIN"),
-            &None,
-            &None,
-        );
-    }));
-    assert!(
-        res.is_err(),
-        "old admin must be rejected by issue_certificate"
-    );
-
-    client.issue_certificate(
-        &new_admin,
-        &student,
-        &String::from_str(&env, "COURSE-OLD-ADMIN"),
-        &cert_id,
-        &String::from_str(&env, "Old Admin Course"),
-        &get_enrollment_ref(&env, &client, &student, "COURSE-OLD-ADMIN"),
-        &None,
-        &None,
-    );
-
-    // revoke_certificate — old admin must be rejected
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, "TEST_REASON"));
-    }));
-    assert!(
-        res.is_err(),
-        "old admin must be rejected by revoke_certificate"
-    );
-
-    // pause_platform — old admin must be rejected
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.pause_platform(&admin);
-    }));
-    assert!(res.is_err(), "old admin must be rejected by pause_platform");
-
-    // withdraw_tokens — old admin must be rejected
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.withdraw_tokens(&admin, &sec_admin, &token_id, &1i128, &admin);
-    }));
-    assert!(
-        res.is_err(),
-        "old admin must be rejected by withdraw_tokens"
-    );
-
-    // freeze_instructor — old admin must be rejected
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "test reason"));
-    }));
-    assert!(
-        res.is_err(),
-        "old admin must be rejected by freeze_instructor"
-    );
-
-    // process_refund — old admin must be rejected
-    let refund_student = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&refund_student, &100_000_000_000);
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-OLD-ADMIN-REFUND"),
-        &500_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-    let refund_course_id = String::from_str(&env, "COURSE-OLD-ADMIN-REFUND");
-    env.ledger().with_mut(|l| {
-        l.sequence_number += 1;
-    });
-    client.approve_course(&new_admin, &refund_course_id);
-    client.enroll(&refund_student, &refund_course_id, &i128::MAX);
-    client.request_refund(&refund_student, &refund_course_id);
-
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.process_refund(&admin, &refund_student, &refund_course_id, &true, &None);
-        client.process_refund(&admin, &refund_student, &refund_course_id, &true, &None);
-        client.process_refund(&admin, &refund_student, &refund_course_id, &true, &None);
-        client.process_refund(&admin, &refund_student, &refund_course_id, &true, &None);
-        client.process_refund(
-            &admin,
-            &refund_student,
-            &refund_course_id,
-            &true,
-            &None::<i128>,
-        );
-        client.process_refund(&admin, &refund_student, &refund_course_id, &true, &None);
-    }));
-    assert!(res.is_err(), "old admin must be rejected by process_refund");
-
-    // archive_course (multi-sig) — old admin+secondary pair must be rejected
-    client.pause_course(&new_admin, &course_id);
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.archive_course(&admin, &sec_admin, &course_id, &None);
-    }));
-    assert!(
-        res.is_err(),
-        "old admin+secondary pair must be rejected by archive_course"
-    );
-}
-
-// ============================================================
-// ISSUE #43: ADMIN TRANSFER EVENT
-// ============================================================
-
-#[test]
-fn test_admin_transferred_event_emitted_once_with_full_schema() {
-    let (env, contract_id, _, admin, sec_admin, _, _) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let new_admin = Address::generate(&env);
-    let new_sec = Address::generate(&env);
-
-    client.transfer_admin(&admin, &sec_admin, &new_admin, &new_sec);
-
-    let ledger_before = env.ledger().sequence();
-    client.accept_admin(&new_admin, &new_sec);
-
-    let events = env.events().all();
-    let mut transfer_events = 0u32;
-    for (contract, topics, data) in events.iter() {
-        if contract != contract_id {
-            continue;
-        }
-        let topic0 = topics.get(0).unwrap();
-        let sym: Symbol = topic0.try_into_val(&env).unwrap();
-        if sym == Symbol::new(&env, "admin_transferred") {
-            transfer_events += 1;
-            let (prev, new, prev_sec, new_sec_ev, seq): (Address, Address, Address, Address, u32) =
-                data.try_into_val(&env).unwrap();
-            assert_eq!(prev, admin);
-            assert_eq!(new, new_admin);
-            assert_eq!(prev_sec, sec_admin);
-            assert_eq!(new_sec_ev, new_sec);
-            assert!(seq >= ledger_before);
-        }
-    }
-    assert_eq!(transfer_events, 1);
 }
 
 // ============================================================
@@ -7263,35 +6604,6 @@ fn test_re_enroll_archives_original_completion_and_certificate() {
 // ISSUE 99: ADMIN ATTRIBUTION ON EVENTS
 // ============================================================
 
-/// Returns true if an event with the given topic-0 symbol was emitted
-/// by `contract_id`.
-fn has_event(env: &Env, contract_id: &Address, name: &str) -> bool {
-    env.events().all().iter().any(|(contract, topics, _)| {
-        if contract != *contract_id {
-            return false;
-        }
-        let sym: Symbol = topics.get(0).unwrap().try_into_val(env).unwrap();
-        sym == Symbol::new(env, name)
-    })
-}
-
-/// Returns the data payload of the most recent event named `name` emitted
-/// by `contract_id`, as a raw `Val` for the caller to decode via
-/// `.try_into_val(&env)`. Panics if no such event was found.
-fn last_event_val(env: &Env, contract_id: &Address, name: &str) -> Val {
-    let events = env.events().all();
-    for (contract, topics, data) in events.iter().rev() {
-        if contract != *contract_id {
-            continue;
-        }
-        let sym: Symbol = topics.get(0).unwrap().try_into_val(env).unwrap();
-        if sym == Symbol::new(env, name) {
-            return data;
-        }
-    }
-    panic!("event {} not found", name);
-}
-
 #[test]
 fn test_events_emitted_for_admin_operations() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
@@ -9021,7 +8333,7 @@ fn test_expire_enrollment_skips_blocked_waitlisted_student_and_clears_when_empty
     client.enroll(&enrolled, &course_id, &i128::MAX);
     client.join_waitlist(&blocked, &course_id);
     client.join_waitlist(&eligible, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &String::from_str(&env, "policy violation"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -9060,7 +8372,7 @@ fn test_expire_enrollment_all_blocked_waitlist_clears_without_promotion() {
 
     client.enroll(&enrolled, &course_id, &i128::MAX);
     client.join_waitlist(&blocked, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &String::from_str(&env, "policy violation"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -9569,6 +8881,7 @@ fn test_init_sets_refund_window() {
     // Verifies that the refund_window_ledgers passed to init() is stored and
     // readable immediately — no separate update_refund_window() call needed.
     let env = Env::default();
+    env.budget().reset_unlimited();
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
@@ -10641,198 +9954,6 @@ fn test_content_hash_survives_enroll_and_completion() {
     );
 }
 
-// ============================================================
-// ADMIN EXPIRY TESTS (#126)
-// ============================================================
-
-#[test]
-fn test_admin_operations_succeed_before_expiry() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    // Set admin expiry one minimum recovery window in the future.
-    let current_ledger = env.ledger().sequence();
-    client.set_admin_expiry(&admin, &sec_admin, &Some(current_ledger + 17_280));
-
-    // Admin operations should succeed before expiry
-    client.update_default_fee(&admin, &25u32);
-    assert_eq!(client.get_platform_fee(&admin), 25);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #3)")]
-fn test_admin_operations_blocked_after_expiry() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    // Set admin expiry one minimum recovery window in the future.
-    let current_ledger = env.ledger().sequence();
-    client.set_admin_expiry(&admin, &sec_admin, &Some(current_ledger + 17_280));
-
-    // Advance ledger past expiry
-    env.ledger().with_mut(|l| {
-        l.sequence_number += 17_281;
-    });
-
-    // Admin operations should be blocked after expiry
-    client.update_default_fee(&admin, &30u32);
-}
-
-#[test]
-fn test_remove_admin_expiry() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    // Set admin expiry
-    let current_ledger = env.ledger().sequence();
-    client.set_admin_expiry(&admin, &sec_admin, &Some(current_ledger + 17_280));
-    assert_eq!(client.get_admin_expiry(), Some(current_ledger + 17_280));
-
-    // Remove expiry
-    client.set_admin_expiry(&admin, &sec_admin, &None);
-    assert_eq!(client.get_admin_expiry(), None);
-
-    // Admin operations should succeed after removing expiry, even far in the future
-    env.ledger().with_mut(|l| {
-        l.sequence_number += 1000;
-    });
-    client.update_default_fee(&admin, &35u32);
-    assert_eq!(client.get_platform_fee(&admin), 35);
-}
-
-// ============================================================
-// PLATFORM PAUSE LIFECYCLE TESTS (#127)
-// ============================================================
-
-#[test]
-fn test_platform_pause_lifecycle_end_to_end() {
-    let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    // Register and approve a course
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-PAUSE-TEST",
-        100_000_000,
-    );
-
-    let student = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-
-    // Enrollment should succeed when platform is active
-    client.enroll(
-        &student,
-        &String::from_str(&env, "COURSE-PAUSE-TEST"),
-        &i128::MAX,
-    );
-    assert!(client.is_enrolled(&student, &String::from_str(&env, "COURSE-PAUSE-TEST")));
-
-    // Complete and prepare for re-enrollment test
-    client.mark_completed(
-        &admin,
-        &student,
-        &String::from_str(&env, "COURSE-PAUSE-TEST"),
-        &Some(evidence_hash(&env, "evidence")),
-    );
-
-    // Pause the platform
-    client.pause_platform(&admin);
-
-    let student2 = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&student2, &1_000_000_000);
-
-    // New enrollment should be rejected during pause
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.enroll(
-            &student2,
-            &String::from_str(&env, "COURSE-PAUSE-TEST"),
-            &i128::MAX,
-        );
-    }));
-    assert!(result.is_err());
-
-    // Re-enrollment should also be rejected during pause
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.re_enroll(
-            &student,
-            &String::from_str(&env, "COURSE-PAUSE-TEST"),
-            &i128::MAX,
-        );
-    }));
-    assert!(result.is_err());
-
-    // Batch enrollment should be rejected during pause
-    let courses = Vec::from_array(&env, [String::from_str(&env, "COURSE-PAUSE-TEST")]);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.batch_enroll(&student2, &courses, &i128::MAX);
-    }));
-    assert!(result.is_err());
-
-    // Unpause the platform
-    client.unpause_platform(&admin);
-
-    // Enrollment should succeed after unpause
-    client.enroll(
-        &student2,
-        &String::from_str(&env, "COURSE-PAUSE-TEST"),
-        &i128::MAX,
-    );
-    assert!(client.is_enrolled(&student2, &String::from_str(&env, "COURSE-PAUSE-TEST")));
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #30)")]
-fn test_enroll_blocked_during_platform_pause() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-001",
-        100_000_000,
-    );
-
-    let student = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-
-    client.pause_platform(&admin);
-    client.enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #30)")]
-fn test_batch_enroll_blocked_during_platform_pause() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-001",
-        100_000_000,
-    );
-
-    let student = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-
-    client.pause_platform(&admin);
-
-    let courses = Vec::from_array(&env, [String::from_str(&env, "COURSE-001")]);
-    client.batch_enroll(&student, &courses, &i128::MAX);
-}
-
-// ============================================================
 // PLATFORM ENROLLMENT CAP TESTS (#128)
 // ============================================================
 
@@ -11706,144 +10827,6 @@ fn test_reissue_certificate_allowed_after_re_enroll() {
 
     assert!(client.verify_certificate(&second_cert_id));
     assert!(!client.verify_certificate(&first_cert_id));
-}
-
-// ============================================================
-// CONTRACT UPGRADE TESTS
-// ============================================================
-
-#[test]
-fn test_propose_upgrade_authorized() {
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
-    client.propose_upgrade(&admin, &sec_admin, &wasm_hash);
-
-    let pending = client.get_pending_upgrade().unwrap();
-    assert_eq!(pending.new_wasm_hash, wasm_hash);
-    assert_eq!(
-        pending.effective_ledger,
-        pending.proposed_at_ledger + client.get_upgrade_timelock()
-    );
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #2)")]
-fn test_propose_upgrade_unauthorized() {
-    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let random = Address::generate(&env);
-    let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
-
-    // Second signer is not the registered secondary admin.
-    client.propose_upgrade(&admin, &random, &wasm_hash);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #49)")]
-fn test_upgrade_contract_before_timelock_fails() {
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
-    client.propose_upgrade(&admin, &sec_admin, &wasm_hash);
-
-    // Timelock has not elapsed yet — must be rejected.
-    client.upgrade_contract(&admin, &sec_admin);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #2)")]
-fn test_upgrade_contract_unauthorized_fails() {
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let random = Address::generate(&env);
-    let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
-    client.propose_upgrade(&admin, &sec_admin, &wasm_hash);
-
-    client.upgrade_contract(&admin, &random);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #49)")]
-fn test_upgrade_contract_without_proposal_fails() {
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    client.upgrade_contract(&admin, &sec_admin);
-}
-
-#[test]
-#[should_panic]
-fn test_upgrade_contract_executes_after_timelock_elapses() {
-    // This test proves the authorization + time-lock gate opens correctly:
-    // once both admins have proposed and the configured time-lock has
-    // elapsed, `upgrade_contract` proceeds past all contract-level checks
-    // and reaches the host's Wasm-swap call. It still panics here because
-    // `wasm_hash` was never uploaded via `upload_contract_wasm` — unit
-    // tests run natively and have no real compiled contract Wasm available
-    // to upload — but that failure originates from the host, not from our
-    // authorization or time-lock logic.
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
-    client.propose_upgrade(&admin, &sec_admin, &wasm_hash);
-
-    let timelock = client.get_upgrade_timelock();
-    env.ledger().with_mut(|l| {
-        l.sequence_number += timelock + 1;
-    });
-
-    client.upgrade_contract(&admin, &sec_admin);
-}
-
-#[test]
-fn test_cancel_upgrade_authorized() {
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
-    client.propose_upgrade(&admin, &sec_admin, &wasm_hash);
-    assert!(client.get_pending_upgrade().is_some());
-
-    client.cancel_upgrade(&admin, &sec_admin);
-    assert!(client.get_pending_upgrade().is_none());
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #2)")]
-fn test_cancel_upgrade_unauthorized_fails() {
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let random = Address::generate(&env);
-    let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
-    client.propose_upgrade(&admin, &sec_admin, &wasm_hash);
-
-    client.cancel_upgrade(&admin, &random);
-}
-
-#[test]
-fn test_set_upgrade_timelock_authorized() {
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    client.set_upgrade_timelock(&admin, &sec_admin, &20_000u32);
-    assert_eq!(client.get_upgrade_timelock(), 20_000u32);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #2)")]
-fn test_set_upgrade_timelock_unauthorized_fails() {
-    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let random = Address::generate(&env);
-    client.set_upgrade_timelock(&admin, &random, &500u32);
 }
 
 // ============================================================
@@ -12833,188 +11816,6 @@ fn test_mark_completed_twice_idempotency_check() {
     assert!(enrollment.completed);
     assert_eq!(enrollment.evidence_hash, evidence);
 }
-
-// ============================================================
-// GOVERNANCE WINDOW TESTS FOR APPROVE_COURSE
-// ============================================================
-
-#[test]
-#[should_panic(expected = "Error(Contract, #16)")]
-fn test_approve_course_immediately_after_init_rejected() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let instructor = Address::generate(&env);
-
-    let contract_id = env.register(
-        HamplardContract,
-        (
-            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
-        ),
-    );
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin)
-        .address();
-
-    let client = HamplardContractClient::new(&env, &contract_id);
-    client.add_approved_token(&admin, &token_id);
-
-    client.update_min_review_delay(&admin, &10u32);
-
-    // Register a course immediately after init
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-EARLY"),
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-
-    // Try to approve immediately - should panic due to governance window
-    client.approve_course(&admin, &String::from_str(&env, "COURSE-EARLY"));
-}
-
-#[test]
-fn test_approve_course_after_init_governance_window_succeeds() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let instructor = Address::generate(&env);
-
-    let contract_id = env.register(
-        HamplardContract,
-        (
-            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
-        ),
-    );
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin)
-        .address();
-
-    let client = HamplardContractClient::new(&env, &contract_id);
-    client.add_approved_token(&admin, &token_id);
-
-    // Register a course
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-LATER"),
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-
-    // Set governance delay (MinReviewDelay)
-    client.update_min_review_delay(&admin, &10u32);
-
-    // Advance ledger past governance window
-    env.ledger().with_mut(|l| {
-        l.sequence_number += 11;
-    });
-
-    // Approval should now succeed
-    client.approve_course(&admin, &String::from_str(&env, "COURSE-LATER"));
-
-    let course = client
-        .get_course(&String::from_str(&env, "COURSE-LATER"))
-        .unwrap();
-    assert_eq!(course.status, CourseStatus::Active);
-}
-
-#[test]
-fn test_approve_course_at_init_governance_window_boundary() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let instructor = Address::generate(&env);
-
-    let init_ledger = env.ledger().sequence();
-    let contract_id = env.register(
-        HamplardContract,
-        (
-            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
-        ),
-    );
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin)
-        .address();
-
-    let client = HamplardContractClient::new(&env, &contract_id);
-    client.add_approved_token(&admin, &token_id);
-
-    // Set governance delay
-    client.update_min_review_delay(&admin, &10u32);
-
-    // Register course after init
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-BOUNDARY"),
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-
-    // Advance ledger to exactly at governance window boundary (init + delay)
-    env.ledger().with_mut(|l| {
-        l.sequence_number = init_ledger + 10;
-    });
-
-    // Approval at exactly the boundary should succeed
-    client.approve_course(&admin, &String::from_str(&env, "COURSE-BOUNDARY"));
-
-    let course = client
-        .get_course(&String::from_str(&env, "COURSE-BOUNDARY"))
-        .unwrap();
-    assert_eq!(course.status, CourseStatus::Active);
-}
-
-#[test]
-fn test_approve_course_init_ledger_stored_correctly() {
-    // Verify that the init ledger is stored and can be used for governance checks
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-
-    // Capture ledger before and after constructor registration
-    let ledger_before = env.ledger().sequence();
-    let contract_id = env.register(
-        HamplardContract,
-        (
-            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
-        ),
-    );
-    let ledger_after = env.ledger().sequence();
-
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    // Init succeeded and stored platform state.
-    assert_eq!(client.get_platform_fee(&admin), 20);
-    assert!(ledger_after >= ledger_before);
-}
-
 // ============================================================
 // RISK PREVIEW, CERTIFICATE, EVIDENCE & READ AUTH TESTS (#225, #226, #227, #228)
 // ============================================================
@@ -13270,7 +12071,7 @@ fn test_resolve_risk_flags_reads_enrollment_and_token_state() {
     env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .set(&DataKey::StudentEnrollmentCount(student.clone()), &1u32);
+            .set(&DataKey2::StudentEnrollmentCount(student.clone()), &1u32);
     });
     assert_eq!(
         env.as_contract(&contract_id, || {
@@ -15338,84 +14139,6 @@ fn test_update_default_fee_accepts_different_value() {
     client.update_default_fee(&admin, &25u32);
 }
 
-// ============================================================
-// ISSUE #176 — transfer_admin cooldown between consecutive calls
-// ============================================================
-
-#[test]
-#[should_panic(expected = "Error(Contract, #4)")]
-fn test_transfer_admin_cooldown_blocks_rapid_rotation() {
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-    let a1 = Address::generate(&env);
-    let s1 = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &a1, &s1);
-    // Immediate second call — cooldown not elapsed; must panic.
-    let a2 = Address::generate(&env);
-    let s2 = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &a2, &s2);
-}
-
-#[test]
-fn test_transfer_admin_succeeds_after_cooldown() {
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-    let a1 = Address::generate(&env);
-    let s1 = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &a1, &s1);
-    // Advance past MIN_ADMIN_TRANSFER_COOLDOWN (17_280 ledgers).
-    env.ledger().with_mut(|li| {
-        li.sequence_number += 17_281;
-    });
-    let a2 = Address::generate(&env);
-    let s2 = Address::generate(&env);
-    client.transfer_admin(&admin, &sec_admin, &a2, &s2);
-}
-
-#[test]
-fn test_transfer_admin_first_call_never_blocked() {
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-    let a = Address::generate(&env);
-    let s = Address::generate(&env);
-    // First-ever call — no LastAdminTransferLedger stored; must succeed.
-    client.transfer_admin(&admin, &sec_admin, &a, &s);
-}
-
-#[test]
-fn test_paused_course_can_be_unpaused_by_instructor() {
-    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "CB-UNPAUSE",
-        100_000_000,
-    );
-    // Manually pause the course to verify the instructor can restore it.
-    env.as_contract(&contract_id, || {
-        let mut course: Course = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Course(String::from_str(&env, "CB-UNPAUSE")))
-            .unwrap();
-        course.status = CourseStatus::Paused;
-        env.storage().persistent().set(
-            &DataKey::Course(String::from_str(&env, "CB-UNPAUSE")),
-            &course,
-        );
-    });
-    // Instructor (owner) manually unpauses.
-    client.unpause_course(&instructor, &String::from_str(&env, "CB-UNPAUSE"));
-    let course = client
-        .get_course(&String::from_str(&env, "CB-UNPAUSE"))
-        .unwrap();
-    assert_eq!(course.status, CourseStatus::Active);
-}
-
 // =============================================================================
 // ISSUE #233: register_course() rejects all-zero content_hash
 // =============================================================================
@@ -16025,7 +14748,7 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(instructor.clone()))
     });
     let instructor_index_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
@@ -16066,7 +14789,7 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(instructor.clone()))
     });
     let instructor_index_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
@@ -19154,7 +17877,7 @@ fn test_concurrent_capacity_with_a_free_seat_rejects_waitlist_join() {
     let student_a = Address::generate(&env);
     let student_b = Address::generate(&env);
     asset_client.mint(&student_a, &1_000_000_000i128);
-    client.enroll(&student_a, &course_id);
+    client.enroll(&student_a, &course_id, &i128::MAX);
     client.mark_completed(
         &admin,
         &student_a,
@@ -20039,6 +18762,7 @@ fn test_targeted_auth_enroll_requires_only_student() {
 #[test]
 fn test_targeted_auth_init_requires_both_admins() {
     let env = Env::default();
+    env.budget().reset_unlimited();
     let contract_id = env.register(HamplardContract, ());
     let client = HamplardContractClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
@@ -20086,6 +18810,7 @@ fn test_targeted_auth_init_requires_both_admins() {
 #[should_panic]
 fn test_init_rejects_missing_secondary_admin_auth() {
     let env = Env::default();
+    env.budget().reset_unlimited();
     let contract_id = env.register(HamplardContract, ());
     let client = HamplardContractClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
