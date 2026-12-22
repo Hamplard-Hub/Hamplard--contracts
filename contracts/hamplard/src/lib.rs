@@ -6106,7 +6106,7 @@ impl HamplardContract {
     pub fn freeze_instructor(env: Env, admin: Address, instructor: Address, reason: String) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "freeze_instructor");
-        Self::validate_moderation_reason(&reason);
+        Self::validate_moderation_reason(&env, &reason);
         if Self::is_instructor_frozen_internal(&env, &instructor) {
             soroban_sdk::panic_with_error!(&env, Error::InstructorState);
         }
@@ -6283,7 +6283,7 @@ impl HamplardContract {
     pub fn block_student(env: Env, admin: Address, student: Address, reason: String) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "block_student");
-        Self::validate_moderation_reason(&reason);
+        Self::validate_moderation_reason(&env, &reason);
         if Self::is_student_blocked_internal(&env, &student) {
             soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
@@ -8159,12 +8159,12 @@ impl HamplardContract {
         false
     }
 
-    fn validate_moderation_reason(reason: &String) {
+    fn validate_moderation_reason(env: &Env, reason: &String) {
         if reason.is_empty() {
-            soroban_sdk::panic_with_error!(&env, Error::InvalidModerationReason);
+            soroban_sdk::panic_with_error!(env, Error::InvalidModerationReason);
         }
         if reason.len() > Self::MAX_MODERATION_REASON_LEN {
-            soroban_sdk::panic_with_error!(&env, Error::InvalidModerationReason);
+            soroban_sdk::panic_with_error!(env, Error::InvalidModerationReason);
         }
     }
 
