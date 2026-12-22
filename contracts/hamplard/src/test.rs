@@ -101,7 +101,6 @@ fn evidence_hash(env: &Env, value: &str) -> BytesN<32> {
     BytesN::from_array(env, &bytes)
 }
 
-
 fn get_enrollment_ref(
     env: &Env,
     client: &HamplardContractClient,
@@ -1823,7 +1822,6 @@ fn test_archive_course_rejects_oversized_refund_list() {
 }
 
 #[test]
-#[should_panic]
 fn test_enroll_insufficient_funds_rollback() {
     let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -1845,7 +1843,7 @@ fn test_enroll_insufficient_funds_rollback() {
     // Student has enough for platform fee (100_000_000) but not the full course price
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &150_000_000);
 
-    // Enroll should panic because instructor transfer will fail
+    // Enrollment is rejected because the student cannot cover the full price.
     client.enroll(&student, &course_id);
 
     // Verify treasury didn't receive any tokens (rollback proof)
@@ -2552,7 +2550,7 @@ fn test_old_admin_rejected_for_all_admin_only_functions_after_transfer() {
     client.request_refund(&refund_student, &refund_course_id);
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.process_refund(&admin, &refund_student, &refund_course_id, &true);
+        client.process_refund(&admin, &refund_student, &refund_course_id, &true, &None);
     }));
     assert!(res.is_err(), "old admin must be rejected by process_refund");
 
@@ -3071,9 +3069,7 @@ fn test_unpause_platform_rejects_double_unpause() {
 /// Read the remaining instance TTL of the contract.
 fn instance_ttl(env: &Env, contract_id: &Address) -> u32 {
     use soroban_sdk::testutils::storage::Instance as _;
-    env.as_contract(contract_id, || {
-        env.storage().instance().get_ttl()
-    })
+    env.as_contract(contract_id, || env.storage().instance().get_ttl())
 }
 
 #[test]
@@ -3085,9 +3081,7 @@ fn test_pause_platform_extends_instance_ttl() {
         l.sequence_number += 400_000;
     });
 
-    assert!(
-        instance_ttl(&env, &contract_id) < HamplardContract::INSTANCE_TTL_THRESHOLD
-    );
+    assert!(instance_ttl(&env, &contract_id) < HamplardContract::INSTANCE_TTL_THRESHOLD);
 
     client.pause_platform(&admin);
 
@@ -3108,9 +3102,7 @@ fn test_unpause_platform_extends_instance_ttl() {
         l.sequence_number += 400_000;
     });
 
-    assert!(
-        instance_ttl(&env, &contract_id) < HamplardContract::INSTANCE_TTL_THRESHOLD
-    );
+    assert!(instance_ttl(&env, &contract_id) < HamplardContract::INSTANCE_TTL_THRESHOLD);
 
     client.unpause_platform(&admin);
 
@@ -4737,7 +4729,7 @@ fn test_refund_lifecycle() {
     // Approve refund
     let initial_balance = token::Client::new(&env, &token_id).balance(&student);
     env.mock_all_auths_allowing_non_root_auth();
-    client.process_refund(&admin, &student, &course_id, &true);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
 
     let final_balance = token::Client::new(&env, &token_id).balance(&student);
     assert_eq!(final_balance - initial_balance, 1_000_000_000);
@@ -4802,7 +4794,7 @@ fn test_refund_rejection() {
 
     client.request_refund(&student, &course_id);
     env.mock_all_auths_allowing_non_root_auth();
-    client.process_refund(&admin, &student, &course_id, &false);
+    client.process_refund(&admin, &student, &course_id, &false, &None);
 
     let request = client.get_refund_request(&student, &course_id).unwrap();
     assert_eq!(request.status, RefundStatus::Rejected);
@@ -5420,7 +5412,7 @@ fn test_process_refund_event_includes_admin() {
     client.enroll(&student, &course_id);
     client.request_refund(&student, &course_id);
     env.mock_all_auths_allowing_non_root_auth();
-    client.process_refund(&admin, &student, &course_id, &true);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
 
     let (event_student, event_course_id, event_approved, event_admin): (
         Address,
@@ -7548,6 +7540,7 @@ fn test_platform_counter_decrements_on_refund() {
         &student1,
         &String::from_str(&env, "COURSE-001"),
         &true,
+        &None,
     );
 
     // Counter should decrement
@@ -9577,7 +9570,9 @@ fn test_mark_completed_accepts_zeroed_evidence_hash() {
     let evidence = Some(BytesN::from_array(&env, &[0u8; 32]));
     client.mark_completed(&admin, &student, &course_id, &evidence);
 
-    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    let enrollment = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
     assert_eq!(enrollment.evidence_hash, evidence);
     assert_eq!(client.has_completed(&student, &course_id), Some(true));
 }
@@ -11255,6 +11250,156 @@ fn test_resolve_arbitration_payout_to_instructor() {
 }
 
 // ============================================================
+// LEARNING PATHS (#966)
+// ============================================================
+
+#[test]
+fn test_admin_creates_and_lists_ordered_learning_paths() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "PATH-COURSE-1",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "PATH-COURSE-2",
+        100_000_000,
+    );
+
+    let path_id = String::from_str(&env, "PATH-FOUNDATIONS");
+    let mut course_ids = Vec::new(&env);
+    course_ids.push_back(String::from_str(&env, "PATH-COURSE-1"));
+    course_ids.push_back(String::from_str(&env, "PATH-COURSE-2"));
+    assert_eq!(
+        client.create_learning_path(&admin, &path_id, &course_ids),
+        path_id
+    );
+
+    let path = client.get_learning_path(&path_id).unwrap();
+    assert_eq!(path.id, path_id);
+    assert_eq!(path.creator, admin);
+    assert_eq!(path.course_ids, course_ids);
+    assert_eq!(client.list_learning_paths(&0, &10).len(), 1);
+    assert_eq!(client.list_learning_paths(&1, &10).len(), 0);
+}
+
+#[test]
+fn test_instructor_can_create_learning_path_for_owned_courses() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "PATH-OWNED-COURSE",
+        100_000_000,
+    );
+
+    let path_id = String::from_str(&env, "PATH-INSTRUCTOR");
+    let mut course_ids = Vec::new(&env);
+    course_ids.push_back(String::from_str(&env, "PATH-OWNED-COURSE"));
+    client.create_learning_path(&instructor, &path_id, &course_ids);
+    assert_eq!(
+        client.get_learning_path(&path_id).unwrap().creator,
+        instructor
+    );
+}
+
+#[test]
+#[should_panic(expected = "unauthorized: create_learning_path")]
+fn test_instructor_cannot_create_path_for_another_instructors_course() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "PATH-FOREIGN-COURSE",
+        100_000_000,
+    );
+
+    let other_instructor = Address::generate(&env);
+    let mut course_ids = Vec::new(&env);
+    course_ids.push_back(String::from_str(&env, "PATH-FOREIGN-COURSE"));
+    client.create_learning_path(
+        &other_instructor,
+        &String::from_str(&env, "PATH-UNAUTHORIZED"),
+        &course_ids,
+    );
+}
+
+#[test]
+fn test_path_certificate_issues_when_last_course_is_completed_and_is_verifiable() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
+
+    for course_id in ["PATH-COMPLETE-1", "PATH-COMPLETE-2"] {
+        register_and_approve_course(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &instructor,
+            course_id,
+            100_000_000,
+        );
+        client.enroll(&student, &String::from_str(&env, course_id));
+    }
+
+    let path_id = String::from_str(&env, "PATH-CERTIFIED");
+    let mut course_ids = Vec::new(&env);
+    course_ids.push_back(String::from_str(&env, "PATH-COMPLETE-1"));
+    course_ids.push_back(String::from_str(&env, "PATH-COMPLETE-2"));
+    client.create_learning_path(&admin, &path_id, &course_ids);
+
+    // Completing one course does not grant the path credential.
+    client.mark_completed(
+        &admin,
+        &student,
+        &String::from_str(&env, "PATH-COMPLETE-2"),
+        &Some(evidence_hash(&env, "path-course-2")),
+    );
+    assert!(!client.verify_learning_path_certificate(&student, &path_id));
+    assert!(client
+        .get_learning_path_certificate(&student, &path_id)
+        .is_none());
+
+    // Completing the remaining required course issues one ordered path certificate.
+    client.mark_completed(
+        &admin,
+        &student,
+        &String::from_str(&env, "PATH-COMPLETE-1"),
+        &Some(evidence_hash(&env, "path-course-1")),
+    );
+    assert!(client.verify_learning_path_certificate(&student, &path_id));
+    assert!(!client.verify_learning_path_certificate(&Address::generate(&env), &path_id));
+    let certificate = client
+        .get_learning_path_certificate(&student, &path_id)
+        .unwrap();
+    assert_eq!(certificate.student, student);
+    assert_eq!(certificate.path_id, path_id);
+    assert_eq!(certificate.course_ids, course_ids);
+    assert_eq!(certificate.issued_by, contract_id);
+    assert!(certificate.issued_at_ledger > 0);
+}
+
+// ============================================================
 // REFUND ENROLLMENT ARCHIVAL  (#254)
 // ============================================================
 
@@ -11290,7 +11435,7 @@ fn test_process_refund_archives_enrollment_to_history() {
     // Request and approve the refund.
     client.request_refund(&student, &course_id);
     env.mock_all_auths_allowing_non_root_auth();
-    client.process_refund(&admin, &student, &course_id, &true);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
 
     // The active enrollment must no longer exist.
     assert!(
@@ -11346,7 +11491,7 @@ fn test_re_enroll_rejects_before_enrollment_start_ledger() {
         &admin,
         &student,
         &course_id,
-        &Some(String::from_str(&env, "evidence")),
+        &Some(evidence_hash(&env, "evidence")),
     );
 
     // Instructor sets the enrollment start ledger in the future
@@ -11381,7 +11526,7 @@ fn test_re_enroll_succeeds_at_enrollment_start_ledger() {
         &admin,
         &student,
         &course_id,
-        &Some(String::from_str(&env, "evidence")),
+        &Some(evidence_hash(&env, "evidence")),
     );
 
     let enrollment_start = env.ledger().sequence() + 10;
