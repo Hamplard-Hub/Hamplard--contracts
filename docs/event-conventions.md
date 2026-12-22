@@ -40,7 +40,7 @@ data = (primary_id: T, actor: Address, ledger_seq: u32, ...extra_fields)
 
 ---
 
-## Reference Table: All 19 Corrected Events
+## Event Reference
 
 The table shows the exact `data` tuple for every event that was brought into
 compliance. The slot layout follows the canonical schema above.
@@ -68,6 +68,7 @@ compliance. The slot layout follows the canonical schema above.
 | 17 | `refund_processed` | `(student, course_id, approved, admin, ledger_seq)` |
 | 18 | `enrollment_start_set` | `(course_id, caller, ledger_seq, enrollment_start_ledger)` |
 | 19 | `course_paused` *(freeze path)* | `(course_id, instructor, ledger_seq)` |
+| 20 | `coupon_redeemed` | `(course_id, student, ledger_seq, code_hash, discount_bps, amount_paid, uses)` |
 
 > **Note on `completion_ledger` / `issued_at_ledger`:** These named fields carry
 > the same value as `ledger_seq` but retain a more specific name because they

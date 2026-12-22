@@ -171,6 +171,11 @@ pub enum Error {
     InvalidModerationReason = 76,
     TokenNotApproved = 77,
     TreasuryUpdatePending = 78,
+    InvalidCoupon = 79,
+    CouponAlreadyExists = 80,
+    CouponNotFound = 81,
+    CouponExpired = 82,
+    CouponExhausted = 83,
 }
 
 impl From<Error> for soroban_sdk::Error {
@@ -528,6 +533,14 @@ pub struct Course {
     pub co_instructors: Vec<CoInstructor>,
     /// Role that paused the course via `pause_course`, if currently paused.
     pub paused_by: PausedBy,
+}
+
+#[contracttype]
+pub struct Coupon {
+    pub discount_bps: u32,
+    pub max_uses: u32,
+    pub uses: u32,
+    pub expires_at_ledger: u32,
 }
 
 /// An enrollment record — one per student per course
@@ -965,6 +978,8 @@ pub enum DataKey2 {
     RefundReserve(Address),
     /// Snapshot of course terms keyed by `(course_id, version)` (#371).
     CourseTerms(String, u32),
+    /// Keyed by course ID, registration ledger, and coupon code hash.
+    CourseCoupon(String, u32, BytesN<32>),
     /// Per-instructor set of token addresses in which the instructor currently
     /// holds a non-zero withdrawable earnings balance.
     InstructorEarningTokens(Address),
@@ -3319,6 +3334,53 @@ impl HamplardContract {
         (course.price, platform_fee, instructor_share)
     }
 
+    /// Create a promotion for a course owned by the signing instructor.
+    /// `code_hash` is the SHA-256 hash of the coupon code bytes. The coupon
+    /// can be redeemed before `expires_at_ledger` until `max_uses` is reached.
+    pub fn create_coupon(
+        env: Env,
+        instructor: Address,
+        course_id: String,
+        code_hash: BytesN<32>,
+        discount_bps: u32,
+        max_uses: u32,
+        expires_at_ledger: u32,
+    ) {
+        instructor.require_auth();
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        if instructor != course.instructor {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+        if Self::is_instructor_frozen_internal(&env, &instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+        if !(1..=10_000).contains(&discount_bps)
+            || max_uses == 0
+            || expires_at_ledger <= env.ledger().sequence()
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCoupon);
+        }
+
+        let key = DataKey2::CourseCoupon(course_id, course.created_at_ledger, code_hash);
+        if env.storage().persistent().has(&key) {
+            soroban_sdk::panic_with_error!(&env, Error::CouponAlreadyExists);
+        }
+        Self::persist(
+            &env,
+            &key,
+            &Coupon {
+                discount_bps,
+                max_uses,
+                uses: 0,
+                expires_at_ledger,
+            },
+        );
+    }
+
     /// Student enrolls in a course and pays the fee.
     ///
     /// The payment is split automatically:
@@ -3330,9 +3392,17 @@ impl HamplardContract {
     /// # Arguments
     /// - `student`   — student's Stellar address (must sign)
     /// - `course_id` — the course to enroll in
-    pub fn enroll(env: Env, student: Address, course_id: String, max_price: i128) -> bool {
+    /// - `max_price` — maximum payment after any coupon discount
+    /// - `coupon_code` — the coupon code bytes, or `None` for the listed price
+    pub fn enroll(
+        env: Env,
+        student: Address,
+        course_id: String,
+        max_price: i128,
+        coupon_code: Option<Bytes>,
+    ) -> bool {
         student.require_auth();
-        Self::enroll_internal(&env, &student, &course_id, max_price)
+        Self::enroll_internal(&env, &student, &course_id, max_price, coupon_code)
     }
 
     /// Enroll a student in multiple courses atomically.
@@ -3396,7 +3466,7 @@ impl HamplardContract {
         let mut total_paid = 0i128;
         for i in 0..course_ids.len() {
             let course_id = course_ids.get(i).unwrap();
-            Self::enroll_internal(&env, &student, &course_id, max_price);
+            Self::enroll_internal(&env, &student, &course_id, max_price, None);
             total_paid = total_paid
                 .checked_add(
                     Self::get_course_internal(&env, &course_id)
@@ -3418,7 +3488,7 @@ impl HamplardContract {
     /// #706 — Callers read the `Course` once and pass it in so validation does
     /// not load the same record again.
     fn validate_enrollment(env: &Env, student: &Address, course_id: &String, course: &Course) {
-        Self::validate_enrollment_for(env, student, course_id, course, true);
+        Self::validate_enrollment_for(env, student, course_id, course, course.price, true);
     }
 
     /// The shared enrollment guard chain.
@@ -3434,6 +3504,7 @@ impl HamplardContract {
         student: &Address,
         course_id: &String,
         course: &Course,
+        payment_amount: i128,
         require_not_enrolled: bool,
     ) {
         if env
@@ -3528,8 +3599,8 @@ impl HamplardContract {
             }
         }
 
-        // Free courses do not consume the paid-enrollment platform cap.
-        if course.price > 0 {
+        // Only enrollments with a positive payment count toward the platform cap.
+        if payment_amount > 0 {
             if let Some(platform_cap) = env
                 .storage()
                 .instance()
@@ -3620,16 +3691,39 @@ impl HamplardContract {
         student: &Address,
         course_id: &String,
         max_price: i128,
+        coupon_code: Option<Bytes>,
     ) -> bool {
-        Self::validate_enrollment(env, student, course_id);
-
         let mut course = Self::get_course_internal(env, course_id)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        let coupon = coupon_code.map(|code| {
+            let code_hash = env.crypto().sha256(&code).to_bytes();
+            let key = DataKey2::CourseCoupon(
+                course_id.clone(),
+                course.created_at_ledger,
+                code_hash.clone(),
+            );
+            let coupon: Coupon = env
+                .storage()
+                .persistent()
+                .get(&key)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::CouponNotFound));
+            if env.ledger().sequence() >= coupon.expires_at_ledger {
+                soroban_sdk::panic_with_error!(env, Error::CouponExpired);
+            }
+            if coupon.uses >= coupon.max_uses {
+                soroban_sdk::panic_with_error!(env, Error::CouponExhausted);
+            }
+            (key, code_hash, coupon)
+        });
+        let amount = coupon.as_ref().map_or(course.price, |(_, _, coupon)| {
+            course.price - Self::compute_fee_amount(env, course.price, coupon.discount_bps)
+        });
+        Self::validate_enrollment_for(env, student, course_id, &course, amount, true);
 
         // #361 — Guard against a price change between the price the student
         // approved and execution: revert before any payment is attempted when
         // the current price exceeds the student's stated maximum.
-        Self::assert_price_within_limit(env, course.price, max_price);
+        Self::assert_price_within_limit(env, amount, max_price);
 
         let token_client = token::Client::new(env, &course.token);
 
@@ -3670,7 +3764,7 @@ impl HamplardContract {
 
         // Shared payment + fee split with re_enroll() (#359).
         let Some((actual_amount_paid, platform_amount, instructor_amount)) =
-            Self::collect_enrollment_payment(env, student, course_id, &course)
+            Self::collect_enrollment_payment(env, student, course_id, &course, amount)
         else {
             return false;
         };
@@ -3751,20 +3845,16 @@ impl HamplardContract {
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         stats.total_earned = stats
             .total_earned
-            .checked_add(course.price)
+            .checked_add(actual_amount_paid)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist_course(&env, &course_id, &course);
         Self::write_course_stats(&env, &course_id, &stats);
 
         // Platform-wide counter — written once (#641).
-        let total_active = Self::read_total_active_enrollments(env);
-        Self::write_total_active_enrollments(
-            env,
-            total_active
-                .checked_add(1)
-                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)),
-        );
+        if actual_amount_paid > 0 {
+            Self::adjust_total_active_enrollments(env, true);
+        }
 
         Self::update_instructor_stats(env, &course.instructor, |s| {
             s.total_students = s
@@ -3774,6 +3864,24 @@ impl HamplardContract {
         });
 
         Self::increment_student_enrollment_count(env, student);
+
+        if let Some((key, code_hash, mut coupon)) = coupon {
+            coupon.uses += 1;
+            Self::persist(env, &key, &coupon);
+            let ledger_seq = env.ledger().sequence();
+            env.events().publish(
+                (Symbol::new(env, "coupon_redeemed"), course_id.clone()),
+                (
+                    course_id.clone(),
+                    student.clone(),
+                    ledger_seq,
+                    code_hash,
+                    coupon.discount_bps,
+                    actual_amount_paid,
+                    coupon.uses,
+                ),
+            );
+        }
 
         // Emit enrollment receipt event with complete payment breakdown
         env.events().publish(
@@ -4028,25 +4136,26 @@ impl HamplardContract {
         student: &Address,
         course_id: &String,
         course: &Course,
+        amount: i128,
     ) -> Option<(i128, i128, i128)> {
         let (is_new_customer, is_btc_eth) = Self::resolve_risk_flags(env, student, &course.token);
         let (instructor_amount, platform_amount) = Self::deduct_fee(
             env,
             &course.token,
-            course.price,
+            amount,
             None,
             is_new_customer,
             is_btc_eth,
         );
 
-        if course.price == 0 {
+        if amount == 0 {
             return Some((0, platform_amount, instructor_amount));
         }
 
         let token_client = token::Client::new(env, &course.token);
         let balance_before = token_client.balance(&env.current_contract_address());
         if token_client
-            .try_transfer(student, &env.current_contract_address(), &course.price)
+            .try_transfer(student, &env.current_contract_address(), &amount)
             .is_err()
         {
             Self::emit_enrollment_failed(env, student, course_id, "INSUFFICIENT_BALANCE");
@@ -4056,7 +4165,7 @@ impl HamplardContract {
         let amount_paid = balance_after
             .checked_sub(balance_before)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
-        if amount_paid != course.price {
+        if amount_paid != amount {
             Self::emit_enrollment_failed(env, student, course_id, "TRANSFER_AMOUNT_MISMATCH");
             return None;
         }
@@ -4107,7 +4216,7 @@ impl HamplardContract {
         // token allowlist, prerequisites, capacity (capacity_mode aware) and
         // the platform-wide cap. The only skipped guard is "already enrolled",
         // because a prior record is required here (#353, #641).
-        Self::validate_enrollment_for(&env, &student, &course_id, &course, false);
+        Self::validate_enrollment_for(&env, &student, &course_id, &course, course.price, false);
 
         let enrollment_key = DataKey::Enrollment(student.clone(), course_id.clone());
         let previous_enrollment: Enrollment = env
@@ -4129,7 +4238,7 @@ impl HamplardContract {
         }
 
         let Some((actual_amount_paid, platform_amount, instructor_amount)) =
-            Self::collect_enrollment_payment(&env, &student, &course_id, &course)
+            Self::collect_enrollment_payment(&env, &student, &course_id, &course, course.price)
         else {
             return false;
         };

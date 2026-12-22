@@ -77,13 +77,13 @@ The Hamplard contract is the trust layer for the platform. It handles four respo
 Instructors register courses on-chain with a price and fee structure. Each course starts as `Pending` — an admin must approve it before students can enroll. This gives the platform moderation control while payment rules remain enforced by the contract.
 
 **2. Enrollment Payments**
-When a student enrolls, the contract charges the course price and splits it in a single transaction:
+When a student enrolls, the contract charges the course price after any coupon discount and splits it in a single transaction:
 - Platform fee → treasury address immediately
 - Instructor share → credited to withdrawable instructor earnings (including co-instructor shares)
 
 The instructor share stays in the contract until each recipient calls `withdraw_earnings()`, which is what lets refunds debit the exact balances that were credited. The contract records the enrollment so no student can enroll twice.
 
-Enrollment is **price-protected**: `enroll()`, `batch_enroll()` and `re_enroll()` take a `max_price` argument, and the call reverts if the course's current price is higher. A student therefore can never be charged more than the price they saw when they signed, even if an instructor changes the price between the quote and execution.
+`enroll()`, `batch_enroll()` and `re_enroll()` reject a payment above the student's signed `max_price`. For `enroll()` with a coupon, the limit applies to the discounted price.
 
 **3. On-Chain Certificates**
 After a student completes a course (verified off-chain by the backend), the admin issues an on-chain certificate. Each certificate is a permanent record tied to the student's Stellar address and the course. Anyone can verify a certificate by querying `verify_certificate(certificate_id)` — no trusted middleman needed. An admin revocation has a challenge window. A holder's challenge records a dispute but does not cancel the revocation; verification remains false until an admin resolves the dispute by overturning or upholding it.
@@ -292,6 +292,7 @@ Initialises the contract atomically at deployment time. The admin must sign.
 | Function | Signer | Description |
 |---|---|---|
 | `register_course(instructor, course_id, price, token, platform_fee_pct, max_capacity, content_hash, categories)` | Instructor | Register a course — starts as Pending |
+| `create_coupon(instructor, course_id, code_hash, discount_bps, max_uses, expires_at_ledger)` | Lead instructor | Register a SHA-256 coupon code hash with a discount of 1–10,000 bps, a positive use limit, and an exclusive expiry ledger |
 | `approve_course(caller, course_id)` | Admin or Approver | Move Pending → Active; high-value courses need two distinct approvals |
 | `reject_course(caller, course_id, reason)` | Admin or Approver | Move Pending → Rejected |
 | `pause_course(caller, course_id)` / `unpause_course(caller, course_id)` | Lead instructor, Admin, or Moderator | Move Active ↔ Paused |
@@ -307,7 +308,7 @@ Initialises the contract atomically at deployment time. The admin must sign.
 
 | Function | Signer | Description |
 |---|---|---|
-| `enroll(student, course_id, max_price) -> bool` | Student | Pay course price; `true` on success, `false` after a payment failure event |
+| `enroll(student, course_id, max_price, coupon_code) -> bool` | Student | Pass the coupon code bytes for a discount or `None` for the listed price. Returns `true` on success or `false` after a payment failure event. |
 | `batch_enroll(student, course_ids, max_price)` | Student | Enroll in up to 50 courses in one transaction |
 | `re_enroll(student, course_id, max_price) -> bool` | Student | Re-enroll after a completed or expired course, archiving the previous attempt; same `bool` semantics as `enroll()` |
 | `withdraw_earnings(instructor, token, amount, destination)` | Instructor | Withdraw a positive `amount` of accumulated earnings (`amount <= 0` panics) |
@@ -316,6 +317,8 @@ Initialises the contract atomically at deployment time. The admin must sign.
 | `process_refund(admin, student, course_id, approved, refund_amount)` | Admin | Approve or reject a refund and debit each revenue recipient proportionally |
 | `claim_refund(student, course_id)` | Student | Claim a pending refund after its processing deadline; blocked students cannot self-approve |
 | `fund_refund_reserve(funder, token, amount)` | Funder | Prefund platform-fee refunds, which are paid from the reserve rather than the treasury |
+
+Coupon codes are shareable promotions. The instructor registers the hash of the code bytes, and the student supplies those bytes to `enroll`. The code is visible on-chain when redeemed. A coupon applies only to the course it was created for, and each successful redemption uses one slot.
 
 ### Completion and certificates
 
@@ -382,7 +385,7 @@ Initialises the contract atomically at deployment time. The admin must sign.
 
 ## Revenue Split Logic
 
-When a student calls `enroll()`, the contract charges the full course price, sends
+When a student calls `enroll()`, the contract charges the course price after any coupon discount, sends
 the platform share to the treasury, and credits the instructor share to
 withdrawable balances inside the contract:
 
@@ -506,6 +509,7 @@ Returns `true` only if the certificate exists, has not expired, and has no unres
 | `course_unpaused`             | `course_id`                                 | Course unpaused                           |
 | `course_archived`             | `course_id`                                 | Course archived                           |
 | `student_enrolled` | `(student, course_id, amount_paid, platform_fee, instructor_amount, ledger, treasury, payouts)` | Student enrolls and pays (single canonical enrollment event) |
+| `coupon_redeemed` | `(course_id, student, ledger, code_hash, discount_bps, amount_paid, uses)` | Coupon use recorded after successful enrollment |
 | `course_completed`            | `(course_id, student)`                      | Completion marked by admin                |
 | `certificate_issued`          | `(certificate_id, student, course_id, admin, issued_at_ledger, instructor, expires_at_ledger)` | Certificate issued |
 | `certificate_revoked`         | `certificate_id`                            | Certificate revoked                       |
@@ -603,6 +607,11 @@ Clients should match on `N`; the numeric values are part of the public interface
 | 48 | `WaitlistError` | Waitlist operation is invalid |
 | 49 | `UpgradeError` | Upgrade proposal, timelock, or execution state is invalid |
 | 50 | `InconsistentState` | Internal invariant or reserved-balance check failed |
+| 79 | `InvalidCoupon` | Discount, use limit, or expiry is invalid |
+| 80 | `CouponAlreadyExists` | The course already has a coupon with this hash |
+| 81 | `CouponNotFound` | The code does not match a coupon for this course |
+| 82 | `CouponExpired` | The ledger sequence reached the coupon expiry |
+| 83 | `CouponExhausted` | All uses have been redeemed |
 
 ---
 
@@ -768,7 +777,7 @@ stellar contract invoke \
 - **Student blocklist**: `block_student` bans an address from enrolling in any course or self-approving a refund; `unblock_student` lifts the ban.
 - **Emergency withdrawal accounting**: `withdraw_tokens` can sweep only token balance above tracked instructor earnings, open arbitration fees, and refund reserves.
 - **No double enrollment**: The contract checks for an existing enrollment record before processing payment. A student cannot be charged twice for the same course.
-- **Price protection**: `enroll()`, `batch_enroll()` and `re_enroll()` require a `max_price` and revert if the course's current price exceeds it, so a price change between a student's quote and execution cannot charge them more than they approved.
+- **Price protection**: `enroll()`, `batch_enroll()` and `re_enroll()` require a `max_price` and revert if the amount to be charged exceeds it.
 - **Atomic payment split**: Both the platform and instructor transfers happen in the same transaction. There is no intermediate escrow that could be exploited.
 - **Certificate immutability**: Revoked certificates are flagged — not deleted. This preserves the audit trail and prevents a revocation from being hidden. An unchallenged revocation becomes permanent after the challenge period; a challenged revocation stays disputed until an admin resolves it.
 - **Fee validation**: Platform fee percentage is validated to be ≤ 100 at both `__constructor` and `register_course` time.
@@ -790,7 +799,7 @@ stellar contract invoke \
 - [x] Two-admin governance, approvers, admin expiry, blocklist, and instructor freeze
 - [x] Time-locked contract upgrade mechanism
 - [x] 313 unit tests
-- [ ] Discount codes / coupon system (Soroban-based)
+- [x] Discount codes for courses
 - [ ] Subscription enrollment model (monthly access)
 - [ ] Co-instructor revenue shares and payouts
 - [ ] Mainnet deployment

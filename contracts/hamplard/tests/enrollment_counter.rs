@@ -55,7 +55,7 @@ fn enrollment_counter_budget() {
         let before = env.as_contract(&id, || env.storage().instance().all());
         env.cost_estimate().budget().reset_default();
         let course = String::from_str(&env, name);
-        client.enroll(&student, &course, &i128::MAX);
+        client.enroll(&student, &course, &i128::MAX, &None);
         let cpu = env.cost_estimate().budget().cpu_instruction_cost();
         let memory = env.cost_estimate().budget().memory_bytes_cost();
         let after = env.as_contract(&id, || env.storage().instance().all());
@@ -116,7 +116,7 @@ fn legacy_count_survives_migration_and_completion_preserves_cap() {
     );
     env.ledger().with_mut(|ledger| ledger.sequence_number += 1);
     client.approve_course(&admin, &free_course);
-    client.enroll(&student, &free_course, &i128::MAX);
+    client.enroll(&student, &free_course, &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 7);
     env.as_contract(&id, || {
         assert_eq!(
@@ -129,7 +129,7 @@ fn legacy_count_survives_migration_and_completion_preserves_cap() {
     });
 
     let course = String::from_str(&env, "BUDGET-ONE");
-    client.enroll(&student, &course, &i128::MAX);
+    client.enroll(&student, &course, &i128::MAX, &None);
     assert_eq!(
         client
             .get_enrollment(&student, &student, &course)
@@ -141,7 +141,7 @@ fn legacy_count_survives_migration_and_completion_preserves_cap() {
     let another = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&another, &1_000_000_000);
     assert!(client
-        .try_enroll(&another, &String::from_str(&env, "BUDGET-TWO"), &i128::MAX)
+        .try_enroll(&another, &String::from_str(&env, "BUDGET-TWO"), &i128::MAX, &None)
         .is_err());
     client.mark_completed(
         &admin,
@@ -150,7 +150,7 @@ fn legacy_count_survives_migration_and_completion_preserves_cap() {
         &Some(BytesN::from_array(&env, &[2; 32])),
     );
     assert_eq!(client.get_total_active_enrollments(), 7);
-    client.enroll(&another, &String::from_str(&env, "BUDGET-TWO"), &i128::MAX);
+    client.enroll(&another, &String::from_str(&env, "BUDGET-TWO"), &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 8);
     env.as_contract(&id, || {
         assert_eq!(
@@ -190,17 +190,17 @@ fn enrollment_counter_increments_on_multiple_students() {
     client.set_platform_enrollment_cap(&admin, &Some(10));
     
     let course = String::from_str(&env, "BUDGET-ONE");
-    client.enroll(&student, &course, &i128::MAX);
+    client.enroll(&student, &course, &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 1);
     
     let student2 = Address::generate(&env);
     token_client.mint(&student2, &1_000_000_000);
-    client.enroll(&student2, &course, &i128::MAX);
+    client.enroll(&student2, &course, &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 2);
     
     let student3 = Address::generate(&env);
     token_client.mint(&student3, &1_000_000_000);
-    client.enroll(&student3, &String::from_str(&env, "BUDGET-TWO"), &i128::MAX);
+    client.enroll(&student3, &String::from_str(&env, "BUDGET-TWO"), &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 3);
 }
 
@@ -213,7 +213,7 @@ fn enrollment_counter_decrements_on_refund() {
     client.set_platform_enrollment_cap(&admin, &Some(5));
     
     let course = String::from_str(&env, "BUDGET-ONE");
-    client.enroll(&student, &course, &i128::MAX);
+    client.enroll(&student, &course, &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 1);
     
     // Fund refund reserve
@@ -236,7 +236,7 @@ fn enrollment_cap_enforcement_at_boundary() {
     client.set_platform_enrollment_cap(&admin, &Some(1));
     
     let course1 = String::from_str(&env, "BUDGET-ONE");
-    client.enroll(&student, &course1, &i128::MAX);
+    client.enroll(&student, &course1, &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 1);
     
     let student2 = Address::generate(&env);
@@ -244,7 +244,7 @@ fn enrollment_cap_enforcement_at_boundary() {
     
     // Should fail because cap is reached
     let course2 = String::from_str(&env, "BUDGET-TWO");
-    assert!(client.try_enroll(&student2, &course2, &i128::MAX).is_err());
+    assert!(client.try_enroll(&student2, &course2, &i128::MAX, &None).is_err());
     assert_eq!(client.get_total_active_enrollments(), 1);
 }
 
@@ -256,7 +256,7 @@ fn enrollment_counter_unaffected_by_certificate_issuance() {
     client.set_platform_enrollment_cap(&admin, &Some(5));
     
     let course = String::from_str(&env, "BUDGET-ONE");
-    client.enroll(&student, &course, &i128::MAX);
+    client.enroll(&student, &course, &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 1);
     
     // Mark completed
@@ -293,7 +293,7 @@ fn enrollment_counter_persists_across_ledger_advances() {
     client.set_platform_enrollment_cap(&admin, &Some(10));
     
     let course1 = String::from_str(&env, "BUDGET-ONE");
-    client.enroll(&student, &course1, &i128::MAX);
+    client.enroll(&student, &course1, &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 1);
     
     // Advance ledger significantly
@@ -305,6 +305,6 @@ fn enrollment_counter_persists_across_ledger_advances() {
     // New enrollment should still increment
     let student2 = Address::generate(&env);
     token_client.mint(&student2, &1_000_000_000);
-    client.enroll(&student2, &String::from_str(&env, "BUDGET-TWO"), &i128::MAX);
+    client.enroll(&student2, &String::from_str(&env, "BUDGET-TWO"), &i128::MAX, &None);
     assert_eq!(client.get_total_active_enrollments(), 2);
 }
