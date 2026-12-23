@@ -5163,6 +5163,58 @@ fn test_get_certificate_status_valid_and_revoked() {
 }
 
 #[test]
+fn test_get_certificate_proof_includes_public_fields_and_status() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    let course_id = String::from_str(&env, "COURSE-PROOF-001");
+    let cert_id = String::from_str(&env, "CERT-PROOF-001");
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PROOF-001",
+        100_000_000,
+    );
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(&admin, &student, &course_id, &Some(evidence_hash(&env, "proof")));
+    client.issue_certificate(
+        &admin,
+        &student,
+        &course_id,
+        &cert_id,
+        &String::from_str(&env, "Proof Course"),
+        &get_enrollment_ref(&env, &client, &student, "COURSE-PROOF-001"),
+        &None,
+        &None,
+    );
+
+    let proof = client.get_certificate_proof(&cert_id).unwrap();
+    assert_eq!(proof.issuer, contract_id);
+    assert_eq!(proof.course, course_id);
+    assert_eq!(proof.student, student);
+    assert_eq!(proof.status, CertificateStatus::Valid);
+    assert!(client
+        .get_certificate_proof(&String::from_str(&env, "MISSING"))
+        .is_none());
+
+    client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, "REASON"));
+    let deadline = client
+        .get_certificate(&admin, &cert_id)
+        .revocation_deadline
+        .unwrap();
+    env.ledger().with_mut(|l| l.sequence_number = deadline);
+    assert_eq!(
+        client.get_certificate_proof(&cert_id).unwrap().status,
+        CertificateStatus::Revoked
+    );
+}
+
+#[test]
 fn test_get_certificate_status_expired() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);

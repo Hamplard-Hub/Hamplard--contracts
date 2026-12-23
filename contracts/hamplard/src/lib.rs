@@ -973,6 +973,22 @@ pub struct CertificateTemplate {
     pub created_at_ledger: u32,
 }
 
+/// Public verification data for a certificate.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct CertificateProof {
+    /// Contract deployment that issued the certificate.
+    pub issuer: Address,
+    /// Course completed by the student.
+    pub course: String,
+    /// Student who earned the certificate.
+    pub student: Address,
+    /// Ledger sequence when the certificate was issued.
+    pub issued_at_ledger: u32,
+    /// Current verification status, including revocation state.
+    pub status: CertificateStatus,
+}
+
 /// Verification status of an on-chain certificate returned by `get_certificate_status`.
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -12241,6 +12257,30 @@ impl HamplardContract {
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CertificateError))
     }
 
+    /// Return public verification data for a certificate in one read call.
+    ///
+    /// Returns `None` when the certificate does not exist. The issuer is the
+    /// contract deployment address recorded at issuance.
+    pub fn get_certificate_proof(
+        env: Env,
+        certificate_id: String,
+    ) -> Option<CertificateProof> {
+        let certificate_key = DataKey::Certificate(certificate_id.clone());
+        let cert = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Certificate>(&certificate_key)?;
+        let status = Self::certificate_status_for(&env, &certificate_id, &certificate_key, &cert);
+
+        Some(CertificateProof {
+            issuer: cert.issued_by,
+            course: cert.course_id,
+            student: cert.student,
+            issued_at_ledger: cert.issued_at_ledger,
+            status,
+        })
+    }
+
     /// Return a page of certificate IDs issued for a course, in issuance order.
     ///
     /// `limit` is clamped to `MAX_PAGE_SIZE`; use successive offsets to read
@@ -12463,9 +12503,18 @@ impl HamplardContract {
         else {
             return CertificateStatus::NotFound;
         };
-        Self::extend_persistent_ttl_if_exists(&env, &certificate_key);
+        Self::certificate_status_for(&env, &certificate_id, &certificate_key, &cert)
+    }
+
+    fn certificate_status_for(
+        env: &Env,
+        certificate_id: &String,
+        certificate_key: &DataKey,
+        cert: &Certificate,
+    ) -> CertificateStatus {
+        Self::extend_persistent_ttl_if_exists(env, certificate_key);
         let challenge_key = DataKey2::RevocationChallenge(certificate_id.clone());
-        Self::extend_persistent_ttl_if_exists(&env, &challenge_key);
+        Self::extend_persistent_ttl_if_exists(env, &challenge_key);
 
         let current_ledger = env.ledger().sequence();
         if cert
