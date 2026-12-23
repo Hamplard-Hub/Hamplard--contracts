@@ -4709,7 +4709,7 @@ impl HamplardContract {
             student.clone(),
         );
 
-        (course.price, platform_fee, instructor_share)
+        Some((course.price, platform_fee, instructor_share))
     }
 
     /// Quote the enrollment split together with the tier selected for the instructor.
@@ -8120,6 +8120,9 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
 
+        let mut course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
         // Student must have completed the course — enrollment is looked up
         // from the authoritative enrollment record for (student, course_id).
         let mut enrollment = Self::get_enrollment_internal(&env, &student, &course_id);
@@ -8170,9 +8173,6 @@ impl HamplardContract {
         {
             soroban_sdk::panic_with_error!(&env, Error::CertificateAlreadyIssued);
         }
-
-        let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         // Archived courses are immutable — reject before any write so the
         // archived record is never promoted back to active storage.
@@ -10440,6 +10440,10 @@ impl HamplardContract {
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
+        if Self::get_course_internal(&env, &course_id).is_none() {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
+
         // Check if student is blocked
         if Self::is_student_blocked_internal(&env, &student) {
             soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
@@ -10547,6 +10551,10 @@ impl HamplardContract {
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
+        if Self::get_course_internal(&env, &course_id).is_none() {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
+
         let key = DataKey::RefundRequest(student.clone(), course_id.clone());
         let mut request = env
             .storage()
@@ -10600,6 +10608,10 @@ impl HamplardContract {
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
+        if Self::get_course_internal(&env, &course_id).is_none() {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
+
         let key = DataKey::RefundRequest(student.clone(), course_id.clone());
         let mut request = env
             .storage()
@@ -10651,6 +10663,9 @@ impl HamplardContract {
     /// honours whatever `refund_processing_deadline` was configured then.
     pub fn claim_refund(env: Env, student: Address, course_id: String) {
         student.require_auth();
+        if Self::get_course_internal(&env, &course_id).is_none() {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
         if Self::is_student_blocked_internal(&env, &student) {
             soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
@@ -11428,7 +11443,9 @@ impl HamplardContract {
     }
 
     /// Get the `CourseTerms` snapshot for a specific `(course_id, version)` (#371).
+    /// Returns `None` if the course or requested version does not exist.
     pub fn get_course_terms(env: Env, course_id: String, version: u32) -> Option<CourseTerms> {
+        Self::get_course_internal(&env, &course_id)?;
         let key = DataKey2::CourseTerms(course_id, version);
         if env.storage().persistent().has(&key) {
             env.storage().persistent().extend_ttl(
@@ -11557,18 +11574,18 @@ impl HamplardContract {
     /// attempts) for a student/course pair, populated by `re_enroll()`.
     /// This history is permissionlessly readable. The `caller` argument is
     /// retained for client compatibility and is ignored.
+    /// Returns `None` when no archived history exists.
     pub fn get_enrollment_history(
         env: Env,
         caller: Address,
         student: Address,
         course_id: String,
-    ) -> Vec<Enrollment> {
+    ) -> Option<Vec<Enrollment>> {
         let _ = caller;
 
         env.storage()
             .persistent()
             .get(&DataKey::EnrollmentHistory(student, course_id))
-            .unwrap_or_else(|| Vec::new(&env))
     }
 
     /// Get a certificate by ID.
@@ -11701,8 +11718,9 @@ impl HamplardContract {
         course_id: String,
         offset: u32,
         limit: u32,
-    ) -> Vec<String> {
+    ) -> Option<Vec<String>> {
         const MAX_PAGE: u32 = 50;
+        Self::get_course_internal(&env, &course_id)?;
         let all: Vec<String> = env
             .storage()
             .persistent()
@@ -11711,7 +11729,7 @@ impl HamplardContract {
         let total = all.len();
         let mut page: Vec<String> = Vec::new(&env);
         if limit == 0 || offset >= total {
-            return page;
+            return Some(page);
         }
         let end = total.min(offset.saturating_add(limit.min(MAX_PAGE)));
         let mut i = offset;
@@ -11721,17 +11739,18 @@ impl HamplardContract {
             }));
             i += 1;
         }
-        page
+        Some(page)
     }
 
     /// Number of certificates ever issued (indexed) for a course (#415).
-    pub fn get_course_certificate_count(env: Env, course_id: String) -> u32 {
+    pub fn get_course_certificate_count(env: Env, course_id: String) -> Option<u32> {
+        Self::get_course_internal(&env, &course_id)?;
         let all: Vec<String> = env
             .storage()
             .persistent()
             .get(&DataKey::CourseCertificates(course_id))
             .unwrap_or_else(|| Vec::new(&env));
-        all.len()
+        Some(all.len())
     }
 
     /// Paginated view of all certificate IDs issued to `student` in issuance order (#414).
@@ -13879,6 +13898,10 @@ impl HamplardContract {
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
+        if Self::get_course_internal(&env, &course_id).is_none() {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
+
         let case_key = ArbitrationCaseKey {
             caller: caller.clone(),
             course_id: course_id.clone(),
@@ -14124,6 +14147,10 @@ impl HamplardContract {
         Self::require_not_paused(&env);
         student.require_auth();
 
+        if Self::get_course_internal(&env, &course_id).is_none() {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
+
         let waitlist_key = DataKey::CourseWaitlist(course_id.clone());
         let waitlist: Vec<Address> = env
             .storage()
@@ -14175,7 +14202,9 @@ impl HamplardContract {
     ///
     /// # Returns
     /// Ordered list of student addresses on the waitlist (first = next to be promoted)
+    /// Returns `None` if the course or its waitlist does not exist.
     pub fn get_waitlist(env: Env, course_id: String) -> Option<Vec<Address>> {
+        Self::get_course_internal(&env, &course_id)?;
         let waitlist_key = DataKey::CourseWaitlist(course_id);
         env.storage().persistent().get(&waitlist_key)
     }

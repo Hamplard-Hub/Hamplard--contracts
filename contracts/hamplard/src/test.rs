@@ -29027,3 +29027,128 @@ fn test_get_liability_breakdown_reports_each_component() {
     }));
     assert!(res.is_err(), "surplus-blocking sweep must fail");
 }
+
+#[test]
+fn test_course_scoped_getters_return_none_for_unknown_course() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let missing_id = String::from_str(&env, "COURSE-NOT-FOUND");
+
+    assert!(client.get_course(&missing_id).is_none());
+    assert!(client
+        .get_course_terms(&missing_id, &1u32)
+        .is_none());
+    assert!(client.quote_enrollment(&missing_id, &student).is_none());
+    assert!(client
+        .get_enrollment(&student, &student, &missing_id)
+        .is_none());
+    assert!(client
+        .get_enrollment_history(&student, &student, &missing_id)
+        .is_none());
+    assert!(client
+        .get_course_certificates(&missing_id)
+        .is_none());
+    assert!(client
+        .get_course_certificates_page(&missing_id, &0u32, &10u32)
+        .is_none());
+    assert_eq!(client.get_course_certificate_count(&missing_id), None);
+    assert_eq!(client.is_enrolled(&student, &missing_id), None);
+    assert_eq!(client.get_enrollment_status(&student, &missing_id), None);
+    assert_eq!(client.has_completed(&student, &missing_id), None);
+    assert!(client.get_refund_request(&student, &missing_id).is_none());
+    assert!(client
+        .get_arbitration_case(&student, &missing_id)
+        .is_none());
+    assert!(client.get_waitlist(&missing_id).is_none());
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_request_refund_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.request_refund(&student, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_cancel_refund_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.cancel_refund_request(&student, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_process_refund_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.process_refund(
+        &admin,
+        &student,
+        &String::from_str(&env, "COURSE-DOES-NOT-EXIST"),
+        &false,
+        &None,
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_claim_refund_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.claim_refund(&student, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_issue_certificate_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.issue_certificate(
+        &admin,
+        &student,
+        &String::from_str(&env, "COURSE-DOES-NOT-EXIST"),
+        &String::from_str(&env, "CERT-UNKNOWN-COURSE"),
+        &String::from_str(&env, "Course"),
+        &String::from_str(&env, "enrollment-reference"),
+        &None,
+        &None,
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_leave_waitlist_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.leave_waitlist(&student, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_resolve_arbitration_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let caller = Address::generate(&env);
+
+    client.resolve_arbitration(
+        &admin,
+        &caller,
+        &String::from_str(&env, "COURSE-DOES-NOT-EXIST"),
+        &true,
+    );
+}
