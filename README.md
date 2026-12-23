@@ -24,6 +24,14 @@ The contract provides the core rules for:
 - Enrollments trigger automatic platform and instructor payment splits.
 - Certificates can be issued after completion and later revoked with metadata captured on-chain.
 
+### Missing course behavior
+
+Mutating entrypoints that operate on an existing course raise
+`Error::CourseNotFound` (#7) when the course ID is unknown. `register_course`
+is the exception because it creates a course. Course-scoped getters return an
+`Option`; `None` represents an unknown course or a missing requested record as
+described by the getter.
+
 ### Key features
 
 - multi-admin authorization for sensitive operations
@@ -358,14 +366,18 @@ Initialises the contract atomically at deployment time. The admin must sign.
 
 | Function | Returns |
 |---|---|
-| `get_course(course_id)` | Full `Course` struct |
-| `get_enrollment(caller, student, course_id)` | `Enrollment` (permissionless; `caller` is retained for client compatibility and ignored) |
-| `get_enrollment_history(caller, student, course_id)` | Archived `Enrollment` records (permissionless; `caller` is retained for client compatibility and ignored) |
-| `quote_enrollment(course_id, student)` | `(price, platform_fee, instructor_share)` using the current enrollment fee calculation |
+| `get_course(course_id)` | `Option<Course>` (`None` when the course is unknown) |
+| `get_course_terms(course_id, version)` | `Option<CourseTerms>` |
+| `get_enrollment(caller, student, course_id)` | `Option<Enrollment>` (permissionless; `caller` is retained for client compatibility and ignored) |
+| `get_enrollment_history(caller, student, course_id)` | `Option<Vec<Enrollment>>` (permissionless; `caller` is retained for client compatibility and ignored) |
+| `quote_enrollment(course_id, student)` | `Option<(price, platform_fee, instructor_share)>` using the current enrollment fee calculation |
+| `get_course_certificates(course_id)` / `get_course_certificates_page(...)` | `Option<Vec<String>>` |
+| `get_course_certificate_count(course_id)` | `Option<u32>` |
+| `get_waitlist(course_id)` | `Option<Vec<Address>>` |
 | `get_certificate(caller, certificate_id)` | `Certificate` (permissionless; `caller` is retained for client compatibility and ignored) |
 | `get_certificate_status(certificate_id)` | `CertificateStatus` — reports whether the certificate is valid, disputed, revoked, expired, or missing |
-| `is_enrolled(student, course_id)` | `bool` |
-| `get_enrollment_status(student, course_id)` | `EnrollmentStatus` |
+| `is_enrolled(student, course_id)` | `Option<bool>` |
+| `get_enrollment_status(student, course_id)` | `Option<EnrollmentStatus>` |
 | `has_completed(student, course_id)` | `Option<bool>` |
 | `verify_certificate(certificate_id)` | `bool` — true only when the certificate is valid, unexpired, and has no unresolved revocation dispute (extends TTL when called on-chain for a valid cert) |
 | `extend_certificate_ttl(certificate_id)` | `()` — permissionlessly extends a certificate's persistent storage TTL |
@@ -424,7 +436,9 @@ The platform fee percentage can be:
 - **Per-token configuration** via `set_fee_config(token, fee_bps)`
 - **Per-course override** captured at registration as a floor on the live fee
 
-`quote_enrollment(course_id, student)` returns the current price and exact split that enrollment will use, including the course's fee override and applicable risk settings.
+`quote_enrollment(course_id, student)` returns `Some((price, platform_fee,
+instructor_share))` using the current fee split, including the course override
+and applicable risk settings, or `None` when the course is unknown.
 
 ---
 

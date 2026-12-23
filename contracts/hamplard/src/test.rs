@@ -369,6 +369,41 @@ fn test_get_course_returns_none_for_nonexistent_id() {
 }
 
 #[test]
+fn test_course_scoped_getters_return_none_for_unknown_course() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let missing_id = String::from_str(&env, "COURSE-NOT-FOUND");
+
+    assert!(client.get_course(&missing_id).is_none());
+    assert!(client
+        .get_course_terms(&missing_id, &1u32)
+        .is_none());
+    assert!(client.quote_enrollment(&missing_id, &student).is_none());
+    assert!(client
+        .get_enrollment(&student, &student, &missing_id)
+        .is_none());
+    assert!(client
+        .get_enrollment_history(&student, &student, &missing_id)
+        .is_none());
+    assert!(client
+        .get_course_certificates(&missing_id)
+        .is_none());
+    assert!(client
+        .get_course_certificates_page(&missing_id, &0u32, &10u32)
+        .is_none());
+    assert_eq!(client.get_course_certificate_count(&missing_id), None);
+    assert_eq!(client.is_enrolled(&student, &missing_id), None);
+    assert_eq!(client.get_enrollment_status(&student, &missing_id), None);
+    assert_eq!(client.has_completed(&student, &missing_id), None);
+    assert!(client.get_refund_request(&student, &missing_id).is_none());
+    assert!(client
+        .get_arbitration_case(&student, &missing_id)
+        .is_none());
+    assert!(client.get_waitlist(&missing_id).is_none());
+}
+
+#[test]
 #[should_panic(expected = "Error(Contract, #13)")]
 fn test_register_duplicate_course() {
     let (env, contract_id, token_id, _admin, sec_admin, _treasury, instructor) = setup();
@@ -750,7 +785,7 @@ fn test_enroll_fee_honors_registered_override_as_floor() {
     });
 
     let course_id = String::from_str(&env, "COURSE-CUSTOM-FEE");
-    let quote = client.quote_enrollment(&course_id, &student);
+    let quote = client.quote_enrollment(&course_id, &student).unwrap();
     let platform_share = price * 40 / 100;
     let instructor_share = price - platform_share;
     assert_eq!(quote, (price, platform_share, instructor_share));
@@ -1200,10 +1235,10 @@ fn test_is_enrolled_check() {
     );
 
     let course_id = String::from_str(&env, "COURSE-LASH-001");
-    assert!(!client.is_enrolled(&student, &course_id));
+    assert!(!client.is_enrolled(&student, &course_id).unwrap());
 
     client.enroll(&student, &course_id, &i128::MAX);
-    assert!(client.is_enrolled(&student, &course_id));
+    assert!(client.is_enrolled(&student, &course_id).unwrap());
 }
 
 // ============================================================
@@ -2607,8 +2642,8 @@ fn test_archive_course_with_refunds() {
     assert_eq!(course.active_enrollments, 0);
     assert_eq!(course.total_enrollments, 0);
 
-    assert!(!client.is_enrolled(&student_a, &course_id));
-    assert!(!client.is_enrolled(&student_b, &course_id));
+    assert!(!client.is_enrolled(&student_a, &course_id).unwrap());
+    assert!(!client.is_enrolled(&student_b, &course_id).unwrap());
 }
 #[test]
 fn test_archive_course_emits_refund_issued_per_student() {
@@ -2740,7 +2775,7 @@ fn test_archive_course_incremental_refunds() {
     assert_eq!(course.active_enrollments, 0);
 
     for student in &students {
-        assert!(!client.is_enrolled(student, &course_id));
+        assert!(!client.is_enrolled(student, &course_id).unwrap());
     }
 }
 
@@ -2802,7 +2837,7 @@ fn test_enroll_insufficient_funds_rollback() {
     // and returns without recording an enrollment or moving any funds.
     client.enroll(&student, &course_id, &i128::MAX);
 
-    assert!(!client.is_enrolled(&student, &course_id));
+    assert!(!client.is_enrolled(&student, &course_id).unwrap());
     // The failure trace records the scoped reason for off-chain consumers.
     let failed: EnrollmentFailed = last_event_val(&env, &contract_id, "enrollment_failed")
         .try_into_val(&env)
@@ -2815,7 +2850,7 @@ fn test_enroll_insufficient_funds_rollback() {
     );
 
     // No enrollment state was mutated (rollback proof)
-    assert!(!client.is_enrolled(&student, &course_id));
+    assert!(!client.is_enrolled(&student, &course_id).unwrap());
     assert!(client
         .get_enrollment(&student, &student, &course_id)
         .is_none());
@@ -3378,7 +3413,7 @@ fn test_enroll_succeeds_after_token_removed_from_whitelist_is_re_added() {
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
     client.enroll(&student, &course_id, &i128::MAX);
-    assert!(client.is_enrolled(&student, &course_id));
+    assert!(client.is_enrolled(&student, &course_id).unwrap());
 }
 
 #[test]
@@ -3919,7 +3954,7 @@ fn test_enrollment_persists_after_long_ledger_advance() {
         .get_enrollment(&student, &student, &course_id)
         .unwrap();
     assert_eq!(enrollment.amount_paid, 100_000_000);
-    assert!(client.is_enrolled(&student, &course_id));
+    assert!(client.is_enrolled(&student, &course_id).unwrap());
 }
 
 #[test]
@@ -4005,9 +4040,15 @@ fn test_batch_enroll_success() {
 
     client.batch_enroll(&student, &course_ids, &i128::MAX);
 
-    assert!(client.is_enrolled(&student, &String::from_str(&env, "COURSE-BATCH-A")));
-    assert!(client.is_enrolled(&student, &String::from_str(&env, "COURSE-BATCH-B")));
-    assert!(client.is_enrolled(&student, &String::from_str(&env, "COURSE-BATCH-C")));
+    assert!(client
+        .is_enrolled(&student, &String::from_str(&env, "COURSE-BATCH-A"))
+        .unwrap());
+    assert!(client
+        .is_enrolled(&student, &String::from_str(&env, "COURSE-BATCH-B"))
+        .unwrap());
+    assert!(client
+        .is_enrolled(&student, &String::from_str(&env, "COURSE-BATCH-C"))
+        .unwrap());
 }
 
 #[test]
@@ -4048,7 +4089,9 @@ fn test_batch_enroll_fails_on_invalid_course() {
     client.batch_enroll(&student, &course_ids, &i128::MAX);
 
     // Must not reach here — if panic didn't happen, no partial state
-    assert!(!client.is_enrolled(&student, &String::from_str(&env, "COURSE-BATCH-OK")));
+    assert!(!client
+        .is_enrolled(&student, &String::from_str(&env, "COURSE-BATCH-OK"))
+        .unwrap());
 }
 
 #[test]
@@ -4108,7 +4151,9 @@ fn test_batch_enroll_large_unique_batch_succeeds() {
 
     for i in 0..batch_size {
         let course_id = format!("COURSE-BATCH-LINEAR-{}", i);
-        assert!(client.is_enrolled(&student, &String::from_str(&env, &course_id)));
+        assert!(client
+            .is_enrolled(&student, &String::from_str(&env, &course_id))
+            .unwrap());
     }
 }
 
@@ -6772,7 +6817,7 @@ fn test_refund_lifecycle() {
 
     // Enroll
     client.enroll(&student, &course_id, &i128::MAX);
-    assert!(client.is_enrolled(&student, &course_id));
+    assert!(client.is_enrolled(&student, &course_id).unwrap());
 
     // Request refund
     client.request_refund(&student, &course_id);
@@ -6787,7 +6832,7 @@ fn test_refund_lifecycle() {
 
     let final_balance = token::Client::new(&env, &token_id).balance(&student);
     assert_eq!(final_balance - initial_balance, 1_000_000_000);
-    assert!(!client.is_enrolled(&student, &course_id));
+    assert!(!client.is_enrolled(&student, &course_id).unwrap());
 
     let request_approved = client.get_refund_request(&student, &course_id).unwrap();
     assert_eq!(request_approved.status, RefundStatus::Approved);
@@ -6852,7 +6897,7 @@ fn test_refund_rejection() {
 
     let request = client.get_refund_request(&student, &course_id).unwrap();
     assert_eq!(request.status, RefundStatus::Rejected);
-    assert!(client.is_enrolled(&student, &course_id));
+    assert!(client.is_enrolled(&student, &course_id).unwrap());
 }
 
 #[test]
@@ -7248,7 +7293,9 @@ fn test_re_enroll_archives_original_completion_and_certificate() {
     assert!(!cert.revoked);
 
     // The original completed enrollment was archived, not lost
-    let history = client.get_enrollment_history(&student, &student, &course_id);
+    let history = client
+        .get_enrollment_history(&student, &student, &course_id)
+        .unwrap();
     assert_eq!(history.len(), 1);
     let archived = history.get(0).unwrap();
     assert!(archived.completed);
@@ -7600,12 +7647,9 @@ fn test_re_enroll_multiple_times_accumulates_history() {
         &course_id,
         &Some(evidence_hash(&env, "evidence-1")),
     );
-    assert_eq!(
-        client
-            .get_enrollment_history(&student, &student, &course_id)
-            .len(),
-        0
-    );
+    assert!(client
+        .get_enrollment_history(&student, &student, &course_id)
+        .is_none());
     client.re_enroll(&student, &course_id, &i128::MAX);
 
     // Second attempt: re_enroll already created a fresh enrollment — just
@@ -7619,12 +7663,15 @@ fn test_re_enroll_multiple_times_accumulates_history() {
     assert_eq!(
         client
             .get_enrollment_history(&student, &student, &course_id)
+            .unwrap()
             .len(),
         1
     );
     client.re_enroll(&student, &course_id, &i128::MAX);
 
-    let history = client.get_enrollment_history(&student, &student, &course_id);
+    let history = client
+        .get_enrollment_history(&student, &student, &course_id)
+        .unwrap();
     assert_eq!(history.len(), 2);
     assert!(history.get(0).unwrap().completed);
     assert!(history.get(1).unwrap().completed);
@@ -7660,7 +7707,9 @@ fn test_get_enrollment_history_is_permissionless() {
     client.re_enroll(&student, &course_id, &i128::MAX);
 
     env.mock_auths(&[]);
-    let history = client.get_enrollment_history(&random_user, &student, &course_id);
+    let history = client
+        .get_enrollment_history(&random_user, &student, &course_id)
+        .unwrap();
     assert_eq!(history.len(), 1);
     assert!(history.get(0).unwrap().completed);
 }
@@ -7739,7 +7788,9 @@ fn test_get_enrollment_admin_succeeds_without_course_entry() {
         .is_some());
 
     // Admin can read enrollment history.
-    let history = client.get_enrollment_history(&admin, &student, &course_id);
+    let history = client
+        .get_enrollment_history(&admin, &student, &course_id)
+        .unwrap();
     assert!(!history.is_empty());
 }
 
@@ -8947,7 +8998,7 @@ fn test_expire_enrollment_releases_active_counters_and_emits_event() {
     assert_eq!(after.active_enrollments, 0);
     assert_eq!(after.total_enrollments, 1);
     assert_eq!(client.get_total_active_enrollments(), 0);
-    assert!(!client.is_enrolled(&student, &course_id));
+    assert!(!client.is_enrolled(&student, &course_id).unwrap());
     assert!(client
         .get_enrollment(&student, &student, &course_id)
         .is_none());
@@ -9200,7 +9251,7 @@ fn test_enrollment_status_none_without_enrollment() {
 
     assert_eq!(
         client.get_enrollment_status(&student, &String::from_str(&env, "NO-SUCH-COURSE")),
-        EnrollmentStatus::None
+        None
     );
 }
 
@@ -9226,7 +9277,7 @@ fn test_enrollment_status_active_after_enroll() {
 
     assert_eq!(
         client.get_enrollment_status(&student, &course_id),
-        EnrollmentStatus::Active
+        Some(EnrollmentStatus::Active)
     );
 }
 
@@ -9254,10 +9305,10 @@ fn test_enrollment_status_expired_after_ledger_advances() {
         l.sequence_number += 20;
     });
 
-    assert!(client.is_enrolled(&student, &course_id));
+    assert!(client.is_enrolled(&student, &course_id).unwrap());
     assert_eq!(
         client.get_enrollment_status(&student, &course_id),
-        EnrollmentStatus::Expired
+        Some(EnrollmentStatus::Expired)
     );
 }
 
@@ -9293,7 +9344,7 @@ fn test_enrollment_status_completed_precedes_expiry() {
 
     assert_eq!(
         client.get_enrollment_status(&student, &course_id),
-        EnrollmentStatus::Completed
+        Some(EnrollmentStatus::Completed)
     );
 }
 
@@ -9320,10 +9371,10 @@ fn test_enrollment_status_refunded_after_refund_archive() {
     env.mock_all_auths_allowing_non_root_auth();
     client.process_refund(&admin, &student, &course_id, &true, &None);
 
-    assert!(!client.is_enrolled(&student, &course_id));
+    assert!(!client.is_enrolled(&student, &course_id).unwrap());
     assert_eq!(
         client.get_enrollment_status(&student, &course_id),
-        EnrollmentStatus::Refunded
+        Some(EnrollmentStatus::Refunded)
     );
 }
 
@@ -9984,7 +10035,7 @@ fn test_enroll_insufficient_balance_emits_event_and_returns_gracefully() {
     );
 
     // Verify no enrollment record was created
-    assert!(!client.is_enrolled(&student, &course_id));
+    assert!(!client.is_enrolled(&student, &course_id).unwrap());
 
     // Verify course stats unchanged
     let course = client.get_course(&course_id).unwrap();
@@ -10062,7 +10113,7 @@ fn test_enroll_failure_leaves_no_state_changes() {
     client.enroll(&student, &course_id, &i128::MAX);
 
     // Verify no enrollment record exists
-    assert!(!client.is_enrolled(&student, &course_id));
+    assert!(!client.is_enrolled(&student, &course_id).unwrap());
     let enrollment = client.get_enrollment(&student, &student, &course_id);
     assert!(enrollment.is_none());
 
@@ -10198,9 +10249,9 @@ fn test_multiple_failed_enrollments_emit_separate_events() {
     assert!(students_seen.contains(&student_c));
 
     // Verify none enrolled successfully
-    assert!(!client.is_enrolled(&student_a, &course_id));
-    assert!(!client.is_enrolled(&student_b, &course_id));
-    assert!(!client.is_enrolled(&student_c, &course_id));
+    assert!(!client.is_enrolled(&student_a, &course_id).unwrap());
+    assert!(!client.is_enrolled(&student_b, &course_id).unwrap());
+    assert!(!client.is_enrolled(&student_c, &course_id).unwrap());
 }
 
 #[test]
@@ -10268,7 +10319,9 @@ fn test_re_enroll_insufficient_balance_emits_event() {
     assert!(enrollment.completed);
 
     // Verify history still contains exactly one entry (the original)
-    let history = client.get_enrollment_history(&student, &student, &course_id);
+    let history = client
+        .get_enrollment_history(&student, &student, &course_id)
+        .unwrap();
     assert_eq!(
         history.len(),
         0,
@@ -10729,7 +10782,9 @@ fn test_platform_pause_lifecycle_end_to_end() {
         &String::from_str(&env, "COURSE-PAUSE-TEST"),
         &i128::MAX,
     );
-    assert!(client.is_enrolled(&student, &String::from_str(&env, "COURSE-PAUSE-TEST")));
+    assert!(client
+        .is_enrolled(&student, &String::from_str(&env, "COURSE-PAUSE-TEST"))
+        .unwrap());
 
     // Complete and prepare for re-enrollment test
     client.mark_completed(
@@ -10781,7 +10836,9 @@ fn test_platform_pause_lifecycle_end_to_end() {
         &String::from_str(&env, "COURSE-PAUSE-TEST"),
         &i128::MAX,
     );
-    assert!(client.is_enrolled(&student2, &String::from_str(&env, "COURSE-PAUSE-TEST")));
+    assert!(client
+        .is_enrolled(&student2, &String::from_str(&env, "COURSE-PAUSE-TEST"))
+        .unwrap());
 }
 
 #[test]
@@ -11493,7 +11550,7 @@ fn test_enroll_succeeds_with_completed_and_certified_prerequisite() {
     );
 
     client.enroll(&student, &course_b, &i128::MAX);
-    assert!(client.is_enrolled(&student, &course_b));
+    assert!(client.is_enrolled(&student, &course_b).unwrap());
 }
 
 #[test]
@@ -14608,9 +14665,9 @@ fn test_bulk_revoke_course_certificates_single_certificate() {
     );
 
     // The course now indexes its one issued certificate.
-    assert_eq!(client.get_course_certificates(&course_id).len(), 1);
+    assert_eq!(client.get_course_certificates(&course_id).unwrap().len(), 1);
     assert_eq!(
-        client.get_course_certificates(&course_id).get(0).unwrap(),
+        client.get_course_certificates(&course_id).unwrap().get(0).unwrap(),
         cert_id
     );
 
@@ -14677,7 +14734,7 @@ fn test_bulk_revoke_course_certificates_revokes_five_certificates() {
         );
     }
 
-    assert_eq!(client.get_course_certificates(&course_id).len(), 5);
+    assert_eq!(client.get_course_certificates(&course_id).unwrap().len(), 5);
 
     let (revoked_count_1, next_offset_1) =
         client.bulk_revoke_course_certificates(&admin, &course_id, &0u32, &2u32);
@@ -14708,7 +14765,7 @@ fn test_bulk_revoke_course_certificates_revokes_five_certificates() {
 
     // ...and the index itself is append-only: bulk revocation never drops the
     // certificate IDs, so a second call can still enumerate the cohort.
-    assert_eq!(client.get_course_certificates(&course_id).len(), 5);
+    assert_eq!(client.get_course_certificates(&course_id).unwrap().len(), 5);
 
     // A retry is safe and reports zero newly-revoked certificates.
     assert_eq!(
@@ -14719,19 +14776,26 @@ fn test_bulk_revoke_course_certificates_revokes_five_certificates() {
     // The whole cohort is still verifiable during the challenge period and
     // expires together once it passes.
     // #415 - the paginated getter walks the same IDs in order.
-    let page1 = client.get_course_certificates_page(&course_id, &0u32, &2u32);
-    let page2 = client.get_course_certificates_page(&course_id, &2u32, &2u32);
-    let page3 = client.get_course_certificates_page(&course_id, &4u32, &2u32);
+    let page1 = client
+        .get_course_certificates_page(&course_id, &0u32, &2u32)
+        .unwrap();
+    let page2 = client
+        .get_course_certificates_page(&course_id, &2u32, &2u32)
+        .unwrap();
+    let page3 = client
+        .get_course_certificates_page(&course_id, &4u32, &2u32)
+        .unwrap();
     assert_eq!((page1.len(), page2.len(), page3.len()), (2, 2, 1));
     assert_eq!(
         client
             .get_course_certificates_page(&course_id, &5u32, &2u32)
+            .unwrap()
             .len(),
         0
     );
-    assert_eq!(client.get_course_certificate_count(&course_id), 5u32);
+    assert_eq!(client.get_course_certificate_count(&course_id), Some(5u32));
 
-    let indexed = client.get_course_certificates(&course_id);
+    let indexed = client.get_course_certificates(&course_id).unwrap();
     for i in 0..indexed.len() {
         assert!(client.verify_certificate(&indexed.get(i).unwrap()));
     }
@@ -14826,7 +14890,10 @@ fn test_bulk_revoke_only_affects_target_course() {
     assert!(!other_cert.revoked);
     assert_eq!(other_cert.revocation_reason, None);
     assert!(client.verify_certificate(&String::from_str(&env, "CERT-BULK-OTHER")));
-    assert_eq!(client.get_course_certificates(&other_course_id).len(), 1);
+    assert_eq!(
+        client.get_course_certificates(&other_course_id).unwrap().len(),
+        1
+    );
 }
 
 #[test]
@@ -15047,6 +15114,96 @@ fn test_bulk_revoke_unknown_course_rejected() {
 }
 
 #[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_request_refund_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.request_refund(&student, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_cancel_refund_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.cancel_refund_request(&student, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_process_refund_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.process_refund(
+        &admin,
+        &student,
+        &String::from_str(&env, "COURSE-DOES-NOT-EXIST"),
+        &false,
+        &None,
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_claim_refund_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.claim_refund(&student, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_issue_certificate_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.issue_certificate(
+        &admin,
+        &student,
+        &String::from_str(&env, "COURSE-DOES-NOT-EXIST"),
+        &String::from_str(&env, "CERT-UNKNOWN-COURSE"),
+        &String::from_str(&env, "Course"),
+        &String::from_str(&env, "enrollment-reference"),
+        &None,
+        &None,
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_leave_waitlist_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.leave_waitlist(&student, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_resolve_arbitration_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let caller = Address::generate(&env);
+
+    client.resolve_arbitration(
+        &admin,
+        &caller,
+        &String::from_str(&env, "COURSE-DOES-NOT-EXIST"),
+        &true,
+    );
+}
+
+#[test]
 #[should_panic(expected = "Error(Contract, #44)")]
 fn test_bulk_revoke_course_without_certificates_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
@@ -15160,6 +15317,7 @@ fn test_get_course_certificates_empty_for_course_without_issuance() {
     assert_eq!(
         client
             .get_course_certificates(&String::from_str(&env, "COURSE-BULK-NONE"))
+            .unwrap()
             .len(),
         0
     );
@@ -15759,7 +15917,7 @@ fn test_course_ttl_extended_with_get_course_allows_enrollment() {
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000);
     client.enroll(&student, &course_id, &i128::MAX);
-    assert!(client.is_enrolled(&student, &course_id));
+    assert!(client.is_enrolled(&student, &course_id).unwrap());
 }
 
 // =============================================================================
@@ -17000,7 +17158,7 @@ fn test_escalation_allows_historical_student() {
     });
 
     // Student is no longer actively enrolled but has a historical record.
-    assert!(!client.is_enrolled(&student, &course_id));
+    assert!(!client.is_enrolled(&student, &course_id).unwrap());
 
     client.escalate_to_arbitration(&student, &course_id);
 
@@ -17058,7 +17216,9 @@ fn test_process_refund_archives_enrollment_to_history() {
     );
 
     // The history must contain exactly one entry with is_refunded=true.
-    let history = client.get_enrollment_history(&admin, &student, &course_id);
+    let history = client
+        .get_enrollment_history(&admin, &student, &course_id)
+        .unwrap();
 
     assert_eq!(
         history.len(),
@@ -17120,7 +17280,7 @@ fn test_archive_course_refund_archives_enrollment_to_history() {
     client.archive_course(&admin, &sec_admin, &course_id, &Some(refund_students));
 
     // The active enrollment must no longer exist and is_enrolled() must be false.
-    assert!(!client.is_enrolled(&student, &course_id));
+    assert!(!client.is_enrolled(&student, &course_id).unwrap());
     assert!(
         client
             .get_enrollment(&student, &student, &course_id)
@@ -17129,12 +17289,14 @@ fn test_archive_course_refund_archives_enrollment_to_history() {
     );
     assert_eq!(
         client.get_enrollment_status(&student, &course_id),
-        EnrollmentStatus::Refunded,
+        Some(EnrollmentStatus::Refunded),
         "enrollment status must report Refunded from EnrollmentHistory"
     );
 
     // The history must be queryable on-chain and contain one entry with is_refunded=true.
-    let history = client.get_enrollment_history(&student, &student, &course_id);
+    let history = client
+        .get_enrollment_history(&student, &student, &course_id)
+        .unwrap();
     assert_eq!(
         history.len(),
         1,
@@ -17249,7 +17411,7 @@ fn test_claim_refund_after_deadline_succeeds() {
 
     let final_balance = token::Client::new(&env, &token_id).balance(&student);
     assert_eq!(final_balance - initial_balance, 1_000_000_000);
-    assert!(!client.is_enrolled(&student, &course_id));
+    assert!(!client.is_enrolled(&student, &course_id).unwrap());
 
     let request = client.get_refund_request(&student, &course_id).unwrap();
     assert_eq!(request.status, RefundStatus::Approved);
@@ -17287,7 +17449,7 @@ fn test_blocked_student_cannot_claim_refund() {
     env.ledger().with_mut(|ledger| ledger.sequence_number += 11);
 
     assert!(client.try_claim_refund(&student, &course_id).is_err());
-    assert!(client.is_enrolled(&student, &course_id));
+    assert!(client.is_enrolled(&student, &course_id).unwrap());
     assert_eq!(
         token::Client::new(&env, &token_id).balance(&student),
         balance_before_claim
@@ -19833,7 +19995,7 @@ fn test_expired_enrollment_does_not_release_capacity_slot() {
     assert_eq!(course.max_capacity, Some(1));
     assert_eq!(course.total_enrollments, 1);
     assert_eq!(course.active_enrollments, 1);
-    assert!(!client.is_enrolled(&second_student, &course_id));
+    assert!(!client.is_enrolled(&second_student, &course_id).unwrap());
 }
 
 #[test]
@@ -19934,7 +20096,9 @@ fn test_expired_enrollment_can_re_enroll_and_is_archived() {
     assert_eq!(replacement.enrolled_at_ledger, env.ledger().sequence());
     assert_ne!(replacement.enrollment_ref, original.enrollment_ref);
 
-    let history = client.get_enrollment_history(&student, &student, &course_id);
+    let history = client
+        .get_enrollment_history(&student, &student, &course_id)
+        .unwrap();
     assert_eq!(history.len(), 1);
     let archived = history.get(0).unwrap();
     assert!(!archived.completed);
@@ -19989,8 +20153,9 @@ fn test_expired_enrollment_still_blocks_enroll_and_mark_completed() {
         "mark_completed() must reject an expired enrollment"
     );
 
-    let history = client.get_enrollment_history(&student, &student, &course_id);
-    assert_eq!(history.len(), 0);
+    assert!(client
+        .get_enrollment_history(&student, &student, &course_id)
+        .is_none());
 }
 
 #[test]
@@ -20033,7 +20198,7 @@ fn test_targeted_auth_enroll_requires_only_student() {
         .enroll(&student, &course_id, &i128::MAX);
 
     assert_only_auths(&env, &[student.clone()]);
-    assert!(client.is_enrolled(&student, &course_id));
+    assert!(client.is_enrolled(&student, &course_id).unwrap());
 }
 
 #[test]
@@ -21028,8 +21193,8 @@ fn test_targeted_auth_student_entrypoints() {
         .batch_enroll(&student, &course_ids, &i128::MAX);
 
     assert_only_auths(&env, &[student.clone()]);
-    assert!(client.is_enrolled(&student, &course_1));
-    assert!(client.is_enrolled(&student, &course_2));
+    assert!(client.is_enrolled(&student, &course_1).unwrap());
+    assert!(client.is_enrolled(&student, &course_2).unwrap());
 
     let remaining_course_id = String::from_str(&env, "COURSE-AUTH-REENROLL");
     register_and_approve_course(
@@ -21748,7 +21913,7 @@ fn test_process_refund_succeeds_with_only_admin_auth() {
     assert_eq!(token_client.balance(&treasury), 0);
     assert_eq!(client.get_refund_reserve(&token_id), 0);
     assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 0);
-    assert!(!client.is_enrolled(&student, &course_id));
+    assert!(!client.is_enrolled(&student, &course_id).unwrap());
 }
 
 #[test]
@@ -22037,7 +22202,7 @@ fn test_enroll_price_guard_equal_price_succeeds() {
 
     // max_price exactly equal to the current price is accepted.
     client.enroll(&student, &course_id, &price);
-    assert!(client.is_enrolled(&student, &course_id));
+    assert!(client.is_enrolled(&student, &course_id).unwrap());
 }
 
 #[test]
@@ -22195,8 +22360,12 @@ fn test_batch_enroll_price_guard_accepts_when_max_covers_all() {
     // and returns the exact total paid.
     let total = client.batch_enroll(&student, &course_ids, &200_000_000);
     assert_eq!(total, 300_000_000);
-    assert!(client.is_enrolled(&student, &String::from_str(&env, "COURSE-GUARD-BATCH-OK-A")));
-    assert!(client.is_enrolled(&student, &String::from_str(&env, "COURSE-GUARD-BATCH-OK-B")));
+    assert!(client
+        .is_enrolled(&student, &String::from_str(&env, "COURSE-GUARD-BATCH-OK-A"))
+        .unwrap());
+    assert!(client
+        .is_enrolled(&student, &String::from_str(&env, "COURSE-GUARD-BATCH-OK-B"))
+        .unwrap());
 }
 
 #[test]
@@ -22315,7 +22484,7 @@ fn test_reject_then_resubmit_inside_window_succeeds() {
     assert_eq!(rejected.status, RefundStatus::Rejected);
 
     // Student is still enrolled
-    assert!(client.is_enrolled(&student, &course_id));
+    assert!(client.is_enrolled(&student, &course_id).unwrap());
 
     // Resubmit while still inside the window (advance by 5, window is 20)
     env.ledger().with_mut(|l| {

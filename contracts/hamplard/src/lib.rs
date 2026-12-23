@@ -2760,7 +2760,6 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
         if !Self::is_admin(&env, &caller)
             && Self::is_instructor_frozen_internal(&env, &course.instructor)
         {
@@ -2872,7 +2871,6 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
         if !Self::is_admin(&env, &caller)
             && Self::is_instructor_frozen_internal(&env, &course.instructor)
         {
@@ -3303,9 +3301,13 @@ impl HamplardContract {
     /// Returns `(price, platform_fee, instructor_share)` using the course's
     /// token fee configuration, registration-time fee floor, and current risk
     /// settings.
-    pub fn quote_enrollment(env: Env, course_id: String, student: Address) -> (i128, i128, i128) {
-        let course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+    /// Returns `None` if the course does not exist.
+    pub fn quote_enrollment(
+        env: Env,
+        course_id: String,
+        student: Address,
+    ) -> Option<(i128, i128, i128)> {
+        let course = Self::get_course_internal(&env, &course_id)?;
         let (is_new_customer, is_btc_eth) = Self::resolve_risk_flags(&env, &student, &course.token);
         let (instructor_share, platform_fee, _) = Self::calculate_enrollment_split(
             &env,
@@ -3316,7 +3318,7 @@ impl HamplardContract {
             is_btc_eth,
         );
 
-        (course.price, platform_fee, instructor_share)
+        Some((course.price, platform_fee, instructor_share))
     }
 
     /// Student enrolls in a course and pays the fee.
@@ -3804,9 +3806,6 @@ impl HamplardContract {
     /// Callers must ensure `validate_enrollment()` was already called for
     /// this `(student, course_id)` pair in the same transaction. Direct
     /// external callers must use `enroll_internal()` instead.
-    fn enroll_internal_validated(env: &Env, student: &Address, course_id: &String) -> i128 {
-        let mut course = Self::get_course_internal(env, course_id)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
     fn enroll_internal_validated(
         env: &Env,
         student: &Address,
@@ -4761,6 +4760,9 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
 
+        let mut course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
         // Student must have completed the course — enrollment is looked up
         // from the authoritative enrollment record for (student, course_id).
         let mut enrollment = Self::get_enrollment_internal(&env, &student, &course_id);
@@ -4804,9 +4806,6 @@ impl HamplardContract {
         {
             soroban_sdk::panic_with_error!(&env, Error::CertificateAlreadyIssued);
         }
-
-        let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         // Archived courses are immutable — reject before any write so the
         // archived record is never promoted back to active storage.
@@ -6702,6 +6701,10 @@ impl HamplardContract {
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
+        if Self::get_course_internal(&env, &course_id).is_none() {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
+
         // Check if student is blocked
         if Self::is_student_blocked_internal(&env, &student) {
             soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
@@ -6802,6 +6805,10 @@ impl HamplardContract {
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
+        if Self::get_course_internal(&env, &course_id).is_none() {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
+
         let key = DataKey::RefundRequest(student.clone(), course_id.clone());
         let mut request = env
             .storage()
@@ -6848,6 +6855,10 @@ impl HamplardContract {
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        if Self::get_course_internal(&env, &course_id).is_none() {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
 
         let key = DataKey::RefundRequest(student.clone(), course_id.clone());
         let mut request = env
@@ -6896,6 +6907,9 @@ impl HamplardContract {
     /// honours whatever `refund_processing_deadline` was configured then.
     pub fn claim_refund(env: Env, student: Address, course_id: String) {
         student.require_auth();
+        if Self::get_course_internal(&env, &course_id).is_none() {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
         if Self::is_student_blocked_internal(&env, &student) {
             soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
@@ -7498,7 +7512,9 @@ impl HamplardContract {
     }
 
     /// Get the `CourseTerms` snapshot for a specific `(course_id, version)` (#371).
+    /// Returns `None` if the course or requested version does not exist.
     pub fn get_course_terms(env: Env, course_id: String, version: u32) -> Option<CourseTerms> {
+        Self::get_course_internal(&env, &course_id)?;
         let key = DataKey2::CourseTerms(course_id, version);
         if env.storage().persistent().has(&key) {
             env.storage().persistent().extend_ttl(
@@ -7538,18 +7554,18 @@ impl HamplardContract {
     /// attempts) for a student/course pair, populated by `re_enroll()`.
     /// This history is permissionlessly readable. The `caller` argument is
     /// retained for client compatibility and is ignored.
+    /// Returns `None` when no archived history exists.
     pub fn get_enrollment_history(
         env: Env,
         caller: Address,
         student: Address,
         course_id: String,
-    ) -> Vec<Enrollment> {
+    ) -> Option<Vec<Enrollment>> {
         let _ = caller;
 
         env.storage()
             .persistent()
             .get(&DataKey::EnrollmentHistory(student, course_id))
-            .unwrap_or_else(|| Vec::new(&env))
     }
 
     /// Get a certificate by ID.
@@ -7567,13 +7583,14 @@ impl HamplardContract {
     /// List every certificate ID issued for a course, in issuance order.
     ///
     /// Populated by `issue_certificate` as an append-only index and consumed by
-    /// `bulk_revoke_course_certificates()`. Returns an empty list for a course
-    /// with no issued certificates.
-    pub fn get_course_certificates(env: Env, course_id: String) -> Vec<String> {
-        env.storage()
+    /// `bulk_revoke_course_certificates()`. Returns `Some(empty)` for a known
+    /// course with no issued certificates and `None` for an unknown course.
+    pub fn get_course_certificates(env: Env, course_id: String) -> Option<Vec<String>> {
+        Self::get_course_internal(&env, &course_id)?;
+        Some(env.storage()
             .persistent()
             .get(&DataKey::CourseCertificates(course_id))
-            .unwrap_or_else(|| Vec::new(&env))
+            .unwrap_or_else(|| Vec::new(&env)))
     }
 
     /// Paginated view of the certificate IDs issued for a course (#415).
@@ -7584,8 +7601,9 @@ impl HamplardContract {
         course_id: String,
         offset: u32,
         limit: u32,
-    ) -> Vec<String> {
+    ) -> Option<Vec<String>> {
         const MAX_PAGE: u32 = 50;
+        Self::get_course_internal(&env, &course_id)?;
         let all: Vec<String> = env
             .storage()
             .persistent()
@@ -7594,7 +7612,7 @@ impl HamplardContract {
         let total = all.len();
         let mut page: Vec<String> = Vec::new(&env);
         if limit == 0 || offset >= total {
-            return page;
+            return Some(page);
         }
         let end = total.min(offset.saturating_add(limit.min(MAX_PAGE)));
         let mut i = offset;
@@ -7602,17 +7620,18 @@ impl HamplardContract {
             page.push_back(all.get(i).unwrap());
             i += 1;
         }
-        page
+        Some(page)
     }
 
     /// Number of certificates ever issued (indexed) for a course (#415).
-    pub fn get_course_certificate_count(env: Env, course_id: String) -> u32 {
+    pub fn get_course_certificate_count(env: Env, course_id: String) -> Option<u32> {
+        Self::get_course_internal(&env, &course_id)?;
         let all: Vec<String> = env
             .storage()
             .persistent()
             .get(&DataKey::CourseCertificates(course_id))
             .unwrap_or_else(|| Vec::new(&env));
-        all.len()
+        Some(all.len())
     }
 
     /// Paginated view of all certificate IDs issued to `student` in issuance order (#414).
@@ -7648,15 +7667,20 @@ impl HamplardContract {
     ///
     /// This is a storage-presence check: it returns `true` for completed and
     /// expired enrollments as long as their record still exists, and `false`
-    /// after a refund removes the record. Use `get_enrollment_status()` when
-    /// the lifecycle state matters.
-    pub fn is_enrolled(env: Env, student: Address, course_id: String) -> bool {
-        env.storage()
+    /// after a refund removes the record. Returns `None` for an unknown course.
+    /// Use `get_enrollment_status()` when the lifecycle state matters.
+    pub fn is_enrolled(env: Env, student: Address, course_id: String) -> Option<bool> {
+        Self::get_course_internal(&env, &course_id)?;
+        let is_enrolled = env
+            .storage()
             .persistent()
-            .has(&DataKey::Enrollment(student, course_id))
+            .has(&DataKey::Enrollment(student, course_id));
+        Some(is_enrolled)
     }
 
     /// Return the lifecycle status of a student's enrollment in a course.
+    /// Returns `None` for an unknown course; a known course with no enrollment
+    /// returns `Some(EnrollmentStatus::None)`.
     ///
     /// Active and completed records take precedence over history. If no active
     /// record exists, archived refunded records are checked so a refunded
@@ -7665,24 +7689,23 @@ impl HamplardContract {
         env: Env,
         student: Address,
         course_id: String,
-    ) -> EnrollmentStatus {
+    ) -> Option<EnrollmentStatus> {
+        let course = Self::get_course_internal(&env, &course_id)?;
         if let Some(enrollment) = env
             .storage()
             .persistent()
             .get::<DataKey, Enrollment>(&DataKey::Enrollment(student.clone(), course_id.clone()))
         {
             if enrollment.is_refunded {
-                return EnrollmentStatus::Refunded;
+                return Some(EnrollmentStatus::Refunded);
             }
             if enrollment.completed {
-                return EnrollmentStatus::Completed;
+                return Some(EnrollmentStatus::Completed);
             }
-            if let Some(course) = Self::get_course_internal(&env, &course_id) {
-                if Self::is_enrollment_expired_internal(&env, &course, &enrollment) {
-                    return EnrollmentStatus::Expired;
-                }
+            if Self::is_enrollment_expired_internal(&env, &course, &enrollment) {
+                return Some(EnrollmentStatus::Expired);
             }
-            return EnrollmentStatus::Active;
+            return Some(EnrollmentStatus::Active);
         }
 
         if let Some(history) = env
@@ -7695,13 +7718,13 @@ impl HamplardContract {
                 i -= 1;
                 if let Some(entry) = history.get(i) {
                     if entry.is_refunded {
-                        return EnrollmentStatus::Refunded;
+                        return Some(EnrollmentStatus::Refunded);
                     }
                 }
             }
         }
 
-        EnrollmentStatus::None
+        Some(EnrollmentStatus::None)
     }
 
     /// Check whether a student has completed a course.
@@ -9664,6 +9687,10 @@ impl HamplardContract {
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
+        if Self::get_course_internal(&env, &course_id).is_none() {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
+
         let case_key = ArbitrationCaseKey {
             caller: caller.clone(),
             course_id: course_id.clone(),
@@ -9839,6 +9866,10 @@ impl HamplardContract {
     pub fn leave_waitlist(env: Env, student: Address, course_id: String) {
         student.require_auth();
 
+        if Self::get_course_internal(&env, &course_id).is_none() {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
+
         let waitlist_key = DataKey::CourseWaitlist(course_id.clone());
         let waitlist: Vec<Address> = env
             .storage()
@@ -9885,7 +9916,9 @@ impl HamplardContract {
     ///
     /// # Returns
     /// Ordered list of student addresses on the waitlist (first = next to be promoted)
+    /// Returns `None` if the course or its waitlist does not exist.
     pub fn get_waitlist(env: Env, course_id: String) -> Option<Vec<Address>> {
+        Self::get_course_internal(&env, &course_id)?;
         let waitlist_key = DataKey::CourseWaitlist(course_id);
         env.storage().persistent().get(&waitlist_key)
     }
