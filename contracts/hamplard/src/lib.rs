@@ -5152,6 +5152,196 @@ impl HamplardContract {
     ///   student must co-sign instead
     pub fn mark_completed(
         env: Env,
+        admin_or_instructor: Address,
+        path_id: String,
+        course_ids: Vec<String>,
+    ) -> String {
+        admin_or_instructor.require_auth();
+
+        if path_id.is_empty() {
+            panic!("path_id cannot be empty");
+        }
+        if path_id.len() > Self::MAX_COURSE_ID_LEN {
+            panic!("path_id exceeds maximum length");
+        }
+        if course_ids.is_empty() {
+            panic!("learning path cannot be empty");
+        }
+        if course_ids.len() > Self::MAX_LEARNING_PATH_COURSES {
+            panic!("learning path exceeds maximum course count");
+        }
+        let path_key = DataKey2::LearningPath(path_id.clone());
+        if env.storage().persistent().has(&path_key) {
+            panic!("learning path already exists");
+        }
+
+        let is_admin = Self::is_admin(&env, &admin_or_instructor);
+        if is_admin {
+            Self::require_admin(&env, &admin_or_instructor, "create_learning_path");
+        }
+        let mut course_indexes: Vec<(String, Vec<String>)> = Vec::new(&env);
+        for i in 0..course_ids.len() {
+            let course_id = course_ids.get(i).unwrap();
+            for j in 0..i {
+                if course_ids.get(j).unwrap() == course_id {
+                    panic!("learning path contains duplicate course");
+                }
+            }
+
+            let course = Self::get_course_internal(&env, &course_id)
+                .unwrap_or_else(|| panic!("course not found"));
+            if course.status == CourseStatus::Archived {
+                panic!("learning path cannot contain archived courses");
+            }
+            if !is_admin && course.instructor != admin_or_instructor {
+                panic!("unauthorized: create_learning_path - instructor must own every course");
+            }
+            if !is_admin && Self::is_instructor_frozen_internal(&env, &admin_or_instructor) {
+                panic!("instructor is frozen");
+            }
+
+            let index_key = DataKey2::LearningPathsForCourse(course_id.clone());
+            let paths: Vec<String> = env
+                .storage()
+                .persistent()
+                .get(&index_key)
+                .unwrap_or_else(|| Vec::new(&env));
+            if paths.len() >= Self::MAX_LEARNING_PATHS_PER_COURSE {
+                panic!("course has reached maximum learning path count");
+            }
+            course_indexes.push_back((course_id, paths));
+        }
+
+        let created_at_ledger = env.ledger().sequence();
+        let path = LearningPath {
+            id: path_id.clone(),
+            creator: admin_or_instructor.clone(),
+            course_ids: course_ids.clone(),
+            created_at_ledger,
+        };
+        env.storage().persistent().set(&path_key, &path);
+        env.storage().persistent().extend_ttl(
+            &path_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+
+        let mut catalog: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::LearningPathList)
+            .unwrap_or_else(|| Vec::new(&env));
+        catalog.push_back(path_id.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey2::LearningPathList, &catalog);
+        env.storage().persistent().extend_ttl(
+            &DataKey2::LearningPathList,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+
+        for i in 0..course_indexes.len() {
+            let (course_id, mut paths) = course_indexes.get(i).unwrap();
+            paths.push_back(path_id.clone());
+            let key = DataKey2::LearningPathsForCourse(course_id);
+            env.storage().persistent().set(&key, &paths);
+            env.storage().persistent().extend_ttl(
+                &key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
+
+        env.events().publish(
+            (Symbol::new(&env, "learning_path_created"), path_id.clone()),
+            (admin_or_instructor, course_ids, created_at_ledger),
+        );
+        path_id
+    }
+
+    /// Get a learning path by ID.
+    pub fn get_learning_path(env: Env, path_id: String) -> Option<LearningPath> {
+        let key = DataKey2::LearningPath(path_id);
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().extend_ttl(
+                &key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
+        env.storage().persistent().get(&key)
+    }
+
+    /// Return a page of learning-path IDs from their creation-ordered catalog.
+    pub fn list_learning_paths(env: Env, offset: u32, limit: u32) -> Vec<String> {
+        let catalog: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::LearningPathList)
+            .unwrap_or_else(|| Vec::new(&env));
+        let start = offset.min(catalog.len());
+        let end = start
+            .saturating_add(limit.min(Self::MAX_PAGE_SIZE))
+            .min(catalog.len());
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            page.push_back(catalog.get(i).unwrap());
+        }
+        page
+    }
+
+    /// Get the path certificate issued to a student, if one exists.
+    pub fn get_learning_path_certificate(
+        env: Env,
+        student: Address,
+        path_id: String,
+    ) -> Option<LearningPathCertificate> {
+        let key = DataKey2::LearningPathCertificate(student, path_id);
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().extend_ttl(
+                &key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
+        env.storage().persistent().get(&key)
+    }
+
+    /// Verify that a path certificate was issued for the student and path.
+    pub fn verify_learning_path_certificate(env: Env, student: Address, path_id: String) -> bool {
+        match env
+            .storage()
+            .persistent()
+            .get::<DataKey2, LearningPathCertificate>(&DataKey2::LearningPathCertificate(
+                student.clone(),
+                path_id.clone(),
+            )) {
+            Some(certificate) => {
+                certificate.student == student
+                    && certificate.path_id == path_id
+                    && !certificate.course_ids.is_empty()
+            }
+            None => false,
+        }
+    }
+
+    // ----------------------------------------------------------
+    // COURSE COMPLETION & CERTIFICATES
+    // ----------------------------------------------------------
+
+    /// Admin marks a student's enrollment as completed.
+    /// This is called by the admin after the backend verifies the student
+    /// has finished all lessons and passed all assignments.
+    ///
+    /// # Arguments
+    /// - `admin`         — must match stored admin
+    /// - `student`       — the student's address
+    /// - `course_id`     — the course completed
+    /// - `evidence_hash` — fixed 32-byte proof of completion; when `None`, the
+    ///   student must co-sign instead
+    pub fn mark_completed(
+        env: Env,
         admin: Address,
         student: Address,
         course_id: String,
