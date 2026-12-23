@@ -482,7 +482,8 @@ pub struct Course {
     pub enrollment_expiry_ledgers: Option<u32>,
     /// Minimum ledger sequences that must elapse between a student's
     /// enroll() and mark_completed() for this course. Captured from the
-    /// platform's `DefaultMinCompletionLedgers` at registration time.
+    /// platform's `DefaultMinCompletionLedgers` at registration time and
+    /// optionally overridden per course via `set_course_min_completion_ledgers()`.
     pub min_completion_ledgers: u32,
     /// Incremental version counter tracking course metadata updates
     pub version: u32,
@@ -1139,10 +1140,10 @@ impl HamplardContract {
     /// Gives monitors and admins sufficient time to detect and react to a
     /// malicious treasury change.
     pub const TREASURY_UPDATE_DELAY_LEDGERS: u32 = 17_280;
-    /// Upper bound for the platform-wide minimum completion duration.
-    /// At 5 seconds per ledger this is roughly 58 days. Without an upper
-    /// bound an extreme value would make every newly registered course
-    /// impossible to complete. (#444)
+    /// Upper bound for minimum completion duration (both platform default and
+    /// per-course overrides). At 5 seconds per ledger this is roughly 58 days.
+    /// Without an upper bound an extreme value would make a course impossible
+    /// to complete. (#444)
     pub(crate) const MAX_MIN_COMPLETION_LEDGERS: u32 = 1_000_000;
     /// Maximum number of categories a course can have (#165)
     const MAX_CATEGORIES: u32 = 10;
@@ -1410,6 +1411,75 @@ impl HamplardContract {
                 caller.clone(),
                 env.ledger().sequence(),
                 enrollment_start_ledger,
+            ),
+        );
+    }
+
+    /// Instructor or admin sets or resets the per-course minimum completion
+    /// duration (in ledger sequences) required between `enroll()` and
+    /// `mark_completed()`.
+    ///
+    /// Pass `Some(ledgers)` within `0..=MAX_MIN_COMPLETION_LEDGERS` to set an
+    /// explicit per-course minimum, or `None` to reset the course to the
+    /// current platform default (`DefaultMinCompletionLedgers`).
+    pub fn set_course_min_completion_ledgers(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        min_completion_ledgers: Option<u32>,
+    ) {
+        caller.require_auth();
+
+        let mut course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        Self::require_admin_or_instructor(&env, &caller, &course);
+
+        if !Self::is_admin(&env, &caller)
+            && Self::is_instructor_frozen_internal(&env, &course.instructor)
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+        if course.status == CourseStatus::Rejected {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
+        }
+
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let effective_ledgers = match min_completion_ledgers {
+            Some(ledgers) => {
+                Self::validate_min_completion_ledgers(&env, ledgers);
+                ledgers
+            }
+            None => env
+                .storage()
+                .instance()
+                .get(&DataKey2::DefaultMinCompletionLedgers)
+                .unwrap_or(0),
+        };
+
+        let old_ledgers = course.min_completion_ledgers;
+        course.min_completion_ledgers = effective_ledgers;
+        course.last_updated_ledger = env.ledger().sequence();
+        Self::persist_course(&env, &course_id, &course);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "course_min_completion_set"),
+                course_id.clone(),
+            ),
+            (
+                course_id,
+                caller,
+                env.ledger().sequence(),
+                old_ledgers,
+                effective_ledgers,
             ),
         );
     }
@@ -6537,7 +6607,8 @@ impl HamplardContract {
     /// Update the default minimum enrollment duration (in ledger sequences)
     /// that newly-registered courses will require between enroll() and
     /// mark_completed(). Does not retroactively change already-registered
-    /// courses.
+    /// courses (use `set_course_min_completion_ledgers` for per-course
+    /// overrides).
     pub fn update_min_completion_ledgers(env: Env, admin: Address, ledgers: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "update_min_completion_ledgers");
@@ -6550,9 +6621,7 @@ impl HamplardContract {
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
-        if ledgers > Self::MAX_MIN_COMPLETION_LEDGERS {
-            soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
-        }
+        Self::validate_min_completion_ledgers(&env, ledgers);
 
         env.storage()
             .instance()
@@ -8354,6 +8423,14 @@ impl HamplardContract {
                     soroban_sdk::panic_with_error!(&env, Error::AdminExpired);
                 }
             }
+        }
+    }
+
+    /// Validate that a minimum completion duration lies within platform bounds
+    /// (`0..=MAX_MIN_COMPLETION_LEDGERS`).
+    fn validate_min_completion_ledgers(env: &Env, ledgers: u32) {
+        if ledgers > Self::MAX_MIN_COMPLETION_LEDGERS {
+            soroban_sdk::panic_with_error!(env, Error::InvalidCourseInput);
         }
     }
 
