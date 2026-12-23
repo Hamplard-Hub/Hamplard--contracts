@@ -27133,6 +27133,15 @@ fn test_persistent_ttl_extended_across_major_write_paths() {
     });
 }
 
+// Shared helpers (setup(), register_and_approve_course(), event and solvency
+// assertions, auth-invocation macros, ...) live in src/tests/mod.rs so every
+// test module uses one implementation.
+use crate::tests::{
+    assert_only_auths, assert_token_solvency, evidence_hash, fund_refund_reserve_for_test,
+    get_enrollment_ref, has_event, invoke_with_auth, invoke_with_auths, last_event_val,
+    next_solvency_random, register_and_approve_course, setup, NonReceivableInstructorContract,
+};
+
 // ============================================================
 // COURSE REGISTRATION TESTS
 // ============================================================

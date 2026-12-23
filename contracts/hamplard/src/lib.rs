@@ -1278,6 +1278,8 @@ pub enum DataKey2 {
     /// AUTHORITATIVE per-instructor pending course count. All reads must go
     /// through read_instructor_pending_course_count.
     InstructorPendingCountPersistent(Address),
+    /// Lifetime enrollment count per student (new-customer risk flag).
+    StudentEnrollmentCount(Address),
     /// Threshold price (in stroops) above which a course is "high-value"
     /// and requires co-signature from two different admins to approve
     HighValueCourseThreshold,
@@ -1742,6 +1744,9 @@ impl HamplardContract {
     /// 100% in basis points: upper bound for any single fee surcharge and for
     /// the platform default fee plus all risk surcharges combined
     const MAX_FEE_BPS: u32 = 10_000;
+    /// Consecutive payment failures tolerated per course before the
+    /// enrollment circuit breaker trips (#178).
+    const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
     const DEFAULT_FEE_PCT: u32 = 20;
     /// Maximum length of an ISO 639-1 language code (should be 2, plus room for future)
     const MAX_LANGUAGE_CODE_LEN: u32 = 10;
@@ -5967,6 +5972,7 @@ impl HamplardContract {
         let cohort_id = Self::resolve_cohort_for_enrollment(env, course_id);
 
         Self::validate_enrollment(env, student, course_id, &course);
+        Self::validate_enrollment(env, student, course_id, &course);
 
         // #361 — Guard against a price change between the price the student
         // approved and execution: revert before any payment is attempted when
@@ -6008,6 +6014,17 @@ impl HamplardContract {
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
         Self::persist(env, &failure_key, &new_failure_count);
 
+        // Trip before attempting another transfer once the course has
+        // exhausted its consecutive-failure budget (#178). The counter is
+        // cleared as part of the tripping call so a later retry starts from
+        // a clean slate, and the course record is left untouched: callers
+        // observe the rejection event and decide on moderation separately.
+        if new_failure_count >= Self::CIRCUIT_BREAKER_THRESHOLD {
+            Self::emit_enrollment_failed(env, student, course_id, "CIRCUIT_BREAKER_TRIPPED");
+            Self::persist(env, &failure_key, &0u32);
+            soroban_sdk::panic_with_error!(env, Error::CircuitBreakerTripped);
+        }
+
         // Shared payment + fee split with re_enroll() (#359).
         let Some((actual_amount_paid, platform_amount, instructor_amount)) =
             Self::collect_enrollment_payment_from(env, payer, student, course_id, &course, amount, referrer.as_ref())
@@ -6029,34 +6046,6 @@ impl HamplardContract {
         // this success can still proceed (the course status check in
         // validate_enrollment would have rejected it if it were Paused).
         Self::persist(&env, &failure_key, &0u32);
-
-        // If the pre-incremented failure count hit the threshold (meaning this
-        // successful call was preceded by CIRCUIT_BREAKER_THRESHOLD-1 failures),
-        // check whether we should auto-pause. In practice the course would already
-        // be Paused from the last failing invocation reaching the threshold, but
-        // we guard here for completeness. The real auto-pause path fires in the
-        // failure branch below — reached only when the transfer above panics and
-        // Soroban reverts this transaction, leaving the incremented counter in
-        // storage. On the *next* call, new_failure_count will equal the threshold
-        // and we auto-pause before even attempting a transfer.
-        if new_failure_count >= Self::CIRCUIT_BREAKER_THRESHOLD
-            && course.status == CourseStatus::Active
-        {
-            course.status = CourseStatus::Paused;
-            course.last_updated_ledger = env.ledger().sequence();
-            Self::persist_course(&env, &course_id, &course);
-            env.events().publish(
-                (
-                    Symbol::new(&env, "course_circuit_breaker_tripped"),
-                    course_id.clone(),
-                ),
-                (
-                    course_id.clone(),
-                    new_failure_count,
-                    env.ledger().sequence(),
-                ),
-            );
-        }
 
         // Record enrollment
         let enrollment_ref = Self::generate_enrollment_ref(&env);
@@ -13266,9 +13255,6 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::ArbitrationCaseNotOpen);
         }
 
-        let course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
-
         // Only an enrolled student (current or historical) or the course
         // instructor may open a dispute on a course.
         let is_instructor = caller == course.instructor;
@@ -14790,6 +14776,9 @@ impl HamplardContract {
 }
 
 mod test;
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 mod course_storage_migration_tests;

@@ -3,6 +3,14 @@
 use soroban_sdk::{Address, Env, String};
 use crate::HamplardContractClient;
 
+use super::*;
+use soroban_sdk::{
+    contract, contractimpl,
+    testutils::{Address as _, Events, Ledger as _, MockAuth, MockAuthInvoke},
+    token, Address, BytesN, Env, IntoVal, String, Symbol, TryIntoVal, Val,
+};
+use std::format;
+
 pub fn setup() -> (Env, Address, Address, Address, Address, Address, Address) {
     // Re-export setup from parent test module
     crate::test::setup()
@@ -1314,4 +1322,37 @@ fn test_platform_fees_collected_tracks_enrollments_and_refunds() {
 mod refunds;
 mod course_lifecycle;
 
-mod enrollment;
+mod enrollment;#![cfg(test)]
+
+// Re-export everything from the parent crate so sub-modules can reach all
+// contract types, constants, and the generated client with a single
+// `use super::*;`.
+pub use super::*;
+extern crate std;
+
+pub use soroban_sdk::{
+    contract, contractimpl,
+    testutils::{Address as _, Events, Ledger as _, MockAuth, MockAuthInvoke},
+    token, Address, BytesN, Env, IntoVal, String, Symbol, TryIntoVal, Val, Vec,
+};
+pub use std::format;
+
+// ============================================================
+// SHARED TEST HELPERS
+// ============================================================
+
+#[contract]
+pub struct NonReceivableInstructorContract;
+extern crate std;
+
+// ============================================================
+// TEST HELPERS
+// ============================================================
+
+#[contract]
+struct NonReceivableInstructorContract;
+
+#[contractimpl]
+impl NonReceivableInstructorContract {
+    pub fn ping(_env: Env) {}
+}
