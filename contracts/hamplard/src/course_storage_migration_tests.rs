@@ -72,3 +72,33 @@ fn legacy_course_record_is_migrated_with_defaults() {
         assert!(migrated.co_instructors.is_empty());
     });
 }
+
+#[test]
+#[should_panic(expected = "Error(Contract, #50)")]
+fn unsupported_non_map_course_storage_layout_returns_typed_error() {
+    let env = Env::default();
+    let contract_id = Address::generate(&env);
+    let course_id = String::from_str(&env, "BAD-LAYOUT-SCALAR");
+    let key = DataKey::Course(course_id);
+
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(&key, &12345u32);
+        HamplardContract::migrate_course_record(&env, &key);
+    });
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #50)")]
+fn unsupported_corrupt_map_course_storage_layout_returns_typed_error() {
+    let env = Env::default();
+    let contract_id = Address::generate(&env);
+    let course_id = String::from_str(&env, "BAD-LAYOUT-MAP");
+    let key = DataKey::Course(course_id);
+    let mut bad_fields = Map::<Symbol, Val>::new(&env);
+    bad_fields.set(Symbol::new(&env, "unknown_field"), 1u32.into_val(&env));
+
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(&key, &bad_fields);
+        HamplardContract::migrate_course_record(&env, &key);
+    });
+}
