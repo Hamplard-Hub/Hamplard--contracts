@@ -5323,7 +5323,7 @@ fn test_get_certificate_status_not_found() {
 
     let missing_id = String::from_str(&env, "CERT-STATUS-MISSING");
     assert_eq!(
-        client.get_certificate_status(&missing_id),
+        client.get_certificate_state(&missing_id),
         CertificateStatus::NotFound
     );
     assert!(!client.verify_certificate(&missing_id));
@@ -5368,7 +5368,7 @@ fn test_get_certificate_status_valid_and_revoked() {
     );
 
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Valid
     );
     assert!(client.verify_certificate(&cert_id));
@@ -5380,7 +5380,7 @@ fn test_get_certificate_status_valid_and_revoked() {
         &String::from_str(&env, "ACADEMIC_DISHONESTY"),
     );
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Valid
     );
     assert!(client.verify_certificate(&cert_id));
@@ -5392,7 +5392,7 @@ fn test_get_certificate_status_valid_and_revoked() {
         l.sequence_number = deadline;
     });
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Revoked
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -5440,7 +5440,7 @@ fn test_get_certificate_status_expired() {
 
     // Before expiry
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Valid
     );
     assert!(client.verify_certificate(&cert_id));
@@ -5450,7 +5450,7 @@ fn test_get_certificate_status_expired() {
         l.sequence_number = expiry_ledger;
     });
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Expired
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -5506,7 +5506,7 @@ fn test_get_certificate_status_expired_before_pending_revocation() {
     });
 
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Expired
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -5515,7 +5515,7 @@ fn test_get_certificate_status_expired_before_pending_revocation() {
         l.sequence_number = deadline + 1;
     });
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Expired
     );
 }
@@ -12073,7 +12073,7 @@ fn test_issue_146_student_can_challenge_pending_revocation() {
     let cert = client.get_certificate(&admin, &cert_id);
     assert!(cert.revoked);
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Disputed
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -12354,7 +12354,7 @@ fn test_issue_146_challenge_boundary_condition() {
     client.challenge_revocation(&student, &cert_id);
 
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Disputed
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -12419,7 +12419,7 @@ fn test_issue_146_rerevocation_after_successful_challenge() {
     client.challenge_revocation(&student, &cert_id);
     client.resolve_revocation_challenge(&admin, &cert_id, &true);
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Revoked
     );
 }
@@ -14977,7 +14977,7 @@ fn test_bulk_revoked_certificate_can_still_be_challenged_and_re_revoked() {
     assert!(cert.revocation_reason.is_some());
     assert!(cert.revocation_deadline.is_some());
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Disputed
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -15665,7 +15665,7 @@ fn test_extend_certificate_ttl_keeps_certificate_live() {
         l.sequence_number += 6_000_000;
     });
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Disputed
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -23760,3 +23760,6 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
         assert_eq!(failures, 0);
     });
 }
+
+#[path = "revocation_reasons_tests.rs"]
+mod revocation_reasons_tests;

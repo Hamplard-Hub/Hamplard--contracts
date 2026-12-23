@@ -363,7 +363,7 @@ Initialises the contract atomically at deployment time. The admin must sign.
 | `get_enrollment_history(caller, student, course_id)` | Archived `Enrollment` records (permissionless; `caller` is retained for client compatibility and ignored) |
 | `quote_enrollment(course_id, student)` | `(price, platform_fee, instructor_share)` using the current enrollment fee calculation |
 | `get_certificate(caller, certificate_id)` | `Certificate` (permissionless; `caller` is retained for client compatibility and ignored) |
-| `get_certificate_status(certificate_id)` | `CertificateStatus` — reports whether the certificate is valid, disputed, revoked, expired, or missing |
+| `get_certificate_status(certificate_id)` | `CertificateStatusView { status, revocation }` — reports whether the certificate is valid, disputed, revoked, expired, or missing |
 | `is_enrolled(student, course_id)` | `bool` |
 | `get_enrollment_status(student, course_id)` | `EnrollmentStatus` |
 | `has_completed(student, course_id)` | `Option<bool>` |
@@ -802,3 +802,30 @@ stellar contract invoke \
 MIT
 
 > **Note:** The events table above is the source of truth for off-chain indexers. When adding or changing an event in `contracts/hamplard/src/lib.rs`, update this table in the same PR.
+
+## Certificate revocation catalogue
+
+`revoke_with_reason(admin, certificate_id, reason, note_hash)` accepts
+`RevocationReason::{Plagiarism, Error, Fraud, Other}` and an optional 32-byte
+commitment to an off-chain note. It uses the same admin authentication, duplicate
+revocation guard, challenge period and counters as the legacy free-text entrypoint.
+The legacy `revoke_certificate` and bulk path remain callable: exact strings
+`PLAGIARISM`, `ISSUED_IN_ERROR`, and `FRAUD` map to their catalogue values;
+all other text maps to `Other`, with no note hash. Original free text remains in
+the certificate. Typed `Error` uses `ISSUED_IN_ERROR` for legacy compatibility.
+
+**Response ABI change:** `get_certificate_status` now returns
+`CertificateStatusView { status: CertificateStatus, revocation: Option<RevocationDetails> }`.
+Clients must regenerate bindings or use `get_certificate_state` for the previous
+enum-only response. Verification and challenge-state semantics are unchanged.
+Revocation metadata is returned even during the pending challenge window; callers
+must use `status` for the effective verification decision. Unknown/unrevoked
+certificates have no revocation metadata. An overturned challenge clears it.
+
+`RevocationDetails { reason, note_hash }` lives in a separate persistent
+`DataKey2::CertificateRevocationDetails(certificate_id)` entry, leaving existing
+stored Certificate fields unchanged. Writes and status reads refresh its TTL.
+Historical entries without a sidecar map their stored text to the catalogue;
+missing/archived sidecars cannot recover a note hash and return `None` for it.
+The new `revocation_reason` event has certificate ID as its second topic and
+`(reason, note_hash)` as data. Existing revocation event payloads remain unchanged.

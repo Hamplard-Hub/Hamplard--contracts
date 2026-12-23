@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add revocation reason catalogue and optional note commitments. `get_certificate_status` now returns a structured status/metadata view; enum-only callers can migrate to `get_certificate_state`. Stored Certificate encoding is unchanged (#988).
+
 ### Storage layout change
 
 - `Course` gains two fields, `total_refunded: i128` and `refund_count: u32`, updated by both refund paths (`process_refund` and `archive_course`) so admins can read per-course refund rates on-chain via `get_course`. `Course` is a `#[contracttype]` struct, so courses stored before this change lack the new keys and will not deserialize against the new type; redeploy fresh, or migrate existing `Course` / `ArchivedCourse` entries before upgrading a live contract.
