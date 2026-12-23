@@ -26286,3 +26286,6 @@ fn content_history_batch_enrollment_records_each_course_version() {
         Some(2)
     );
 }
+
+#[path = "treasury_split_tests.rs"]
+mod treasury_split_tests;

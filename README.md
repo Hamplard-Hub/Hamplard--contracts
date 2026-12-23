@@ -913,3 +913,33 @@ Course content updates retain an indexed history of commitments. `get_content_hi
 Enrollment, batch enrollment, and re-enrollment capture the current content version. Completion captures the then-current version separately. Pass an attempt's `Enrollment.enrollment_ref` to `get_enrollment_content_versions` to retrieve both receipts; re-enrollment does not overwrite the previous attempt's receipt. Existing `Course` and `Enrollment` storage layouts are unchanged.
 
 For courses created before this feature, the first enrollment, completion, or content update records the existing hash at the observation ledger. Earlier history and enrollment versions cannot be reconstructed: old attempts report an unknown (`None`) enrolled version, and a missing receipt returns `None`. History entries and receipts use persistent storage with the contract's normal TTL renewal policy; submit getter calls on-chain to renew their TTLs, and restore archived entries when needed. Simulation-only reads do not persist TTL renewal.
+
+## Treasury split for deferred fee sweeps
+
+`update_treasury_split(admin1, admin2, recipients)` schedules 1–10 distinct
+`TreasuryShare { address, share_bps }` recipients. Each share must be positive,
+and their total must equal 10000. Admin addresses and the contract itself are
+invalid recipients. Both admins authorize the change, which shares the existing
+17,280-ledger treasury timelock and single pending proposal slot. Use
+`cancel_treasury_update` to cancel either kind of proposal; pending proposals
+cannot be replaced silently.
+
+`get_treasury_split()` returns effective recipients; `get_pending_treasury_split()`
+returns an optional proposal, whose activation ledger is available from
+`get_pending_treasury()`. Legacy deployments default to the existing treasury at
+10000 bps. Single-address updates reset the split on activation. No existing
+`TreasuryUpdate` fields or legacy entrypoint signatures change; the split lists
+are instance sidecars. The first recipient remains the primary treasury for
+legacy address getters and payments outside `sweep_platform_fees`.
+
+Sweeps distribute the accrued platform-fee amount, rounding every recipient
+except the last down to whole stroops. The final recipient receives the exact
+remaining amount, so no dust is lost or stranded. Quotient/remainder arithmetic
+avoids overflowing when scaling large balances. Zero payouts skip token calls.
+All transfers, activation and accumulator reset occur in one transaction; a
+failed transfer rolls everything back.
+
+`treasury_split_proposed` records `(optional_recipients, effective_ledger)`.
+`treasury_share_paid` has token as its second topic and `(recipient, amount)` data.
+The existing `platform_fees_swept` remains an aggregate event: its treasury field
+identifies the primary, and its amount is the total distributed across recipients.
