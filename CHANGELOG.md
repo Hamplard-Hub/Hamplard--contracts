@@ -6,6 +6,10 @@
 
 - `register_instructor(instructor, profile_hash)` lets instructors register an updatable profile hash and appear in the indexed instructor registry before publishing a course; emits `instructor_registered`. `get_instructor_profile(instructor)` reads the stored hash. (#997)
 
+### Fixed
+
+- **#888** — All string `panic!("...")` calls in the course lookup path (and across the full contract) have been replaced with `panic_with_error!(&env, Error::...)`. Every failure now surfaces as a typed `Error(Contract, #N)` code instead of a generic `WasmVm` / `InvalidAction` host error. Tests updated from `expected = "..."` to `expected = "Error(Contract, #N)"`. `Error::CourseNotFound` (#7) covers all course-not-found paths; other failures reuse existing codes or use the closest matching variant.
+
 ### Storage layout change
 
 - `Course` gains two fields, `total_refunded: i128` and `refund_count: u32`, updated by both refund paths (`process_refund` and `archive_course`) so admins can read per-course refund rates on-chain via `get_course`. `Course` is a `#[contracttype]` struct, so courses stored before this change lack the new keys and will not deserialize against the new type; redeploy fresh, or migrate existing `Course` / `ArchivedCourse` entries before upgrading a live contract.
