@@ -1670,7 +1670,10 @@ impl HamplardContract {
         // Check if instructor already exists in registry
         let mut exists = false;
         for i in 0..registry.len() {
-            if registry.get(i).unwrap() == instructor {
+            let entry = registry
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
+            if entry == instructor {
                 exists = true;
                 break;
             }
@@ -2418,8 +2421,13 @@ impl HamplardContract {
             for student in students.iter() {
                 let enrollment_key = DataKey::Enrollment(student.clone(), course_id.clone());
                 if env.storage().persistent().has(&enrollment_key) {
-                    let enrollment: Enrollment =
-                        env.storage().persistent().get(&enrollment_key).unwrap();
+                    let enrollment: Enrollment = env
+                        .storage()
+                        .persistent()
+                        .get(&enrollment_key)
+                        .unwrap_or_else(|| {
+                            soroban_sdk::panic_with_error!(&env, Error::InconsistentState)
+                        });
 
                     if !enrollment.completed && !enrollment.is_refunded {
                         let breakdown = Self::refund_enrollment(&env, &mut course, &student, None);
@@ -2933,7 +2941,9 @@ impl HamplardContract {
 
         let mut unique_prerequisites: Vec<String> = Vec::new(&env);
         for i in 0..prerequisite_course_ids.len() {
-            let prereq_id = prerequisite_course_ids.get(i).unwrap();
+            let prereq_id = prerequisite_course_ids
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
 
             if prereq_id == course_id {
                 soroban_sdk::panic_with_error!(&env, Error::InvalidPrerequisite);
@@ -3164,8 +3174,12 @@ impl HamplardContract {
         let mut total_share_bps: u32 = 0;
 
         for i in 0..co_instructor_addresses.len() {
-            let address = co_instructor_addresses.get(i).unwrap();
-            let share_bps = co_instructor_shares_bps.get(i).unwrap();
+            let address = co_instructor_addresses
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
+            let share_bps = co_instructor_shares_bps
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
 
             if share_bps > Self::MAX_SHARE_BPS {
                 soroban_sdk::panic_with_error!(&env, Error::CoInstructorShareTooLarge);
@@ -3223,7 +3237,9 @@ impl HamplardContract {
             .get(&pending_list_key)
             .unwrap_or_else(|| Vec::new(&env));
         for i in 0..old_pending.len() {
-            let addr = old_pending.get(i).unwrap();
+            let addr = old_pending
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
             env.storage()
                 .persistent()
                 .remove(&DataKey2::PendingCoInstructor(course_id.clone(), addr));
@@ -3232,7 +3248,9 @@ impl HamplardContract {
         // Write new pending invitations.
         let mut pending_addresses: Vec<Address> = Vec::new(&env);
         for i in 0..co_instructors.len() {
-            let co = co_instructors.get(i).unwrap();
+            let co = co_instructors
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
             let inv_key = DataKey2::PendingCoInstructor(course_id.clone(), co.address.clone());
             env.storage().persistent().set(&inv_key, &co.share_bps);
             env.storage().persistent().extend_ttl(
@@ -3302,7 +3320,9 @@ impl HamplardContract {
             .unwrap_or_else(|| Vec::new(&env));
         let mut new_list: Vec<Address> = Vec::new(&env);
         for i in 0..old_list.len() {
-            let addr = old_list.get(i).unwrap();
+            let addr = old_list
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
             if addr != co_instructor {
                 new_list.push_back(addr);
             }
@@ -3418,7 +3438,9 @@ impl HamplardContract {
         // MAX_BATCH_SIZE input cannot burn quadratic CPU budget.
         let mut seen: Map<String, bool> = Map::new(&env);
         for i in 0..course_ids.len() {
-            let id = course_ids.get(i).unwrap();
+            let id = course_ids
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
             if seen.contains_key(id.clone()) {
                 soroban_sdk::panic_with_error!(&env, Error::DuplicateCourseInBatch);
             }
@@ -3427,7 +3449,9 @@ impl HamplardContract {
 
         // Validate every course before any mutation, reading each record once (#706)
         for i in 0..course_ids.len() {
-            let course_id = course_ids.get(i).unwrap();
+            let course_id = course_ids
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
             let course = Self::get_course_internal(&env, &course_id)
                 .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
             Self::validate_enrollment(&env, &student, &course_id, &course);
@@ -3440,7 +3464,9 @@ impl HamplardContract {
         // and student enrollment counts stay consistent. (#704)
         let mut total_paid = 0i128;
         for i in 0..course_ids.len() {
-            let course_id = course_ids.get(i).unwrap();
+            let course_id = course_ids
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
             Self::enroll_internal(&env, &student, &course_id, max_price);
             total_paid = total_paid
                 .checked_add(
@@ -3611,7 +3637,10 @@ impl HamplardContract {
         // Every prerequisite course must have an issued, non-revoked
         // certificate on record for this student before enrollment proceeds.
         for i in 0..course.prerequisite_course_ids.len() {
-            let prereq_id = course.prerequisite_course_ids.get(i).unwrap();
+            let prereq_id = course
+                .prerequisite_course_ids
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::InconsistentState));
 
             let prereq_enrollment: Option<Enrollment> = env
                 .storage()
@@ -5252,7 +5281,9 @@ impl HamplardContract {
         let mut revoked_count: u32 = 0;
 
         for i in offset.min(total)..end {
-            let certificate_id = certificate_ids.get(i).unwrap();
+            let certificate_id = certificate_ids
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
             if Self::apply_revocation(&env, &admin, &certificate_id, &reason) {
                 revoked_count = revoked_count.checked_add(1).unwrap_or_else(|| {
                     soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
@@ -5653,12 +5684,16 @@ impl HamplardContract {
         admin2.require_auth();
         Self::require_multi_admin_identity(&env, &admin1, &admin2);
 
-        let current_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        let current_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
         let current_sec_admin: Address = env
             .storage()
             .instance()
             .get(&DataKey::SecondaryAdmin)
-            .unwrap();
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
 
         if new_admin == current_admin && new_secondary_admin == current_sec_admin {
             soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
@@ -5856,12 +5891,16 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury);
         }
 
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
         let secondary_admin: Address = env
             .storage()
             .instance()
             .get(&DataKey::SecondaryAdmin)
-            .unwrap();
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
 
         if new_treasury == admin {
             soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury);
@@ -6191,7 +6230,9 @@ impl HamplardContract {
             .unwrap_or_else(|| Vec::new(&env));
         let mut updated = Vec::new(&env);
         for i in 0..list.len() {
-            let entry = list.get(i).unwrap();
+            let entry = list
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
             if entry != token {
                 updated.push_back(entry);
             }
@@ -6341,7 +6382,9 @@ impl HamplardContract {
             &course_list_key,
         ) {
             for i in 0..course_ids.len() {
-                let course_id = course_ids.get(i).unwrap();
+                let course_id = course_ids.get(i).unwrap_or_else(|| {
+                    soroban_sdk::panic_with_error!(&env, Error::InconsistentState)
+                });
                 if let Some(mut course) = env
                     .storage()
                     .persistent()
@@ -6401,7 +6444,9 @@ impl HamplardContract {
             &course_list_key,
         ) {
             for i in 0..course_ids.len() {
-                let course_id = course_ids.get(i).unwrap();
+                let course_id = course_ids.get(i).unwrap_or_else(|| {
+                    soroban_sdk::panic_with_error!(&env, Error::InconsistentState)
+                });
                 if let Some(mut course) = env
                     .storage()
                     .persistent()
@@ -7163,7 +7208,7 @@ impl HamplardContract {
                     .get::<DataKey, u32>(&DataKey::RefundProcessingDeadline)
                     .unwrap_or(Self::DEFAULT_REFUND_PROCESSING_DEADLINE),
             )
-            .expect("refund deadline overflow");
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
 
         let request = RefundRequest {
             student: student.clone(),
@@ -8131,7 +8176,9 @@ impl HamplardContract {
         let end = total.min(offset.saturating_add(limit.min(MAX_PAGE)));
         let mut i = offset;
         while i < end {
-            page.push_back(all.get(i).unwrap());
+            page.push_back(all.get(i).unwrap_or_else(|| {
+                soroban_sdk::panic_with_error!(&env, Error::InconsistentState)
+            }));
             i += 1;
         }
         page
@@ -8171,7 +8218,9 @@ impl HamplardContract {
         let end = total.min(offset.saturating_add(limit.min(Self::MAX_PAGE_SIZE)));
         let mut i = offset;
         while i < end {
-            page.push_back(all.get(i).unwrap());
+            page.push_back(all.get(i).unwrap_or_else(|| {
+                soroban_sdk::panic_with_error!(&env, Error::InconsistentState)
+            }));
             i += 1;
         }
         page
@@ -8919,12 +8968,16 @@ impl HamplardContract {
     }
 
     fn require_multi_admin_identity(env: &Env, caller1: &Address, caller2: &Address) {
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::InconsistentState));
         let secondary_admin: Address = env
             .storage()
             .instance()
             .get(&DataKey::SecondaryAdmin)
-            .unwrap();
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::InconsistentState));
 
         if caller1 == caller2 {
             soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
@@ -8984,7 +9037,7 @@ impl HamplardContract {
         let counter: u32 = env.storage().persistent().get(&key).unwrap_or(1);
         let next_counter = counter
             .checked_add(1)
-            .expect("arbitration case ID counter overflow");
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
         Self::persist(env, &key, &next_counter);
 
         let mut bytes = course_id.to_bytes();
@@ -9011,7 +9064,7 @@ impl HamplardContract {
             &key,
             &counter
                 .checked_add(1)
-                .expect("enrollment reference counter overflow"),
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow)),
         );
         env.storage().persistent().extend_ttl(
             &key,
@@ -10136,7 +10189,11 @@ main
             course_id: course_id.clone(),
         };
         if env.storage().persistent().has(&case_key) {
-            let existing: ArbitrationCase = env.storage().persistent().get(&case_key).unwrap();
+            let existing: ArbitrationCase = env
+                .storage()
+                .persistent()
+                .get(&case_key)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
             if existing.status == DisputeStatus::Open {
                 soroban_sdk::panic_with_error!(&env, Error::ArbitrationError);
             }
@@ -10379,7 +10436,10 @@ main
 
         // Check if student is already on waitlist
         for i in 0..waitlist.len() {
-            if waitlist.get(i).unwrap() == student {
+            let entry = waitlist
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
+            if entry == student {
                 soroban_sdk::panic_with_error!(&env, Error::WaitlistError);
             }
         }
@@ -10414,21 +10474,26 @@ main
 
         let mut found_index: Option<u32> = None;
         for i in 0..waitlist.len() {
-            if waitlist.get(i).unwrap() == student {
+            let entry = waitlist
+                .get(i)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
+            if entry == student {
                 found_index = Some(i);
                 break;
             }
         }
 
-        if found_index.is_none() {
+        let Some(found_idx) = found_index else {
             soroban_sdk::panic_with_error!(&env, Error::WaitlistError);
-        }
+        };
 
         // Remove student from waitlist by creating a new vec without them
         let mut new_waitlist = Vec::new(&env);
         for i in 0..waitlist.len() {
-            if i != found_index.unwrap() {
-                new_waitlist.push_back(waitlist.get(i).unwrap());
+            if i != found_idx {
+                new_waitlist.push_back(waitlist.get(i).unwrap_or_else(|| {
+                    soroban_sdk::panic_with_error!(&env, Error::InconsistentState)
+                }));
             }
         }
 
@@ -10472,7 +10537,9 @@ main
                 let mut promoted: Option<Address> = None;
 
                 for i in 0..list.len() {
-                    let candidate = list.get(i).unwrap();
+                    let candidate = list.get(i).unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(env, Error::InconsistentState)
+                    });
 
                     if promoted.is_some() {
                         // Already found someone to promote; keep the rest.
