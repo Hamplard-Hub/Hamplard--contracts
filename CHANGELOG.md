@@ -18,6 +18,10 @@ approximate merge date until a versioned release is tagged.
 - Add primary-admin `verify_instructor(instructor, level)` with event and revocation via level zero. Badge storage is separate from legacy counters.
 - **Client/event ABI change:** `get_instructor_stats` returns `InstructorStatsView` with `verification_level`; `course_registered` appends this level as its seventh data field. Regenerate bindings and update indexer tuple decoders. Existing stored stats remain readable.
 
+### Added
+
+- Instructor reputation scoring (#978). Completions, refunds, lost arbitration disputes, and course ratings are stored incrementally per instructor. `get_instructor_reputation` is a read-only getter that returns those counters and a deterministic integer score in basis points. Completed students can submit a 1–5 star rating with `rate_course`. The formula is documented in `README.md` and on `compute_instructor_reputation_score`.
+
 ### Storage layout change
 
 ---
