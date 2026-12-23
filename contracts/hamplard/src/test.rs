@@ -159,6 +159,63 @@ fn fund_refund_reserve_for_test(
     client.fund_refund_reserve(&funder, token_id, &amount);
 }
 
+#[test]
+fn instructor_fee_tiers_apply_to_enrollment_and_are_included_in_quote() {
+    let (env, contract_id, token_id, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    let mut tiers = soroban_sdk::Vec::new(&env);
+    tiers.push_back(InstructorFeeTier {
+        minimum_lifetime_revenue: 0,
+        fee_bps: 1_000,
+    });
+    tiers.push_back(InstructorFeeTier {
+        minimum_lifetime_revenue: 85_000_000,
+        fee_bps: 500,
+    });
+    client.set_instructor_fee_tiers(&admin, &tiers);
+
+    let course_id = String::from_str(&env, "TIERED-FEE");
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "TIERED-FEE",
+        100_000_000,
+    );
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    let (price, platform_fee, instructor_share, tier) =
+        client.quote_enrollment_with_tier(&course_id, &student);
+    assert_eq!(price, 100_000_000);
+    assert_eq!(platform_fee, 5_000_000);
+    assert_eq!(instructor_share, 95_000_000);
+    assert_eq!(
+        tier,
+        Some(InstructorFeeTier {
+            minimum_lifetime_revenue: 85_000_000,
+            fee_bps: 500,
+        })
+    );
+
+    let mut invalid_tiers = soroban_sdk::Vec::new(&env);
+    invalid_tiers.push_back(InstructorFeeTier {
+        minimum_lifetime_revenue: 0,
+        fee_bps: 500,
+    });
+    invalid_tiers.push_back(InstructorFeeTier {
+        minimum_lifetime_revenue: 1,
+        fee_bps: 600,
+    });
+    assert!(client
+        .try_set_instructor_fee_tiers(&admin, &invalid_tiers)
+        .is_err());
+}
+
 /// Get the enrollment reference for a student/course pair.
 /// The enrollment reference is generated on-chain during enrollment
 /// and is used by issue_certificate to look up the enrollment.
@@ -13390,7 +13447,7 @@ fn test_issue456_quote_and_deduction_panic_identically_on_overflow() {
     }));
     let deduction_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         env.as_contract(&contract_id, || {
-            HamplardContract::deduct_fee(&env, &token_id, overflow_amount, None, false, false)
+            HamplardContract::deduct_fee(&env, &token_id, overflow_amount, None, false, false, None)
         })
     }));
 
@@ -13454,6 +13511,7 @@ fn test_issue456_course_override_overflow_uses_shared_guard() {
                 Some(10000u32),
                 false,
                 false,
+                None,
             )
         })
     }));
@@ -17541,7 +17599,7 @@ fn test_risk_defaults_and_overflow_match_fee_deduction() {
     assert_eq!(default_quote.risk_surcharge_bps, 0);
     assert_eq!(
         env.as_contract(&contract_id, || {
-            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false, None)
         }),
         (
             amount - default_quote.platform_fee,
@@ -17558,7 +17616,7 @@ fn test_risk_defaults_and_overflow_match_fee_deduction() {
     assert_eq!(quote.platform_fee, amount);
     assert_eq!(
         env.as_contract(&contract_id, || {
-            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false, None)
         }),
         (0, amount)
     );
