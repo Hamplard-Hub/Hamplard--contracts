@@ -905,3 +905,11 @@ and continues to return the configured generic fee.
 Every set, replacement, or cancellation emits topics
 `(fee_holiday_set, instructor)` with data `(admin, Option<until_ledger>)`.
 Expiry requires no transaction and emits no additional event.
+
+### Content commitment history
+
+Course content updates retain an indexed history of commitments. `get_content_history_count(course_id)` returns the revision count; `get_content_history(course_id, offset, limit)` reads revisions in ascending order with a zero-based offset and a maximum of 50 entries per call. Each revision contains its content hash, monotonically increasing content version, and the ledger where it was recorded. Content versions are independent of the existing course metadata version. Registration and each successful content update append a revision, including updates that repeat the same hash.
+
+Enrollment, batch enrollment, and re-enrollment capture the current content version. Completion captures the then-current version separately. Pass an attempt's `Enrollment.enrollment_ref` to `get_enrollment_content_versions` to retrieve both receipts; re-enrollment does not overwrite the previous attempt's receipt. Existing `Course` and `Enrollment` storage layouts are unchanged.
+
+For courses created before this feature, the first enrollment, completion, or content update records the existing hash at the observation ledger. Earlier history and enrollment versions cannot be reconstructed: old attempts report an unknown (`None`) enrolled version, and a missing receipt returns `None`. History entries and receipts use persistent storage with the contract's normal TTL renewal policy; submit getter calls on-chain to renew their TTLs, and restore archived entries when needed. Simulation-only reads do not persist TTL renewal.

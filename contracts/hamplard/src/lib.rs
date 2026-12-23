@@ -76,6 +76,9 @@
 #![no_std]
 mod fees;
 
+mod content_history;
+pub use content_history::{ContentRevision, EnrollmentContentVersions};
+
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, token, Address, Bytes, BytesN, Env,
     IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
@@ -1874,6 +1877,8 @@ impl HamplardContract {
 
         Self::persist(&env, &DataKey::Course(course_id.clone()), &course);
         Self::save_course_terms(&env, &course);
+        // Course IDs may be registered again after archival; keep revisions monotonic.
+        content_history::append(&env, &course_id, &course.content_hash);
 
         // Append to the indexed on-chain catalog. Only two fixed-size entries
         // are written, so registration cost is independent of catalog size (#395).
@@ -3355,6 +3360,8 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
         }
 
+        content_history::ensure_current(&env, &course_id, &course.content_hash);
+        content_history::append(&env, &course_id, &content_hash);
         course.content_hash = content_hash.clone();
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist_course(&env, &course_id, &course);
@@ -3363,6 +3370,33 @@ impl HamplardContract {
             (Symbol::new(&env, "content_hash_updated"), course_id.clone()),
             (course_id, caller, content_hash),
         );
+    }
+
+    /// Number of recorded content revisions, independent of metadata version.
+    /// Legacy courses return zero until first observed by enrollment/update/completion.
+    pub fn get_content_history_count(env: Env, course_id: String) -> u32 {
+        content_history::count(&env, &course_id)
+    }
+
+    /// Read immutable revisions in ascending order. Offset is zero-based;
+    /// limit is capped at 50. Submit reads on-chain to renew persistent TTLs.
+    pub fn get_content_history(
+        env: Env,
+        course_id: String,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<ContentRevision> {
+        content_history::page(&env, &course_id, offset, limit)
+    }
+
+    /// Content versions captured for one enrollment attempt, identified by
+    /// Enrollment.enrollment_ref (including archived/refunded attempts).
+    /// None means no receipt was recorded before this feature was deployed.
+    pub fn get_enrollment_content_versions(
+        env: Env,
+        enrollment_ref: String,
+    ) -> Option<EnrollmentContentVersions> {
+        content_history::enrollment(&env, &enrollment_ref)
     }
 
     /// Set or update the maximum number of certificates for a course.
@@ -4152,6 +4186,9 @@ impl HamplardContract {
             checkpoints_completed: 0,
         };
 
+        let content_version = content_history::ensure_current(&env, &course_id, &course.content_hash);
+        content_history::record_enrollment(&env, &enrollment.enrollment_ref, content_version);
+
         Self::persist(
             &env,
             &DataKey::Enrollment(student.clone(), course_id.clone()),
@@ -4385,6 +4422,9 @@ impl HamplardContract {
             checkpoints_completed: 0,
         };
 
+        let content_version = content_history::ensure_current(&env, &course_id, &course.content_hash);
+        content_history::record_enrollment(&env, &enrollment.enrollment_ref, content_version);
+
         Self::persist(
             &env,
             &DataKey::Enrollment(student.clone(), course_id.clone()),
@@ -4604,6 +4644,8 @@ impl HamplardContract {
             checkpoints_completed: 0,
         };
 
+        let content_version = content_history::ensure_current(&env, &course_id, &course.content_hash);
+        content_history::record_enrollment(&env, &new_enrollment.enrollment_ref, content_version);
         Self::persist(&env, &enrollment_key, &new_enrollment);
         Self::index_enrollment_ref(&env, &new_enrollment.enrollment_ref, &student, &course_id);
 
@@ -5268,6 +5310,8 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::EnrollmentExpiryError);
         }
 
+        let content_version = content_history::ensure_current(&env, &course_id, &course.content_hash);
+        content_history::record_completion(&env, &enrollment.enrollment_ref, content_version);
         enrollment.completed = true;
         enrollment.evidence_hash = evidence_hash.clone();
         enrollment.completed_at_ledger = Some(env.ledger().sequence()); // Issue 166
