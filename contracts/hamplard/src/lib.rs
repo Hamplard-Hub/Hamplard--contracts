@@ -1158,6 +1158,7 @@ impl HamplardContract {
     /// 100% in basis points: upper bound for any single fee surcharge and for
     /// the platform default fee plus all risk surcharges combined
     const MAX_FEE_BPS: u32 = 10_000;
+    const DEFAULT_FEE_PCT: u32 = 20;
 
     // ----------------------------------------------------------
     // INIT
@@ -7894,15 +7895,19 @@ impl HamplardContract {
     /// retained for client compatibility and is ignored.
     pub fn get_platform_fee(env: Env, admin: Address) -> u32 {
         let _ = admin;
-        env.storage()
-            .instance()
-            .get::<DataKey, u32>(&DataKey::DefaultFee)
-            .unwrap_or(20)
+        Self::default_fee_pct(&env)
     }
 
     // ----------------------------------------------------------
     // INTERNAL HELPERS
     // ----------------------------------------------------------
+
+    fn default_fee_pct(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get::<DataKey, u32>(&DataKey::DefaultFee)
+            .unwrap_or(Self::DEFAULT_FEE_PCT)
+    }
 
     /// Emit the shared per-student refund event used by both
     /// `process_refund()`, `claim_refund()` and `archive_course()`.
@@ -9055,11 +9060,7 @@ impl HamplardContract {
         {
             cfg
         } else {
-            let default_pct: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::DefaultFee)
-                .unwrap_or(20u32);
+            let default_pct: u32 = Self::default_fee_pct(&env);
             let fee_bps = match default_pct.checked_mul(100) {
                 Some(value) => value,
                 None => soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig),
@@ -9185,12 +9186,7 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
         }
 
-        let default_fee_bps: u32 = env
-            .storage()
-            .instance()
-            .get::<DataKey, u32>(&DataKey::DefaultFee)
-            .unwrap_or(20u32)
-            * 100;
+        let default_fee_bps: u32 = Self::default_fee_pct(&env) * 100;
 
         let config = RiskFeeConfig {
             large_payment_surcharge_bps,

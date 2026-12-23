@@ -17603,6 +17603,58 @@ fn test_risk_defaults_and_overflow_match_fee_deduction() {
     );
 }
 
+#[test]
+fn test_default_fee_fallback_matches_deduct_fee_when_unset() {
+    let (env, contract_id, token_id, admin, _, _, _) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let amount = 1_000_000_000i128;
+
+    env.as_contract(&contract_id, || {
+        env.storage().instance().remove(&DataKey::DefaultFee);
+    });
+
+    let fee_pct = client.get_platform_fee(&admin);
+    assert_eq!(fee_pct, HamplardContract::DEFAULT_FEE_PCT);
+
+    let quote = client.get_effective_fee_for_payment(&student, &token_id, &amount);
+    assert_eq!(quote.base_fee_bps, fee_pct * 100);
+    assert_eq!(quote.risk_surcharge_bps, 0);
+    assert_eq!(quote.platform_fee, amount * i128::from(fee_pct) / 100);
+    assert_eq!(
+        env.as_contract(&contract_id, || {
+            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+        }),
+        (amount - quote.platform_fee, quote.platform_fee)
+    );
+}
+
+#[test]
+fn test_zero_default_fee_is_not_overridden_by_fallback() {
+    let (env, contract_id, token_id, admin, _, _, _) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let amount = 1_000_000_000i128;
+
+    env.as_contract(&contract_id, || {
+        env.storage().instance().set(&DataKey::DefaultFee, &0u32);
+    });
+
+    let fee_pct = client.get_platform_fee(&admin);
+    assert_eq!(fee_pct, 0);
+
+    let quote = client.get_effective_fee_for_payment(&student, &token_id, &amount);
+    assert_eq!(quote.base_fee_bps, 0);
+    assert_eq!(quote.risk_surcharge_bps, 0);
+    assert_eq!(quote.platform_fee, 0);
+    assert_eq!(
+        env.as_contract(&contract_id, || {
+            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+        }),
+        (amount, 0)
+    );
+}
+
 // =============================================================================
 // ISSUE: withdraw_tokens accounting check against outstanding liabilities
 // =============================================================================
