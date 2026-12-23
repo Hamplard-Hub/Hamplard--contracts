@@ -23797,3 +23797,5 @@ fn test_platform_fees_collected_tracks_enrollments_and_refunds() {
 }
 
 mod refunds;
+
+mod enrollment;
