@@ -29161,3 +29161,119 @@ mod completion_rebate_tests;
 
 #[path = "revocation_reasons_tests.rs"]
 mod revocation_reasons_tests;
+
+// ============================================================
+// INSTRUCTOR ONBOARDING REGISTRATION (#997)
+// ============================================================
+
+#[test]
+fn test_register_instructor_indexes_registry_and_stores_profile() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    // Not listed and no profile before onboarding registration.
+    assert_eq!(client.get_all_instructors(&admin).len(), 0);
+    assert_eq!(client.get_instructor_profile(&instructor), None);
+
+    let profile_hash = BytesN::from_array(&env, &[7u8; 32]);
+    client.register_instructor(&instructor, &profile_hash);
+
+    // Listed before publishing any course, profile readable, index stored.
+    let instructors = client.get_all_instructors(&admin);
+    assert_eq!(instructors.len(), 1);
+    assert_eq!(instructors.get(0).unwrap(), instructor);
+    assert_eq!(
+        client.get_instructor_profile(&instructor),
+        Some(profile_hash.clone())
+    );
+    env.as_contract(&contract_id, || {
+        let index: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::InstructorRegistryIndex(instructor.clone()))
+            .unwrap();
+        assert_eq!(index, 0);
+    });
+
+    // Exactly one instructor_registered event with the documented payload.
+    let mut registration_events = 0u32;
+    for (contract, topics, data) in env.events().all().iter() {
+        if contract != contract_id {
+            continue;
+        }
+        let topic_name: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if topic_name != Symbol::new(&env, "instructor_registered") {
+            continue;
+        }
+        registration_events += 1;
+        assert_eq!(topics.len(), 2);
+        let topic_instructor: Address = topics.get(1).unwrap().try_into_val(&env).unwrap();
+        assert_eq!(topic_instructor, instructor);
+        let (event_instructor, event_actor, _event_ledger, event_hash, registry_entry_created): (
+            Address,
+            Address,
+            u32,
+            BytesN<32>,
+            bool,
+        ) = data.try_into_val(&env).unwrap();
+        assert_eq!(event_instructor, instructor);
+        assert_eq!(event_actor, instructor);
+        assert_eq!(event_hash, profile_hash);
+        assert!(registry_entry_created);
+    }
+    assert_eq!(registration_events, 1);
+}
+
+#[test]
+fn test_register_instructor_profile_hash_updatable_without_duplicate_registry_entry() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let first_hash = BytesN::from_array(&env, &[1u8; 32]);
+    let updated_hash = BytesN::from_array(&env, &[2u8; 32]);
+    client.register_instructor(&instructor, &first_hash);
+    client.register_instructor(&instructor, &updated_hash);
+
+    assert_eq!(
+        client.get_instructor_profile(&instructor),
+        Some(updated_hash)
+    );
+    assert_eq!(client.get_all_instructors(&admin).len(), 1);
+
+    // Publishing a first course afterwards must not duplicate the entry.
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-AFTER-ONBOARDING",
+        100_000_000,
+    );
+    let instructors = client.get_all_instructors(&admin);
+    assert_eq!(instructors.len(), 1);
+    assert_eq!(instructors.get(0).unwrap(), instructor);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #79)")]
+fn test_register_instructor_rejects_zero_profile_hash() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    client.register_instructor(&instructor, &BytesN::from_array(&env, &[0u8; 32]));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #8)")]
+fn test_frozen_instructor_cannot_register_profile() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    client.freeze_instructor(
+        &admin,
+        &instructor,
+        &String::from_str(&env, "under review"),
+    );
+    client.register_instructor(&instructor, &BytesN::from_array(&env, &[3u8; 32]));
+}

@@ -317,6 +317,7 @@ The only initialization path: initializes the contract atomically at deployment 
 
 | Function | Signer | Description |
 |---|---|---|
+| `register_instructor(instructor, profile_hash)` | Instructor | Register/update an instructor profile before publishing; adds the instructor to the indexed registry and emits `instructor_registered` |
 | `register_course(instructor, course_id, price, token, platform_fee_pct, max_capacity, content_hash, categories)` | Instructor | Register a course — starts as Pending |
 | `create_coupon(instructor, course_id, code_hash, discount_bps, max_uses, expires_at_ledger)` | Lead instructor | Register a SHA-256 coupon code hash with a discount of 1–10,000 bps, a positive use limit, and an exclusive expiry ledger |
 | `approve_course(caller, course_id)` / `approve_course_with_note(caller, course_id, review_note_hash)` | Admin or Approver | Move Pending → Active; high-value courses need two distinct approvals |
@@ -405,7 +406,8 @@ Coupon codes are shareable promotions. The instructor registers the hash of the 
 | `extend_certificate_ttl(certificate_id)` | `()` — permissionlessly extends a certificate's persistent storage TTL |
 | `get_platform_fee()` | `u32` — current default fee percentage (permissionless) |
 | `get_approved_tokens()` | `Vec<Address>` — current approved-token list (permissionless) |
-| `get_all_instructors(offset, limit)` | `Vec<Address>` — page of registered instructors (permissionless; `limit` is clamped to 50) |
+| `get_all_instructors(offset, limit)` | `Vec<Address>` — page of registered instructors, including profile-only registrations (permissionless; `limit` is clamped to 50) |
+| `get_instructor_profile(instructor)` | `Option<BytesN<32>>` — profile hash from `register_instructor`, or `None` |
 | `get_instructor_earnings(instructor, token)` | `i128` — withdrawable balance |
 | `get_instructor_stats(instructor)` | `InstructorStats` — students, completions, and certificates |
 | `get_instructor_reputation(instructor)` | `InstructorReputation` — stored reputation counters and computed score |
@@ -661,6 +663,7 @@ All arithmetic uses integer `u64` intermediates. Worked examples:
 | `completion_rebate_config` | `(admin, threshold_bps, rebate_bps)` | Admin configures completion rebate |
 | `completion_fee_rebate` | `(token, attributed_fees, rebate, total_students, total_completions)`; instructor in topic | Rebate paid during fee sweep |
 | `platform_fees_swept` | `(treasury, token, treasury_amount, ledger)` | Remaining fees transferred after rebates |
+| `instructor_registered`       | `(instructor, instructor, ledger, profile_hash, registry_entry_created)` | Instructor registers or updates their profile |
 | `course_registered`           | `(course_id, instructor, price, token, fee_pct, ledger)` | Instructor registers a course |
 | `course_approved`             | `(course_id, instructor, caller, ledger)`   | Admin approves a course                   |
 | `course_paused`               | `(course_id, actor, ledger)`                | Course paused (also emitted per active course when an instructor is frozen) |

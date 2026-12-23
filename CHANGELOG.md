@@ -8,6 +8,10 @@ approximate merge date until a versioned release is tagged.
 
 - Add optional lead-managed co-instructor content, completion and certificate permissions in separate persistent entries; revenue shares retain zero permissions by default (#984).
 
+### Added
+
+- `register_instructor(instructor, profile_hash)` lets instructors register an updatable profile hash and appear in the indexed instructor registry before publishing a course; emits `instructor_registered`. `get_instructor_profile(instructor)` reads the stored hash. (#997)
+
 ### Fixed
 
 - Pause-blocked state-changing entry points now reject calls while the platform is paused; unpausing remains available.

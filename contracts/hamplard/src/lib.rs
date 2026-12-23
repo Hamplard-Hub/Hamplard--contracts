@@ -274,6 +274,8 @@ pub enum Error {
     InsufficientWithdrawalSurplus = 79,
     /// rate_course() received a star rating outside 1..=5 (#962).
     InvalidRating = 79,
+    /// register_instructor() received an all-zero profile hash.
+    InvalidInstructorProfile = 79,
 }
 
 impl From<Error> for soroban_sdk::Error {
@@ -1803,6 +1805,9 @@ pub enum DataKey2 {
     InstructorFeeQueueBounds(Address),
     AttributedPlatformFees(Address),
     CertificateRevocationDetails(String),
+    /// Off-chain instructor profile commitment set by
+    /// `register_instructor()` before (or after) publishing a course (#997).
+    InstructorProfile(Address),
 }
 
 /// Optional course-management permissions; revenue sharing grants none by default.
@@ -2494,6 +2499,66 @@ impl HamplardContract {
         input.clone()
     }
 
+    /// Register (or update) an instructor profile before publishing (#997).
+    ///
+    /// Instructors previously appeared in `InstructorRegistry` only when
+    /// they registered their first course. Calling this first records the
+    /// instructor in the same registry — indexed by
+    /// `DataKey2::InstructorRegistryIndex` — and stores `profile_hash`, a
+    /// 32-byte commitment to the off-chain profile (bio, credentials,
+    /// verification documents) that indexers and the frontend can resolve
+    /// and verify against.
+    ///
+    /// Calling again with a new hash updates the profile in place; the
+    /// registry entry is never duplicated. The instructor must sign, a
+    /// frozen instructor cannot register or update a profile, and an
+    /// all-zero hash is rejected as it commits to nothing.
+    ///
+    /// Emits `instructor_registered` with topics
+    /// `("instructor_registered", instructor)` and data
+    /// `(instructor, instructor, ledger_seq, profile_hash,
+    /// registry_entry_created)`, where `registry_entry_created` is `true`
+    /// only when this call added the instructor to the registry.
+    pub fn register_instructor(env: Env, instructor: Address, profile_hash: BytesN<32>) {
+        instructor.require_auth();
+
+        if profile_hash.to_array().iter().all(|&b| b == 0) {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidInstructorProfile);
+        }
+        if Self::is_instructor_frozen_internal(&env, &instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+
+        let registry_entry_created = Self::ensure_instructor_indexed(&env, &instructor);
+        Self::persist(
+            &env,
+            &DataKey2::InstructorProfile(instructor.clone()),
+            &profile_hash,
+        );
+
+        let ledger_seq = env.ledger().sequence();
+        env.events().publish(
+            (Symbol::new(&env, "instructor_registered"), instructor.clone()),
+            (
+                instructor.clone(),
+                instructor,
+                ledger_seq,
+                profile_hash,
+                registry_entry_created,
+            ),
+        );
+    }
+
+    /// Get the profile hash an instructor registered with
+    /// `register_instructor()`, or `None` if they have not registered a
+    /// profile yet (including instructors who only appear in the registry
+    /// because they registered a course).
+    pub fn get_instructor_profile(env: Env, instructor: Address) -> Option<BytesN<32>> {
+        let key = DataKey2::InstructorProfile(instructor);
+        Self::extend_persistent_ttl_if_exists(&env, &key);
+        env.storage().persistent().get(&key)
+    }
+
     /// Register a new course on behalf of an instructor.
     ///
     /// The course starts in `Pending` status and must be approved by an admin
@@ -2793,29 +2858,9 @@ impl HamplardContract {
             &course_id,
         );
 
-        // Append a new instructor with fixed-size writes (#901). Existing
-        // deployments are migrated once from InstructorRegistry below.
-        let registry_count = Self::instructor_registry_count(&env);
-        let membership_key = DataKey2::InstructorRegistryMembership(instructor.clone());
-        Self::extend_persistent_ttl_if_exists(&env, &membership_key);
-        if !env
-            .storage()
-            .persistent()
-            .get::<DataKey2, bool>(&membership_key)
-            .unwrap_or(false)
-        {
-            Self::persist(
-                &env,
-                &DataKey2::InstructorRegistryIndex(registry_count),
-                &instructor,
-            );
-            Self::persist(&env, &membership_key, &true);
-            Self::persist(
-                &env,
-                &DataKey2::InstructorRegistryCount,
-                &registry_count.saturating_add(1),
-            );
-        }
+        // Add instructor to the global registry (indexed) if this is their
+        // first course and they did not already register a profile (#997).
+        Self::ensure_instructor_indexed(&env, &instructor);
 
         // Topics stay `(course_registered, course_id)` so existing course-scoped
         // subscriptions keep working; the data payload now carries everything
@@ -12501,6 +12546,33 @@ impl HamplardContract {
                 env.ledger().sequence(),
             ),
         );
+    }
+
+    /// Ensure `instructor` is present in the global instructor registry
+    /// (#997), using the indexed registry (`InstructorRegistryIndex(u32)`,
+    /// `InstructorRegistryMembership`, `InstructorRegistryCount`, #901).
+    ///
+    /// Returns `true` when this call created the registry entry.
+    fn ensure_instructor_indexed(env: &Env, instructor: &Address) -> bool {
+        let membership_key = DataKey2::InstructorRegistryMembership(instructor.clone());
+        Self::extend_persistent_ttl_if_exists(env, &membership_key);
+        if env
+            .storage()
+            .persistent()
+            .get::<DataKey2, bool>(&membership_key)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        let registry_count = Self::instructor_registry_count(env);
+        Self::persist(env, &DataKey2::InstructorRegistryIndex(registry_count), instructor);
+        Self::persist(env, &membership_key, &true);
+        Self::persist(
+            env,
+            &DataKey2::InstructorRegistryCount,
+            &registry_count.saturating_add(1),
+        );
+        true
     }
 
 
