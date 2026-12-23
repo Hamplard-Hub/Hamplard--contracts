@@ -1183,3 +1183,32 @@ This is a historical snapshot; consult current stats for later revocations.
 update indexers from six to seven course-registration tuple fields. Stored course
 and reputation records need no migration. Badge entries use the existing
 persistent TTL policy; absent/archived badge data is not a verified status.
+
+## Optional co-instructor permissions
+
+Revenue sharing does not grant course-management access. After an invited
+co-instructor accepts, the lead instructor can call
+`set_co_permissions(caller, course_id, co_instructor, permissions)` with a bitmask:
+
+| Bit | Operation |
+| --- | --- |
+| 1 | `update_content_hash` |
+| 2 | `mark_completed` |
+| 4 | `issue_certificate` |
+
+Combine bits with OR (7 grants all); zero revokes all. Unknown bits and pending
+invitations are rejected. Only the lead may manage grants, including after
+enrollment; frozen leads and archived courses cannot change grants. Delegated
+operations require the co-instructor's signature and reject a frozen caller or
+frozen lead. Existing admin access/expiry checks and lead content access remain.
+Completion still needs student consent when no evidence hash is supplied, and
+all enrollment, certificate and course-state checks continue to apply.
+
+`get_co_permissions(course_id, co_instructor)` returns the effective bitmask,
+defaulting to zero for legacy courses or nonmembers. Grants are persistent
+`DataKey2::CoPermissions(course_id, address)` entries, refreshed on reads/writes;
+no fields are added to existing course or revenue-share records. Replacing the
+co-instructor list clears grants, so reinvitation cannot revive old permissions.
+Expired/absent grant entries deny access until the lead grants again.
+`co_permissions_updated` has topics `(symbol, course_id)` and data
+`(co_instructor, permissions)`.

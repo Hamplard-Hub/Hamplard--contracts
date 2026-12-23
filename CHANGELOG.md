@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project does not yet use Semantic Versioning; entries below are grouped by
 approximate merge date until a versioned release is tagged.
 
+- Add optional lead-managed co-instructor content, completion and certificate permissions in separate persistent entries; revenue shares retain zero permissions by default (#984).
+
 ### Fixed
 
 - Pause-blocked state-changing entry points now reject calls while the platform is paused; unpausing remains available.

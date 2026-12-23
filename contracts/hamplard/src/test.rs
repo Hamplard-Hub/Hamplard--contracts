@@ -24969,6 +24969,9 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
     });
 }
 
+#[path = "co_permissions_tests.rs"]
+mod co_permissions_tests;
+
 
 // =============================================================================
 // Issue #938: Missing edge-case tests for `re_enroll`
