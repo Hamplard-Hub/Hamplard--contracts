@@ -136,11 +136,21 @@ pub enum Error {
     InvalidCertificateInput = 41,
     CertificateAlreadyIssued = 42,
     MaxCertificatesReached = 43,
+    /// Legacy catch-all for certificate failures. Prefer the specific
+    /// `Certificate*` codes below; retained for backwards compatibility.
     CertificateError = 44,
+    /// Legacy catch-all for refund failures. Prefer the specific
+    /// `Refund*` codes below; retained for backwards compatibility.
     RefundError = 45,
     ApproverState = 46,
+    /// Legacy catch-all for arbitration failures. Prefer the specific
+    /// `Arbitration*` codes below; retained for backwards compatibility.
     ArbitrationError = 47,
+    /// Legacy catch-all for waitlist failures. Prefer the specific
+    /// `Waitlist*` codes below; retained for backwards compatibility.
     WaitlistError = 48,
+    /// Legacy catch-all for upgrade failures. Prefer the specific
+    /// `Upgrade*` codes below; retained for backwards compatibility.
     UpgradeError = 49,
     /// Persisted contract state is corrupted or uses an unsupported storage layout.
     InconsistentState = 50,
@@ -189,6 +199,35 @@ pub enum Error {
     PreviewEnrollmentExpired = 85,
     PreviewConfigNotFound = 86,
     CoInstructorInvitationExpired = 79,
+    // ---- Specific replacements for legacy catch-all codes ----
+    /// Enrollment state failure: enrollment is not in the required state.
+    EnrollmentNotCompleted = 79,
+    /// Enrollment state failure: enrollment has already been refunded.
+    EnrollmentAlreadyRefunded = 80,
+    /// Enrollment state failure: enrollment has expired.
+    EnrollmentExpired = 81,
+    /// Certificate failure: certificate has been revoked.
+    CertificateRevoked = 82,
+    /// Certificate failure: certificate was not found.
+    CertificateNotFound = 83,
+    /// Certificate failure: certificate has expired.
+    CertificateExpired = 84,
+    /// Arbitration failure: arbitration case was not found.
+    ArbitrationCaseNotFound = 85,
+    /// Arbitration failure: arbitration case is not open.
+    ArbitrationCaseNotOpen = 86,
+    /// Waitlist failure: course is not at capacity, so waitlist is unavailable.
+    WaitlistNotAtCapacity = 87,
+    /// Waitlist failure: student is already on the waitlist.
+    WaitlistAlreadyJoined = 88,
+    /// Waitlist failure: student is not on the waitlist.
+    WaitlistEntryNotFound = 89,
+    /// Waitlist failure: waitlist has reached its maximum size.
+    WaitlistFull = 90,
+    /// Upgrade failure: no upgrade proposal is pending.
+    UpgradeProposalNotFound = 91,
+    /// Upgrade failure: upgrade time-lock has not elapsed.
+    UpgradeTimelockNotElapsed = 92,
 }
 
 impl From<Error> for soroban_sdk::Error {
@@ -11630,7 +11669,7 @@ impl HamplardContract {
             Self::get_arbitration_fee_config(env.clone(), course.token.clone());
 
         if config.fee_per_case <= 0 {
-            soroban_sdk::panic_with_error!(&env, Error::ArbitrationError);
+            soroban_sdk::panic_with_error!(&env, Error::ArbitrationCaseNotOpen);
         }
 
         let course = Self::get_course_internal(&env, &course_id)
@@ -11679,7 +11718,7 @@ impl HamplardContract {
                 .get(&case_key)
                 .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
             if existing.status == DisputeStatus::Open {
-                soroban_sdk::panic_with_error!(&env, Error::ArbitrationError);
+                soroban_sdk::panic_with_error!(&env, Error::ArbitrationCaseNotOpen);
             }
         }
 
@@ -11771,10 +11810,10 @@ impl HamplardContract {
             .storage()
             .persistent()
             .get(&case_key)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArbitrationError));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArbitrationCaseNotFound));
 
         if case.status != DisputeStatus::Open {
-            soroban_sdk::panic_with_error!(&env, Error::ArbitrationError);
+            soroban_sdk::panic_with_error!(&env, Error::ArbitrationCaseNotOpen);
         }
 
         let token_client = token::Client::new(&env, &case.token);
@@ -11957,10 +11996,10 @@ impl HamplardContract {
                 CapacityMode::Concurrent => course.active_enrollments,
             };
             if count < cap {
-                soroban_sdk::panic_with_error!(&env, Error::WaitlistError);
+                soroban_sdk::panic_with_error!(&env, Error::WaitlistNotAtCapacity);
             }
         } else {
-            soroban_sdk::panic_with_error!(&env, Error::WaitlistError);
+            soroban_sdk::panic_with_error!(&env, Error::WaitlistNotAtCapacity);
         }
 
         let waitlist_key = DataKey::CourseWaitlist(course_id.clone());
@@ -11976,12 +12015,12 @@ impl HamplardContract {
                 .get(i)
                 .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
             if entry == student {
-                soroban_sdk::panic_with_error!(&env, Error::WaitlistError);
+                soroban_sdk::panic_with_error!(&env, Error::WaitlistAlreadyJoined);
             }
         }
 
         if waitlist.len() >= Self::MAX_WAITLIST_ENTRIES {
-            soroban_sdk::panic_with_error!(&env, Error::WaitlistError);
+            soroban_sdk::panic_with_error!(&env, Error::WaitlistFull);
         }
 
         waitlist.push_back(student.clone());
@@ -12007,7 +12046,7 @@ impl HamplardContract {
             .storage()
             .persistent()
             .get(&waitlist_key)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::WaitlistError));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::WaitlistEntryNotFound));
 
         let mut found_index: Option<u32> = None;
         for i in 0..waitlist.len() {
@@ -12021,7 +12060,7 @@ impl HamplardContract {
         }
 
         let Some(found_idx) = found_index else {
-            soroban_sdk::panic_with_error!(&env, Error::WaitlistError);
+            soroban_sdk::panic_with_error!(&env, Error::WaitlistEntryNotFound);
         };
 
         // Remove student from waitlist by creating a new vec without them
