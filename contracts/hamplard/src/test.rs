@@ -327,11 +327,11 @@ fn assert_token_solvency(
 
 #[test]
 fn test_init_success() {
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let (env, contract_id, _token_id, _admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // Platform fee should be 20%
-    assert_eq!(client.get_platform_fee(&admin), 20);
+    assert_eq!(client.get_platform_fee(), 20);
 }
 
 #[test]
@@ -383,7 +383,7 @@ fn test_admin_instance_ttl_extended_on_admin_ops() {
 
     // If Admin key expired, get_platform_fee would return default or panic.
     // With TTL extension, this must return the updated value.
-    assert_eq!(client.get_platform_fee(&admin), 25);
+    assert_eq!(client.get_platform_fee(), 25);
 }
 
 #[test]
@@ -404,7 +404,7 @@ fn test_treasury_instance_ttl_extended_on_transfer_admin() {
     client.transfer_admin(&admin, &sec_admin, &new_admin, &new_sec);
     client.accept_admin(&new_admin, &new_sec);
     client.update_default_fee(&new_admin, &30u32);
-    assert_eq!(client.get_platform_fee(&new_admin), 30);
+    assert_eq!(client.get_platform_fee(), 30);
 }
 
 // ============================================================
@@ -784,11 +784,11 @@ fn test_enroll_uses_registered_course_fee_when_default_fee_changes() {
         &BytesN::from_array(&env, &[1u8; 32]),
         &soroban_sdk::Vec::new(&env),
     );
-    assert_eq!(client.get_platform_fee(&admin), 20);
+    assert_eq!(client.get_platform_fee(), 20);
 
     // Update platform default fee - enrollments should now use the new fee
     client.update_default_fee(&admin, &35u32);
-    assert_eq!(client.get_platform_fee(&admin), 35);
+    assert_eq!(client.get_platform_fee(), 35);
 
     client.approve_course(&admin, &String::from_str(&env, "COURSE-FEE-UPDATE-001"));
     env.ledger().with_mut(|l| {
@@ -833,12 +833,12 @@ fn test_enroll_fee_honors_registered_override_as_floor() {
         &BytesN::from_array(&env, &[1u8; 32]),
         &soroban_sdk::Vec::new(&env),
     );
-    assert_eq!(client.get_platform_fee(&admin), 20);
+    assert_eq!(client.get_platform_fee(), 20);
 
     // Lower the platform default fee to 10% — the course's explicit 40%
     // override remains the floor, so it is still what gets charged.
     client.update_default_fee(&admin, &10u32);
-    assert_eq!(client.get_platform_fee(&admin), 10);
+    assert_eq!(client.get_platform_fee(), 10);
 
     client.approve_course(&admin, &String::from_str(&env, "COURSE-CUSTOM-FEE"));
     // Advance past the registration ledger so enroll()'s same-ledger guard
@@ -2057,9 +2057,9 @@ fn test_update_platform_fee() {
     let (env, contract_id, _, admin, sec_admin, _, _) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    assert_eq!(client.get_platform_fee(&admin), 20);
+    assert_eq!(client.get_platform_fee(), 20);
     client.update_default_fee(&admin, &25u32);
-    assert_eq!(client.get_platform_fee(&admin), 25);
+    assert_eq!(client.get_platform_fee(), 25);
 }
 
 #[test]
@@ -3649,7 +3649,7 @@ fn test_two_step_admin_transfer_success() {
 
     // New admin can now exercise admin privileges
     client.update_default_fee(&new_admin, &15u32);
-    assert_eq!(client.get_platform_fee(&new_admin), 15);
+    assert_eq!(client.get_platform_fee(), 15);
 }
 
 #[test]
@@ -4526,13 +4526,13 @@ fn test_get_approved_tokens_reflects_add_and_remove() {
     let extra_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
     client.add_approved_token(&admin, &extra_token);
 
-    let list = client.get_approved_tokens(&admin);
+    let list = client.get_approved_tokens();
     assert!(list.contains(&token_id));
     assert!(list.contains(&extra_token));
 
     // Remove the extra token and confirm it is gone from the list
     client.remove_approved_token(&admin, &extra_token);
-    let list_after = client.get_approved_tokens(&admin);
+    let list_after = client.get_approved_tokens();
     assert!(list_after.contains(&token_id));
     assert!(!list_after.contains(&extra_token));
 }
@@ -4547,7 +4547,7 @@ fn test_add_approved_token_idempotent() {
     client.add_approved_token(&admin, &new_token);
     client.add_approved_token(&admin, &new_token); // second call is a no-op
 
-    let list = client.get_approved_tokens(&admin);
+    let list = client.get_approved_tokens();
     let count = list.iter().filter(|t| *t == new_token).count();
     assert_eq!(count, 1, "token should appear exactly once in the list");
 }
@@ -4568,10 +4568,10 @@ fn test_public_getters_do_not_require_auth() {
     );
 
     env.mock_auths(&[]);
-    let approved_tokens = client.get_approved_tokens(&instructor);
+    let approved_tokens = client.get_approved_tokens();
     assert!(approved_tokens.contains(&token_id));
-    assert_eq!(client.get_platform_fee(&instructor), 20);
-    let instructors = client.get_all_instructors(&instructor);
+    assert_eq!(client.get_platform_fee(), 20);
+    let instructors = client.get_all_instructors();
     assert!(instructors.contains(&instructor));
 }
 
@@ -9441,7 +9441,7 @@ fn test_expire_enrollment_skips_blocked_waitlisted_student_and_clears_when_empty
     client.enroll(&enrolled, &course_id, &i128::MAX);
     client.join_waitlist(&blocked, &course_id);
     client.join_waitlist(&eligible, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &String::from_str(&env, "test reason"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -9480,7 +9480,7 @@ fn test_expire_enrollment_all_blocked_waitlist_clears_without_promotion() {
 
     client.enroll(&enrolled, &course_id, &i128::MAX);
     client.join_waitlist(&blocked, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &String::from_str(&env, "test reason"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -9604,6 +9604,39 @@ fn test_expire_enrollment_requires_course_expiry() {
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 10_000;
+    });
+    client.expire_enrollment(&student, &course_id);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #38)")]
+fn test_expire_enrollment_rejects_refunded_enrollment() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-EXPIRE-REFUNDED",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-EXPIRE-REFUNDED");
+    client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    // Refund the enrollment: it is archived to history and its active record
+    // is removed, so it can never be expired afterwards.
+    fund_refund_reserve_for_test(&env, &client, &token_id, 20_000_000);
+    client.request_refund(&student, &course_id);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 200;
     });
     client.expire_enrollment(&student, &course_id);
 }
@@ -11076,7 +11109,7 @@ fn test_admin_operations_succeed_before_expiry() {
 
     // Admin operations should succeed before expiry
     client.update_default_fee(&admin, &25u32);
-    assert_eq!(client.get_platform_fee(&admin), 25);
+    assert_eq!(client.get_platform_fee(), 25);
 }
 
 #[test]
@@ -11117,7 +11150,7 @@ fn test_remove_admin_expiry() {
         l.sequence_number += 1000;
     });
     client.update_default_fee(&admin, &35u32);
-    assert_eq!(client.get_platform_fee(&admin), 35);
+    assert_eq!(client.get_platform_fee(), 35);
 }
 
 // ============================================================
@@ -13827,7 +13860,7 @@ fn test_approve_course_init_ledger_stored_correctly() {
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // Init succeeded and stored platform state.
-    assert_eq!(client.get_platform_fee(&admin), 20);
+    assert_eq!(client.get_platform_fee(), 20);
     assert!(ledger_after >= ledger_before);
 }
 
@@ -14096,7 +14129,7 @@ fn test_resolve_risk_flags_reads_enrollment_and_token_state() {
     env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .set(&DataKey::StudentEnrollmentCount(student.clone()), &1u32);
+            .set(&DataKey2::StudentEnrollmentCount(student.clone()), &1u32);
     });
     assert_eq!(
         env.as_contract(&contract_id, || {
@@ -17052,7 +17085,7 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(instructor.clone()))
     });
     let instructor_index_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
@@ -17093,7 +17126,7 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(instructor.clone()))
     });
     let instructor_index_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
@@ -18053,6 +18086,101 @@ fn test_withdraw_tokens_preserves_refund_reserve() {
     assert_eq!(token_client.balance(&destination), surplus);
     assert_eq!(token_client.balance(&contract_id), reserve);
     assert_eq!(client.get_refund_reserve(&token_id), reserve);
+}
+
+/// Filing a refund request commits the platform-fee share as a liability so it
+/// cannot be withdrawn while the request is still pending.
+#[test]
+fn test_refund_request_commits_refund_reserve() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 1_000_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-COMMIT",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-COMMIT");
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    // Extra withdrawable balance held by the contract.
+    let surplus = 500_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&contract_id, &surplus);
+
+    assert_eq!(client.get_committed_refund_reserve(&token_id), 0);
+    let liabilities_before = client.get_total_liabilities(&token_id);
+    assert_eq!(client.get_surplus_balance(&token_id), surplus);
+
+    client.request_refund(&student, &course_id);
+
+    // The platform-fee share (20% of the price) is now committed, counted as a
+    // liability, and no longer withdrawable.
+    let committed = client.get_committed_refund_reserve(&token_id);
+    assert_eq!(committed, 200_000_000);
+    assert_eq!(
+        client.get_total_liabilities(&token_id),
+        liabilities_before + committed
+    );
+    assert_eq!(client.get_surplus_balance(&token_id), surplus - committed);
+
+    // Withdrawing the full pre-request surplus now breaches the committed
+    // reserve and must fail.
+    let destination = Address::generate(&env);
+    assert!(client
+        .try_withdraw_tokens(&admin, &sec_admin, &token_id, &surplus, &destination)
+        .is_err());
+}
+
+/// Resolving a refund releases the committed reserve so the funds become
+/// withdrawable again.
+#[test]
+fn test_refund_resolution_releases_committed_reserve() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 1_000_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-RELEASE",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-RELEASE");
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    // Fund the reserve so the platform share can be paid out on approval.
+    fund_refund_reserve_for_test(&env, &client, &token_id, 200_000_000);
+
+    client.request_refund(&student, &course_id);
+    assert_eq!(client.get_committed_refund_reserve(&token_id), 200_000_000);
+
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    // Resolved: the commitment is released and no liabilities remain.
+    assert_eq!(client.get_committed_refund_reserve(&token_id), 0);
+    assert_eq!(client.get_total_liabilities(&token_id), 0);
+
+    // The freed balance is now withdrawable.
+    let extra = 300_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&contract_id, &extra);
+    let destination = Address::generate(&env);
+    client.withdraw_tokens(&admin, &sec_admin, &token_id, &extra, &destination);
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&destination),
+        extra
+    );
 }
 
 // ============================================================
@@ -19046,7 +19174,7 @@ fn test_update_default_fee_emits_event_with_old_and_new_fee_and_ledger() {
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // Initial platform fee is 20%
-    assert_eq!(client.get_platform_fee(&admin), 20u32);
+    assert_eq!(client.get_platform_fee(), 20u32);
 
     let ledger_before = env.ledger().sequence();
     client.update_default_fee(&admin, &35u32);
@@ -19061,7 +19189,7 @@ fn test_update_default_fee_emits_event_with_old_and_new_fee_and_ledger() {
     assert_eq!(new_fee, 35u32);
     assert_eq!(event_admin, admin);
     assert_eq!(event_ledger, ledger_before);
-    assert_eq!(client.get_platform_fee(&admin), 35u32);
+    assert_eq!(client.get_platform_fee(), 35u32);
 
     // Subsequent fee change from 35% to 10%
     let ledger_second = env.ledger().sequence();
@@ -19076,7 +19204,7 @@ fn test_update_default_fee_emits_event_with_old_and_new_fee_and_ledger() {
     assert_eq!(new_fee2, 10u32);
     assert_eq!(event_admin2, admin);
     assert_eq!(event_ledger2, ledger_second);
-    assert_eq!(client.get_platform_fee(&admin), 10u32);
+    assert_eq!(client.get_platform_fee(), 10u32);
 }
 
 // ============================================================
@@ -20459,7 +20587,7 @@ fn test_concurrent_capacity_with_a_free_seat_rejects_waitlist_join() {
     let student_a = Address::generate(&env);
     let student_b = Address::generate(&env);
     asset_client.mint(&student_a, &1_000_000_000i128);
-    client.enroll(&student_a, &course_id);
+    client.enroll(&student_a, &course_id, &i128::MAX);
     client.mark_completed(
         &admin,
         &student_a,
@@ -22643,7 +22771,7 @@ fn test_update_default_fee_rechecks_risk_surcharge_limit() {
     client.set_risk_fee_config(&admin, &8000u32, &0i128, &0u32, &0u32);
 
     assert!(client.try_update_default_fee(&admin, &21u32).is_err());
-    assert_eq!(client.get_platform_fee(&admin), 20);
+    assert_eq!(client.get_platform_fee(), 20);
 }
 
 #[test]
@@ -24913,7 +25041,7 @@ fn test_expired_admin_pair_can_recover_through_transfer() {
 
     assert_eq!(client.get_admin_expiry(), None);
     client.update_default_fee(&new_admin, &25u32);
-    assert_eq!(client.get_platform_fee(&new_admin), 25);
+    assert_eq!(client.get_platform_fee(), 25);
 }
 
 #[test]

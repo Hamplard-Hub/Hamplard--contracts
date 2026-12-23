@@ -80,7 +80,7 @@ mod content_history;
 pub use content_history::{ContentRevision, EnrollmentContentVersions};
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, token, Address, Bytes, BytesN, Env,
+    contract, contracterror, contractimpl, contracttype, token, Address, BytesN, Env,
     IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
 };
 
@@ -395,18 +395,6 @@ pub struct RiskScore {
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct RiskFeeApplied {
-    pub payment_amount: i128,
-    pub base_fee_bps: u32,
-    pub risk_surcharge_bps: u32,
-    pub effective_fee_bps: u32,
-    pub platform_fee: i128,
-    pub course_id: String,
-    pub student: Address,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct RiskFeeAppliedEvent {
     pub payment_amount: i128,
     pub base_fee_bps: u32,
     pub risk_surcharge_bps: u32,
@@ -1150,6 +1138,11 @@ pub enum DataKey2 {
     /// Contract-held reserve, per token, that funds the platform-fee share of
     /// refunds so they never need a signature from the treasury account
     RefundReserve(Address),
+    /// Platform-fee refunds committed to pending refund requests, per token
+    /// (in stroops). Incremented when a refund request is filed and released
+    /// when it is resolved, so `get_total_liabilities` protects the funds
+    /// outstanding requests will need from `withdraw_tokens`.
+    CommittedRefundReserve(Address),
     /// Snapshot of course terms keyed by `(course_id, version)` (#371).
     CourseTerms(String, u32),
     /// Per-instructor set of token addresses in which the instructor currently
@@ -1243,6 +1236,24 @@ pub enum DataKey2 {
     PendingAdminExpiresAt,
     /// Decimal precision for an approved token address.
     ApprovedTokenDecimals(Address),
+    /// Cached token decimals captured when a token is approved (#705),
+    /// keyed by token address, so course registration never calls out to
+    /// the token contract.
+    ApprovedTokenDecimals(Address),
+    /// Ordered (append-only) list of co-instructor addresses with a pending
+    /// invitation for a course.
+    PendingCoInstructorList(String),
+    /// Pending co-instructor invitation flag for a `(course_id, address)` pair.
+    PendingCoInstructor(String, Address),
+    /// Platform fees accumulated for a token awaiting an admin sweep (in stroops).
+    PlatformFeesAccumulated(Address),
+    /// Ledger sequence at which a pending admin proposal expires and becomes
+    /// eligible for cleanup.
+    PendingAdminExpiresAt,
+    /// Hot enrollment and revenue counters for a course, keyed by course ID.
+    CourseStats(String),
+    /// Monotonic counter used to generate unique arbitration case IDs.
+    ArbitrationCaseCounter,
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -1321,6 +1332,9 @@ impl HamplardContract {
     pub(crate) const PERSISTENT_TTL_EXTEND_TO: u32 = 6_300_000;
     const MAX_COURSE_ID_LEN: u32 = 256;
     const MAX_COURSE_TITLE_LEN: u32 = 512;
+    /// Consecutive failed enrollment attempts against a course that trip the
+    /// circuit breaker and auto-pause the course (#178).
+    const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
     /// Maximum length, in bytes, of an admin-supplied moderation reason.
     pub const MAX_MODERATION_REASON_LEN: u32 = 256;
     /// Minimum non-zero course price accepted at registration, denominated
@@ -2816,8 +2830,6 @@ impl HamplardContract {
         }
 
         if course.status == CourseStatus::Pending {
-            let new_pending_key =
-                DataKey2::InstructorPendingCountPersistent(new_instructor.clone());
             let new_pending = Self::read_instructor_pending_course_count(&env, &new_instructor);
             if new_pending >= Self::effective_max_pending_courses(&env, max_courses) {
                 soroban_sdk::panic_with_error!(&env, Error::InstructorCourseLimitReached);
@@ -2933,8 +2945,6 @@ impl HamplardContract {
         let mut total_refunded = 0i128;
 
         if let Some(ref students) = students_to_refund {
-            let token_client = token::Client::new(&env, &course.token);
-
             for student in students.iter() {
                 let enrollment_key = DataKey::Enrollment(student.clone(), course_id.clone());
                 if env.storage().persistent().has(&enrollment_key) {
@@ -4337,8 +4347,6 @@ impl HamplardContract {
         // the current price exceeds the student's stated maximum.
         Self::assert_price_within_limit(env, course.price, max_price);
 
-        let token_client = token::Client::new(env, &course.token);
-
         // Atomicity guarantee: Soroban executes a single contract invocation
         // (and everything it calls) as one atomic unit — no other
         // transaction can observe or mutate this course's state between the
@@ -5150,8 +5158,8 @@ impl HamplardContract {
             .unwrap_or(0)
     }
 
-    /// Internal helper: returns instructor earnings, open arbitration fees
-    /// and refund-reserve balances owed for a token.
+    /// Internal helper: returns instructor earnings, open arbitration fees,
+    /// refund-reserve balances and committed refund reserves owed for a token.
     pub(crate) fn get_total_liabilities_internal(env: &Env, token: &Address) -> i128 {
         let earnings: i128 = env
             .storage()
@@ -5168,9 +5176,15 @@ impl HamplardContract {
             .persistent()
             .get(&DataKey2::RefundReserve(token.clone()))
             .unwrap_or(0);
+        let committed_refund_reserve: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::CommittedRefundReserve(token.clone()))
+            .unwrap_or(0);
         earnings
             .checked_add(arb_fees)
             .and_then(|total| total.checked_add(refund_reserve))
+            .and_then(|total| total.checked_add(committed_refund_reserve))
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow))
     }
 
@@ -5622,6 +5636,24 @@ impl HamplardContract {
     }
 
     /// Permissionlessly clean up an expired, never-completed enrollment.
+    ///
+    /// This entry point takes no authorization and requires no signer: any
+    /// address may call it (the student, the instructor, the platform, or an
+    /// unrelated third party) and simply pays the gas. That is intentional —
+    /// expiry is a mechanical cleanup that must not depend on an admin being
+    /// online, and gating it would let a stale active-enrollment record block
+    /// waitlist promotion and capacity accounting indefinitely.
+    ///
+    /// It is safe to leave open because every transition is guarded by the
+    /// enrollment's own recorded state, which the caller cannot influence:
+    ///
+    /// - the course must exist and not be `Archived` (`ArchivedCourseImmutable`);
+    /// - the active enrollment must exist (`EnrollmentNotFound`);
+    /// - a `completed` enrollment is rejected (`EnrollmentExpiryError`) — the
+    ///   student already received the course value;
+    /// - an already-refunded enrollment is rejected (`EnrollmentExpiryError`);
+    /// - the recorded `enrollment_expiry_ledgers` must have elapsed
+    ///   (`EnrollmentExpiryError`), so it can only fire once actually due.
     ///
     /// The expired enrollment is archived to `EnrollmentHistory`, then removed
     /// from active storage. `course.active_enrollments` and the platform-wide
@@ -7384,10 +7416,8 @@ impl HamplardContract {
     ///
     /// Permissionless. Returns every address that has been added via
     /// `add_approved_token()` and not yet removed via `remove_approved_token()`.
-    /// The ordering is insertion order (append-only). The `admin` argument is
-    /// retained for client compatibility and is ignored.
-    pub fn get_approved_tokens(env: Env, admin: Address) -> Vec<Address> {
-        let _ = admin;
+    /// The ordering is insertion order (append-only).
+    pub fn get_approved_tokens(env: Env) -> Vec<Address> {
         env.storage()
             .persistent()
             .get(&DataKey2::ApprovedTokenList)
@@ -8403,6 +8433,13 @@ impl HamplardContract {
 
         Self::persist(&env, &key, &request);
 
+        // Commit the platform-fee share a full refund of this enrollment would
+        // need, so it is tracked as a liability and cannot be withdrawn by
+        // `withdraw_tokens` while the request is pending.
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        Self::commit_refund_reserve(&env, &course.token, enrollment.platform_amount);
+
         env.events().publish(
             (Symbol::new(&env, "refund_requested"), course_id.clone()),
             (
@@ -8436,6 +8473,12 @@ impl HamplardContract {
 
         request.status = RefundStatus::Cancelled;
         Self::persist(&env, &key, &request);
+
+        // Release the platform-fee commitment recorded for this request.
+        let enrollment = Self::get_enrollment_internal(&env, &student, &course_id);
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        Self::release_refund_reserve(&env, &course.token, enrollment.platform_amount);
 
         env.events().publish(
             (
@@ -8493,6 +8536,11 @@ impl HamplardContract {
             request.status = RefundStatus::Rejected;
             request.refund_amount = None;
             Self::persist(&env, &key, &request);
+            // Release the platform-fee commitment recorded for this request.
+            let enrollment = Self::get_enrollment_internal(&env, &student, &course_id);
+            let course = Self::get_course_internal(&env, &course_id)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+            Self::release_refund_reserve(&env, &course.token, enrollment.platform_amount);
             (0i128, 0i128, 0i128)
         };
 
@@ -8623,6 +8671,9 @@ impl HamplardContract {
         if platform_refund > 0 {
             Self::pay_platform_refund(env, &course.token, &request.student, platform_refund);
         }
+        // The request is now resolved, so release the platform-fee commitment
+        // recorded for it in `request_refund`.
+        Self::release_refund_reserve(env, &course.token, platform_amount);
 
         // Refund instructor share from contract-held earnings, again using the
         // proportional partial split when a refund amount is requested.
@@ -8750,6 +8801,15 @@ impl HamplardContract {
             .unwrap_or(0)
     }
 
+    /// Get the platform-fee refunds currently committed to pending refund
+    /// requests for `token`.
+    pub fn get_committed_refund_reserve(env: Env, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey2::CommittedRefundReserve(token))
+            .unwrap_or(0)
+    }
+
     /// Return the total platform fees accumulated for `token` since the last
     /// sweep (or since contract deployment).
     pub fn get_platform_fees_accumulated(env: Env, token: Address) -> i128 {
@@ -8826,6 +8886,37 @@ impl HamplardContract {
         Self::decrement_platform_fees_collected(env, token, amount);
     }
 
+    /// Add `amount` of platform-fee refunds to the committed reserve for
+    /// `token`. Called when a refund request is filed so outstanding requests
+    /// are accounted for as liabilities.
+    fn commit_refund_reserve(env: &Env, token: &Address, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        let key = DataKey2::CommittedRefundReserve(token.clone());
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let updated = current
+            .checked_add(amount)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+        Self::persist(env, &key, &updated);
+    }
+
+    /// Release up to `amount` of previously committed refund reserve for
+    /// `token`. Called once a refund request is resolved, cancelled or
+    /// rejected so the commitment no longer blocks withdrawals.
+    fn release_refund_reserve(env: &Env, token: &Address, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        let key = DataKey2::CommittedRefundReserve(token.clone());
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let updated = current.saturating_sub(amount);
+        if updated == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            Self::persist(env, &key, &updated);
+        }
+    }
 
 
 
@@ -8948,13 +9039,10 @@ impl HamplardContract {
     }
 
     /// Get the global list of all instructors who have registered courses.
-    /// This list is permissionlessly readable; the `admin` argument is
-    /// retained for client compatibility and is ignored.
+    /// This list is permissionlessly readable.
     ///
     /// Returns an empty list if no instructors have registered yet.
-    pub fn get_all_instructors(env: Env, admin: Address) -> Vec<Address> {
-        let _ = admin;
-
+    pub fn get_all_instructors(env: Env) -> Vec<Address> {
         env.storage()
             .persistent()
             .get(&DataKey::InstructorRegistry)
@@ -8962,11 +9050,10 @@ impl HamplardContract {
     }
 
     /// Get the total number of registered instructors.
-    /// Admin-only query for platform analytics.
-    pub fn get_instructor_count(env: Env, admin: Address) -> u32 {
-        admin.require_auth();
-        Self::require_admin(&env, &admin, "get_instructor_count");
-
+    ///
+    /// Permissionless, matching `get_all_instructors` and the other read-only
+    /// registry getters.
+    pub fn get_instructor_count(env: Env) -> u32 {
         let registry: Vec<Address> = env
             .storage()
             .persistent()
@@ -10207,14 +10294,21 @@ impl HamplardContract {
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
         Self::persist(env, &key, &next_counter);
 
-        let counter_string = Self::counter_to_string(env, counter);
-        let mut bytes = [0u8; Self::MAX_COURSE_ID_LEN as usize + 5 + 10];
+        let counter_digits = Self::counter_to_string(env, counter);
         let course_len = course_id.len() as usize;
-        course_id.copy_into_slice(&mut bytes[..course_len]);
-        bytes[course_len..course_len + 5].copy_from_slice(b"-arb-");
-        let counter_end = course_len + 5 + counter_string.len() as usize;
-        counter_string.copy_into_slice(&mut bytes[course_len + 5..counter_end]);
-        String::from_bytes(env, &bytes[..counter_end])
+        let counter_len = counter_digits.len() as usize;
+        const SEPARATOR: &[u8] = b"-arb-";
+        let total_len = course_len + SEPARATOR.len() + counter_len;
+
+        let mut buf = [0u8; (Self::MAX_COURSE_ID_LEN as usize) + 5 + 10];
+        if total_len > buf.len() {
+            soroban_sdk::panic_with_error!(env, Error::InvalidCourseInput);
+        }
+        course_id.copy_into_slice(&mut buf[..course_len]);
+        buf[course_len..course_len + SEPARATOR.len()].copy_from_slice(SEPARATOR);
+        counter_digits.copy_into_slice(&mut buf[course_len + SEPARATOR.len()..total_len]);
+
+        String::from_bytes(env, &buf[..total_len])
     }
 
     /// Record `enrollment_ref -> (student, course_id)` so the reference can be
@@ -10626,6 +10720,21 @@ impl HamplardContract {
         if instructor_refund > 0 {
             Self::debit_instructor_shares(env, course, instructor_refund);
             token_client.transfer(&env.current_contract_address(), student, &instructor_refund);
+        }
+
+        // Release any platform-fee commitment held by a pending refund request
+        // for this enrollment (see `request_refund`). The archive path resolves
+        // the request to `Approved` without re-releasing, so this is the only
+        // place that frees the commitment for an archived enrollment.
+        let request_key = DataKey::RefundRequest(student.clone(), course.id.clone());
+        let has_pending_request = env
+            .storage()
+            .persistent()
+            .get::<DataKey, RefundRequest>(&request_key)
+            .map(|req| req.status == RefundStatus::Pending)
+            .unwrap_or(false);
+        if has_pending_request {
+            Self::release_refund_reserve(env, &course.token, enrollment.platform_amount);
         }
 
         let enrollment_was_paid = enrollment.amount_paid > 0;

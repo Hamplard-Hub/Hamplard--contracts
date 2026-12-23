@@ -32,12 +32,14 @@
 - `Enrollment.evidence_hash` and `mark_completed(..., evidence_hash)` now use `Option<BytesN<32>>` instead of `Option<String>`. Evidence is stored as a fixed 32-byte hash to reduce on-chain storage cost and keep verification deterministic.
 - `set_arbitration_fee_config` now takes a `token` argument, and `get_arbitration_fee_config` is keyed by token. Arbitration fees are stored under `DataKey2::ArbitrationFeeConfig(token)`.
 - Contract failures now return stable `Error` codes instead of string panic messages. Clients should match on `HostError: Error(Contract, #N)` and the code table in `README.md`.
+- `get_approved_tokens`, `get_all_instructors`, `get_platform_fee`, and `get_instructor_count` are now consistently permissionless: the ignored `admin` argument was removed from all four, and `get_instructor_count` no longer requires admin authorization. Callers that passed an `admin` address must drop it.
 
 ### Added
 - `enroll()` and `re_enroll()` now write `DataKey::EnrollmentByRef(ref) -> (student, course_id)`, and `get_enrollment_by_ref(enrollment_ref)` resolves a reference back to its enrollment (an archived attempt is returned from history after a re-enrollment). Enrollments created before this change were never indexed and cannot be backfilled on-chain, so only new enrollments resolve. (#949)
 - Per-token arbitration fee reserve via `DataKey2::ArbitrationFeesHeld(token)` and `get_arbitration_fees_held()`.
 - Escalation credits the reserve; resolution debits it before payout.
 - `withdraw_tokens()` now excludes reserved arbitration fees from the withdrawable contract balance.
+- Per-token committed refund reserve via `DataKey2::CommittedRefundReserve(token)` and `get_committed_refund_reserve(token)`. The platform-fee share of each enrollment with a pending refund request is committed on `request_refund` and released when the request is resolved (approve, reject, cancel, or archive), so `get_total_liabilities` accounts for it and `withdraw_tokens` cannot withdraw funds a pending refund will need.
 - Documentation for the actual revenue split, co-instructor limitation, security model, error codes, and current test suite.
 
 ### Changed

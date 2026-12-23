@@ -1,4 +1,5 @@
 use super::*;
+use soroban_sdk::testutils::Address as _;
 
 #[test]
 fn legacy_course_record_is_migrated_with_defaults() {

@@ -384,9 +384,9 @@ The only initialization path: initializes the contract atomically at deployment 
 | `has_completed(student, course_id)` | `Option<bool>` |
 | `verify_certificate(certificate_id)` | `bool` — true only when the certificate is valid, unexpired, and has no unresolved revocation dispute (extends TTL when called on-chain for a valid cert) |
 | `extend_certificate_ttl(certificate_id)` | `()` — permissionlessly extends a certificate's persistent storage TTL |
-| `get_platform_fee(admin)` | `u32` — current default fee percentage (permissionless; `admin` is retained for client compatibility and ignored) |
-| `get_approved_tokens(admin)` | `Vec<Address>` — current approved-token list (permissionless; `admin` is retained for client compatibility and ignored) |
-| `get_all_instructors(admin)` | `Vec<Address>` — registered instructor list (permissionless; `admin` is retained for client compatibility and ignored) |
+| `get_platform_fee()` | `u32` — current default fee percentage (permissionless) |
+| `get_approved_tokens()` | `Vec<Address>` — current approved-token list (permissionless) |
+| `get_all_instructors()` | `Vec<Address>` — registered instructor list (permissionless) |
 | `get_instructor_earnings(instructor, token)` | `i128` — withdrawable balance |
 
 > The full, generated interface includes many more configuration and query
