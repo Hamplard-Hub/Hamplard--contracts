@@ -802,3 +802,33 @@ stellar contract invoke \
 MIT
 
 > **Note:** The events table above is the source of truth for off-chain indexers. When adding or changing an event in `contracts/hamplard/src/lib.rs`, update this table in the same PR.
+
+## Treasury split for deferred fee sweeps
+
+`update_treasury_split(admin1, admin2, recipients)` schedules 1–10 distinct
+`TreasuryShare { address, share_bps }` recipients. Each share must be positive,
+and their total must equal 10000. Admin addresses and the contract itself are
+invalid recipients. Both admins authorize the change, which shares the existing
+17,280-ledger treasury timelock and single pending proposal slot. Use
+`cancel_treasury_update` to cancel either kind of proposal; pending proposals
+cannot be replaced silently.
+
+`get_treasury_split()` returns effective recipients; `get_pending_treasury_split()`
+returns an optional proposal, whose activation ledger is available from
+`get_pending_treasury()`. Legacy deployments default to the existing treasury at
+10000 bps. Single-address updates reset the split on activation. No existing
+`TreasuryUpdate` fields or legacy entrypoint signatures change; the split lists
+are instance sidecars. The first recipient remains the primary treasury for
+legacy address getters and payments outside `sweep_platform_fees`.
+
+Sweeps distribute the accrued platform-fee amount, rounding every recipient
+except the last down to whole stroops. The final recipient receives the exact
+remaining amount, so no dust is lost or stranded. Quotient/remainder arithmetic
+avoids overflowing when scaling large balances. Zero payouts skip token calls.
+All transfers, activation and accumulator reset occur in one transaction; a
+failed transfer rolls everything back.
+
+`treasury_split_proposed` records `(optional_recipients, effective_ledger)`.
+`treasury_share_paid` has token as its second topic and `(recipient, amount)` data.
+The existing `platform_fees_swept` remains an aggregate event: its treasury field
+identifies the primary, and its amount is the total distributed across recipients.

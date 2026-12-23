@@ -685,6 +685,14 @@ pub struct TreasuryUpdate {
     pub effective_ledger: u32,
 }
 
+/// One recipient of swept platform fees; shares are basis points.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreasuryShare {
+    pub address: Address,
+    pub share_bps: u32,
+}
+
 /// The status of a refund request
 #[contracttype]
 #[derive(Clone, PartialEq, Debug)]
@@ -981,6 +989,8 @@ pub enum DataKey2 {
     CourseCount,
     /// Course ID at position `u32` in an instructor's course list (#396).
     InstructorCourseIndex(Address, u32),
+    TreasurySplit,
+    PendingTreasurySplit,
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -2544,6 +2554,7 @@ impl HamplardContract {
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::TreasuryUpdateNotFound));
 
         env.storage().instance().remove(&DataKey::PendingTreasury);
+        env.storage().instance().remove(&DataKey2::PendingTreasurySplit);
 
         env.events().publish(
             (
@@ -5673,6 +5684,104 @@ impl HamplardContract {
     /// `cancel_treasury_update` first. An update whose delay has elapsed is
     /// applied (`treasury_activated`) before the new proposal is checked.
     pub fn update_treasury(env: Env, admin1: Address, admin2: Address, new_treasury: Address) {
+        Self::schedule_treasury(env, admin1, admin2, new_treasury, None);
+    }
+
+    /// Schedule 1–10 distinct treasury recipients with positive shares summing
+    /// to 10000. Uses the same two-admin authorization, delay and cancellation
+    /// as a single-address treasury update. The first address is the legacy
+    /// primary treasury used outside deferred platform-fee sweeps.
+    pub fn update_treasury_split(
+        env: Env,
+        admin1: Address,
+        admin2: Address,
+        recipients: Vec<TreasuryShare>,
+    ) {
+        admin1.require_auth();
+        admin2.require_auth();
+        Self::require_multi_admin(&env, &admin1, &admin2);
+        if recipients.is_empty() || recipients.len() > 10 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury);
+        }
+        let primary: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        let secondary: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::SecondaryAdmin)
+            .unwrap();
+        let mut total = 0u32;
+        for (i, recipient) in recipients.iter().enumerate() {
+            if recipient.share_bps == 0
+                || recipient.share_bps > 10000
+                || recipient.address == primary
+                || recipient.address == secondary
+                || recipient.address == env.current_contract_address()
+            {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury);
+            }
+            for previous in recipients.iter().take(i) {
+                if previous.address == recipient.address {
+                    soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury);
+                }
+            }
+            total += recipient.share_bps;
+        }
+        if total != 10000 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury);
+        }
+        let first = recipients.get(0).unwrap().address;
+        Self::schedule_treasury(env, admin1, admin2, first, Some(recipients));
+    }
+
+    /// Effective sweep recipients. Legacy deployments return one 10000-bps
+    /// recipient. A matured pending list becomes effective at the same ledger
+    /// as its primary treasury, even before a state-changing call promotes it.
+    pub fn get_treasury_split(env: Env) -> Vec<TreasuryShare> {
+        if let Some(pending) = Self::get_pending_treasury(env.clone()) {
+            if env.ledger().sequence() >= pending.effective_ledger {
+                return env
+                    .storage()
+                    .instance()
+                    .get(&DataKey2::PendingTreasurySplit)
+                    .unwrap_or_else(|| {
+                        soroban_sdk::vec![
+                            &env,
+                            TreasuryShare {
+                                address: pending.address,
+                                share_bps: 10000
+                            }
+                        ]
+                    });
+            }
+        }
+        env.storage()
+            .instance()
+            .get(&DataKey2::TreasurySplit)
+            .unwrap_or_else(|| {
+                soroban_sdk::vec![
+                    &env,
+                    TreasuryShare {
+                        address: Self::get_treasury(env.clone()),
+                        share_bps: 10000
+                    }
+                ]
+            })
+    }
+
+    /// Pending split proposal, if any; timing is returned by get_pending_treasury.
+    pub fn get_pending_treasury_split(env: Env) -> Option<Vec<TreasuryShare>> {
+        env.storage()
+            .instance()
+            .get(&DataKey2::PendingTreasurySplit)
+    }
+
+    fn schedule_treasury(
+        env: Env,
+        admin1: Address,
+        admin2: Address,
+        new_treasury: Address,
+        split: Option<Vec<TreasuryShare>>,
+    ) {
         admin1.require_auth();
         admin2.require_auth();
         Self::require_multi_admin(&env, &admin1, &admin2);
@@ -5709,7 +5818,7 @@ impl HamplardContract {
             .get(&DataKey::Treasury)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury));
 
-        if new_treasury == current_treasury {
+        if new_treasury == current_treasury && split.is_none() {
             soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury);
         }
 
@@ -5743,6 +5852,23 @@ impl HamplardContract {
         env.storage()
             .instance()
             .set(&DataKey::PendingTreasury, &update);
+        match split {
+            Some(recipients) => env
+                .storage()
+                .instance()
+                .set(&DataKey2::PendingTreasurySplit, &recipients),
+            None => env
+                .storage()
+                .instance()
+                .remove(&DataKey2::PendingTreasurySplit),
+        }
+        env.events().publish(
+            (Symbol::new(&env, "treasury_split_proposed"),),
+            (
+                Self::get_pending_treasury_split(env.clone()),
+                effective_ledger,
+            ),
+        );
 
         env.events().publish(
             (Symbol::new(&env, "treasury_updated"), new_treasury.clone()),
@@ -7144,11 +7270,25 @@ impl HamplardContract {
         env.storage().instance().set(&acc_key, &0i128);
 
         let treasury = Self::read_treasury(&env);
-        token::Client::new(&env, &token).transfer(
-            &env.current_contract_address(),
-            &treasury,
-            &amount,
-        );
+        let recipients = Self::get_treasury_split(env.clone());
+        let token_client = token::Client::new(&env, &token);
+        let mut paid = 0i128;
+        for i in 0..recipients.len() {
+            let recipient = recipients.get(i).unwrap();
+            let payout = if i + 1 == recipients.len() {
+                amount - paid
+            } else {
+                Self::treasury_share_amount(amount, recipient.share_bps)
+            };
+            if payout > 0 {
+                token_client.transfer(&env.current_contract_address(), &recipient.address, &payout);
+            }
+            paid += payout;
+            env.events().publish(
+                (Symbol::new(&env, "treasury_share_paid"), token.clone()),
+                (recipient.address, payout),
+            );
+        }
 
         env.events().publish(
             (Symbol::new(&env, "platform_fees_swept"), token.clone()),
@@ -8232,6 +8372,11 @@ impl HamplardContract {
             .unwrap_or(false)
     }
 
+    // Split quotient/remainder avoids amount * bps overflowing for large i128 balances.
+    fn treasury_share_amount(amount: i128, bps: u32) -> i128 {
+        (amount / 10000) * i128::from(bps) + ((amount % 10000) * i128::from(bps)) / 10000
+    }
+
     /// Return the current effective treasury address.
     ///
     /// If a `PendingTreasury` update exists and its `effective_ledger` has
@@ -8262,6 +8407,20 @@ impl HamplardContract {
                     .instance()
                     .set(&DataKey::Treasury, &new_treasury);
                 env.storage().instance().remove(&DataKey::PendingTreasury);
+                if let Some(split) = env
+                    .storage()
+                    .instance()
+                    .get::<DataKey2, Vec<TreasuryShare>>(&DataKey2::PendingTreasurySplit)
+                {
+                    env.storage()
+                        .instance()
+                        .set(&DataKey2::TreasurySplit, &split);
+                } else {
+                    env.storage().instance().remove(&DataKey2::TreasurySplit);
+                }
+                env.storage()
+                    .instance()
+                    .remove(&DataKey2::PendingTreasurySplit);
 
                 env.events().publish(
                     (Symbol::new(env, "treasury_activated"), new_treasury.clone()),

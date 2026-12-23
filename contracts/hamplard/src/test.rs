@@ -23760,3 +23760,6 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
         assert_eq!(failures, 0);
     });
 }
+
+#[path = "treasury_split_tests.rs"]
+mod treasury_split_tests;
