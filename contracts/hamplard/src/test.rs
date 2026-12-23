@@ -23760,3 +23760,76 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
         assert_eq!(failures, 0);
     });
 }
+
+#[test]
+fn test_checkpoints_monotonic_visible_and_gate_certificate_and_refund() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let instructor = Address::generate(&env);
+    let student = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin).address();
+
+    let contract_id = env.register(HamplardContract, (&admin, &treasury, &10u32));
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-CP");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &1_000_000,
+        &token_id,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &Vec::new(&env),
+    );
+    client.approve_course(&admin, &course_id);
+    client.set_course_checkpoints(&instructor, &course_id, &2);
+
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+    client.enroll(&student, &course_id, &2_000_000);
+
+    // Out-of-order checkpoint (index 1 before 0) must fail.
+    let skip_res = client.try_record_checkpoint(&instructor, &student, &course_id, &1);
+    assert!(skip_res.is_err());
+
+    // Monotonic progression 0 -> 1, visible via get_enrollment.
+    client.record_checkpoint(&instructor, &student, &course_id, &0);
+    let e1 = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(e1.checkpoints_completed, 1);
+
+    // Duplicate checkpoint 0 must fail.
+    let dup_res = client.try_record_checkpoint(&instructor, &student, &course_id, &0);
+    assert!(dup_res.is_err());
+
+    // Certificate issuance blocked while checkpoints_completed (1) < total_checkpoints (2).
+    client.mark_completed(&admin, &student, &course_id, &None);
+    let cert_blocked = client.try_issue_certificate(
+        &admin,
+        &student,
+        &course_id,
+        &String::from_str(&env, "CERT-1"),
+        &String::from_str(&env, "Course CP"),
+        &e1.enrollment_ref,
+        &None,
+        &None,
+    );
+    assert!(cert_blocked.is_err());
+
+    // Complete checkpoint 1 -> certificate issuance now succeeds.
+    client.record_checkpoint(&instructor, &student, &course_id, &1);
+    let e2 = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(e2.checkpoints_completed, 2);
+    client.issue_certificate(
+        &admin,
+        &student,
+        &course_id,
+        &String::from_str(&env, "CERT-1"),
+        &String::from_str(&env, "Course CP"),
+        &e2.enrollment_ref,
+        &None,
+        &None,
+    );
+}

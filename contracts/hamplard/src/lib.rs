@@ -171,6 +171,8 @@ pub enum Error {
     InvalidModerationReason = 76,
     TokenNotApproved = 77,
     TreasuryUpdatePending = 78,
+    InvalidCheckpoint = 79,
+    CheckpointsIncomplete = 80,
 }
 
 impl From<Error> for soroban_sdk::Error {
@@ -528,6 +530,8 @@ pub struct Course {
     pub co_instructors: Vec<CoInstructor>,
     /// Role that paused the course via `pause_course`, if currently paused.
     pub paused_by: PausedBy,
+    /// Number of progress checkpoints configured for this course (`0` = disabled).
+    pub total_checkpoints: u32,
 }
 
 /// An enrollment record — one per student per course
@@ -572,6 +576,8 @@ pub struct Enrollment {
     pub completed_at_ledger: Option<u32>,
     /// Snapshot of the course's `enrollment_expiry_ledgers` at enrollment time (#340)
     pub enrollment_expiry_ledgers: Option<u32>,
+    /// Number of progress checkpoints completed by the student (#971).
+    pub checkpoints_completed: u32,
 }
 
 /// Compact snapshot of a course's terms at a specific version (#371).
@@ -1636,6 +1642,7 @@ impl HamplardContract {
             categories,
             co_instructors: Vec::new(&env),
             paused_by: PausedBy::None,
+            total_checkpoints: 0,
         };
 
         Self::persist(&env, &DataKey::Course(course_id.clone()), &course);
@@ -3731,6 +3738,7 @@ impl HamplardContract {
             enrollment_ref: enrollment_ref.clone(),
             completed_at_ledger: None,
             enrollment_expiry_ledgers: course.enrollment_expiry_ledgers,
+            checkpoints_completed: 0,
         };
 
         Self::persist(
@@ -3962,6 +3970,7 @@ impl HamplardContract {
             enrollment_ref: enrollment_ref.clone(),
             completed_at_ledger: None,
             enrollment_expiry_ledgers: course.enrollment_expiry_ledgers,
+            checkpoints_completed: 0,
         };
 
         Self::persist(
@@ -4168,6 +4177,7 @@ impl HamplardContract {
             enrollment_ref: new_enrollment_ref,
             completed_at_ledger: None,
             enrollment_expiry_ledgers: course.enrollment_expiry_ledgers,
+            checkpoints_completed: 0,
         };
 
         Self::persist(&env, &enrollment_key, &new_enrollment);
@@ -4772,6 +4782,13 @@ impl HamplardContract {
         }
         if !enrollment.completed {
             soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError);
+        }
+        let course_for_checkpoints = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        if course_for_checkpoints.total_checkpoints > 0
+            && enrollment.checkpoints_completed < course_for_checkpoints.total_checkpoints
+        {
+            soroban_sdk::panic_with_error!(&env, Error::CheckpointsIncomplete);
         }
 
         // Track the previous certificate ID when replacing a revoked one, so we
@@ -6973,6 +6990,19 @@ impl HamplardContract {
             }
             None => enrollment.amount_paid,
         };
+        if course.total_checkpoints > 0 && enrollment.checkpoints_completed > 0 {
+            let remaining_checkpoints = course
+                .total_checkpoints
+                .saturating_sub(enrollment.checkpoints_completed);
+            let max_refundable = enrollment
+                .amount_paid
+                .checked_mul(remaining_checkpoints as i128)
+                .map(|v| v / (course.total_checkpoints as i128))
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+            if actual_refund_amount > max_refundable {
+                soroban_sdk::panic_with_error!(env, Error::RefundAmountExceedsPaid);
+            }
+        }
         let platform_refund = if enrollment.amount_paid == 0 {
             0
         } else {
@@ -7521,6 +7551,60 @@ impl HamplardContract {
     /// - The enrollment record has exceeded its TTL and been garbage collected
     ///
     /// To check only existence without retrieving data, use `is_enrolled()`.
+    /// Configure the number of progress checkpoints required for a course (#971).
+    pub fn set_course_checkpoints(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        total_checkpoints: u32,
+    ) {
+        caller.require_auth();
+        let mut course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        if course.instructor != caller {
+            Self::require_admin(&env, &caller, "set_course_checkpoints");
+        }
+        course.total_checkpoints = total_checkpoints;
+        Self::persist(&env, &DataKey::Course(course_id), &course);
+    }
+
+    /// Record a monotonic student progress checkpoint (#971). Instructor only.
+    pub fn record_checkpoint(
+        env: Env,
+        instructor: Address,
+        student: Address,
+        course_id: String,
+        checkpoint_index: u32,
+    ) {
+        instructor.require_auth();
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        if course.instructor != instructor {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+        if course.total_checkpoints == 0 || checkpoint_index >= course.total_checkpoints {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCheckpoint);
+        }
+        let key = DataKey::Enrollment(student.clone(), course_id.clone());
+        let mut enrollment: Enrollment = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::EnrollmentNotFound));
+        if enrollment.is_refunded {
+            soroban_sdk::panic_with_error!(&env, Error::RefundError);
+        }
+        if checkpoint_index != enrollment.checkpoints_completed {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCheckpoint);
+        }
+        enrollment.checkpoints_completed += 1;
+        Self::persist(&env, &key, &enrollment);
+        env.events().publish(
+            (Symbol::new(&env, "checkpoint_recorded"), course_id),
+            (student, checkpoint_index, enrollment.checkpoints_completed),
+        );
+    }
+
     pub fn get_enrollment(
         env: Env,
         caller: Address,
@@ -8712,6 +8796,10 @@ impl HamplardContract {
         if !fields.contains_key(field.clone()) {
             fields.set(field, PausedBy::None.into_val(env));
         }
+        let field = Symbol::new(env, "total_checkpoints");
+        if !fields.contains_key(field.clone()) {
+            fields.set(field, 0u32.into_val(env));
+        }
 
         let stored = fields.into_val(env);
         let course = Course::try_from_val(env, &stored)
@@ -8924,6 +9012,19 @@ impl HamplardContract {
             }
             None => enrollment.amount_paid,
         };
+        if course.total_checkpoints > 0 && enrollment.checkpoints_completed > 0 {
+            let remaining_checkpoints = course
+                .total_checkpoints
+                .saturating_sub(enrollment.checkpoints_completed);
+            let max_refundable = enrollment
+                .amount_paid
+                .checked_mul(remaining_checkpoints as i128)
+                .map(|v| v / (course.total_checkpoints as i128))
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+            if actual_refund_amount > max_refundable {
+                soroban_sdk::panic_with_error!(env, Error::RefundAmountExceedsPaid);
+            }
+        }
         let platform_refund = if enrollment.amount_paid == 0 {
             0
         } else {

@@ -38,6 +38,7 @@ fn legacy_course_record_is_migrated_with_defaults() {
         categories: Vec::from_array(&env, [String::from_str(&env, "legacy-category")]),
         co_instructors: Vec::new(&env),
         paused_by: PausedBy::None,
+        total_checkpoints: 0,
     };
 
     let value: Val = course.into_val(&env);
@@ -50,6 +51,7 @@ fn legacy_course_record_is_migrated_with_defaults() {
         "co_instructors",
         "certificates_revoked",
         "paused_by",
+        "total_checkpoints",
     ]
     .iter()
     {
