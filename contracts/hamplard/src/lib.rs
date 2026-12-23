@@ -982,6 +982,9 @@ pub enum DataKey2 {
     CourseCount,
     /// Course ID at position `u32` in an instructor's course list (#396).
     InstructorCourseIndex(Address, u32),
+    /// Optional 32-byte review note hash recorded by an approver or admin
+    /// on `approve_course_with_note` or `reject_course_with_note`.
+    CourseReviewNoteHash(String),
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -1776,17 +1779,38 @@ impl HamplardContract {
     /// - `caller`    — must be admin or an approved approver
     /// - `course_id` — the course to approve
     pub fn approve_course(env: Env, caller: Address, course_id: String) {
+        Self::approve_course_internal(&env, &caller, &course_id, None, false);
+    }
+
+    /// Admin or approved approver approves a Pending course with an optional
+    /// 32-byte review note hash stored for the instructor and emitted in `course_approved`.
+    pub fn approve_course_with_note(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        review_note_hash: Option<BytesN<32>>,
+    ) {
+        Self::approve_course_internal(&env, &caller, &course_id, review_note_hash, true);
+    }
+
+    fn approve_course_internal(
+        env: &Env,
+        caller: &Address,
+        course_id: &String,
+        review_note_hash: Option<BytesN<32>>,
+        include_note_in_event: bool,
+    ) {
         caller.require_auth();
-        Self::require_admin_or_approver(&env, &caller, "approve_course");
+        Self::require_admin_or_approver(env, caller, "approve_course");
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
-        let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        let mut course = Self::get_course_internal(env, course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::CourseNotFound));
 
         if course.status != CourseStatus::Pending {
-            soroban_sdk::panic_with_error!(&env, Error::CourseNotPending);
+            soroban_sdk::panic_with_error!(env, Error::CourseNotPending);
         }
 
         // #380 — Reject approval if the course's token is no longer (or never
@@ -1798,7 +1822,7 @@ impl HamplardContract {
             .instance()
             .has(&DataKey::ApprovedToken(course.token.clone()))
         {
-            soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
+            soroban_sdk::panic_with_error!(env, Error::CourseNotAvailable);
         }
 
         // Enforce governance window: approve_course cannot be called
@@ -1821,7 +1845,7 @@ impl HamplardContract {
                 .checked_sub(init_ledger)
                 .unwrap_or(0);
             if elapsed < min_delay {
-                soroban_sdk::panic_with_error!(&env, Error::GovernanceWindowNotElapsed);
+                soroban_sdk::panic_with_error!(env, Error::GovernanceWindowNotElapsed);
             }
         }
 
@@ -1838,7 +1862,7 @@ impl HamplardContract {
             .unwrap_or(0);
 
         if elapsed < delay {
-            soroban_sdk::panic_with_error!(&env, Error::GovernanceWindowNotElapsed);
+            soroban_sdk::panic_with_error!(env, Error::GovernanceWindowNotElapsed);
         }
 
         // Issue 167: High-value course co-signature
@@ -1854,7 +1878,7 @@ impl HamplardContract {
                     None => {
                         // Record first approval and return — need a second admin.
                         // Use persistent storage so the pending approval survives instance TTL bumps.
-                        env.storage().persistent().set(&approval_key, &caller);
+                        env.storage().persistent().set(&approval_key, caller);
                         env.storage().persistent().extend_ttl(
                             &approval_key,
                             Self::PERSISTENT_TTL_THRESHOLD,
@@ -1862,8 +1886,8 @@ impl HamplardContract {
                         );
                         return;
                     }
-                    Some(ref prior) if *prior == caller => {
-                        soroban_sdk::panic_with_error!(&env, Error::HighValueApprovalConflict);
+                    Some(ref prior) if prior == caller => {
+                        soroban_sdk::panic_with_error!(env, Error::HighValueApprovalConflict);
                     }
                     Some(_) => {
                         // Different admin — proceed and clear the approval key.
@@ -1875,13 +1899,14 @@ impl HamplardContract {
 
         course.status = CourseStatus::Active;
         course.last_updated_ledger = env.ledger().sequence();
-        Self::persist_course(&env, &course_id, &course);
+        Self::persist_course(env, course_id, &course);
+        Self::store_review_note_hash(env, course_id, &review_note_hash);
 
         let pending_key = DataKey2::InstructorPendingCountPersistent(course.instructor.clone());
-        let pending_count = Self::read_instructor_pending_course_count(&env, &course.instructor);
+        let pending_count = Self::read_instructor_pending_course_count(env, &course.instructor);
         let new_pending_count = pending_count
             .checked_sub(1)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::CounterUnderflow));
         env.storage()
             .persistent()
             .set(&pending_key, &new_pending_count);
@@ -1891,15 +1916,29 @@ impl HamplardContract {
             Self::PERSISTENT_TTL_EXTEND_TO,
         );
 
-        env.events().publish(
-            (Symbol::new(&env, "course_approved"), course_id.clone()),
-            (
-                course_id,
-                course.instructor,
-                caller,
-                env.ledger().sequence(),
-            ),
-        );
+        let ledger_seq = env.ledger().sequence();
+        if include_note_in_event {
+            env.events().publish(
+                (Symbol::new(env, "course_approved"), course_id.clone()),
+                (
+                    course_id.clone(),
+                    course.instructor,
+                    caller.clone(),
+                    ledger_seq,
+                    review_note_hash,
+                ),
+            );
+        } else {
+            env.events().publish(
+                (Symbol::new(env, "course_approved"), course_id.clone()),
+                (
+                    course_id.clone(),
+                    course.instructor,
+                    caller.clone(),
+                    ledger_seq,
+                ),
+            );
+        }
     }
 
     /// Admin or approved approver rejects a Pending course, transitioning it to Rejected status.
@@ -1937,22 +1976,46 @@ impl HamplardContract {
     }
 
     pub fn reject_course(env: Env, caller: Address, course_id: String, reason: String) {
+        Self::reject_course_internal(&env, &caller, &course_id, &reason, None, false);
+    }
+
+    /// Admin or approved approver rejects a Pending course with an optional
+    /// 32-byte review note hash stored for the instructor and emitted in `course_rejected`.
+    pub fn reject_course_with_note(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        reason: String,
+        review_note_hash: Option<BytesN<32>>,
+    ) {
+        Self::reject_course_internal(&env, &caller, &course_id, &reason, review_note_hash, true);
+    }
+
+    fn reject_course_internal(
+        env: &Env,
+        caller: &Address,
+        course_id: &String,
+        reason: &String,
+        review_note_hash: Option<BytesN<32>>,
+        include_note_in_event: bool,
+    ) {
         caller.require_auth();
-        Self::require_admin_or_approver(&env, &caller, "reject_course");
+        Self::require_admin_or_approver(env, caller, "reject_course");
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
-        let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        let mut course = Self::get_course_internal(env, course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::CourseNotFound));
 
         if course.status != CourseStatus::Pending {
-            soroban_sdk::panic_with_error!(&env, Error::CourseNotPending);
+            soroban_sdk::panic_with_error!(env, Error::CourseNotPending);
         }
 
         course.status = CourseStatus::Rejected;
         course.last_updated_ledger = env.ledger().sequence();
-        Self::persist_course(&env, &course_id, &course);
+        Self::persist_course(env, course_id, &course);
+        Self::store_review_note_hash(env, course_id, &review_note_hash);
 
         // Clear any pending high-value approval so a later re-registration
         // cannot inherit a stale first-approval from the rejected state.
@@ -1963,10 +2026,10 @@ impl HamplardContract {
         // #376 — Decrement the total course count so a rejected course does
         // not permanently occupy a slot against MaxCoursesPerInstructor.
         let count_key = DataKey2::InstructorCourseCountPersistent(course.instructor.clone());
-        let count = Self::read_instructor_course_count(&env, &course.instructor);
+        let count = Self::read_instructor_course_count(env, &course.instructor);
         let new_count = count
             .checked_sub(1)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::CounterUnderflow));
         env.storage().persistent().set(&count_key, &new_count);
         env.storage().persistent().extend_ttl(
             &count_key,
@@ -1976,10 +2039,10 @@ impl HamplardContract {
 
         // The course was Pending when rejected, so also release the pending slot.
         let pending_key = DataKey2::InstructorPendingCountPersistent(course.instructor.clone());
-        let pending_count = Self::read_instructor_pending_course_count(&env, &course.instructor);
+        let pending_count = Self::read_instructor_pending_course_count(env, &course.instructor);
         let new_pending_count = pending_count
             .checked_sub(1)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::CounterUnderflow));
         env.storage()
             .persistent()
             .set(&pending_key, &new_pending_count);
@@ -1989,16 +2052,31 @@ impl HamplardContract {
             Self::PERSISTENT_TTL_EXTEND_TO,
         );
 
-        env.events().publish(
-            (Symbol::new(&env, "course_rejected"), course_id.clone()),
-            (
-                course_id,
-                course.instructor,
-                caller,
-                reason,
-                env.ledger().sequence(),
-            ),
-        );
+        let ledger_seq = env.ledger().sequence();
+        if include_note_in_event {
+            env.events().publish(
+                (Symbol::new(env, "course_rejected"), course_id.clone()),
+                (
+                    course_id.clone(),
+                    course.instructor,
+                    caller.clone(),
+                    reason.clone(),
+                    ledger_seq,
+                    review_note_hash,
+                ),
+            );
+        } else {
+            env.events().publish(
+                (Symbol::new(env, "course_rejected"), course_id.clone()),
+                (
+                    course_id.clone(),
+                    course.instructor,
+                    caller.clone(),
+                    reason.clone(),
+                    ledger_seq,
+                ),
+            );
+        }
     }
 
     /// Instructor resubmits a Rejected course for review, moving it back to
@@ -7566,6 +7644,20 @@ impl HamplardContract {
         Self::get_course_internal(&env, &course_id)
     }
 
+    /// Get the review note hash attached to the latest approval or rejection
+    /// of a course, if one was provided.
+    pub fn get_course_review_note_hash(env: Env, course_id: String) -> Option<BytesN<32>> {
+        let key = DataKey2::CourseReviewNoteHash(course_id);
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().extend_ttl(
+                &key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
+        env.storage().persistent().get(&key)
+    }
+
     /// Get the `CourseTerms` snapshot for a specific `(course_id, version)` (#371).
     pub fn get_course_terms(env: Env, course_id: String, version: u32) -> Option<CourseTerms> {
         let key = DataKey2::CourseTerms(course_id, version);
@@ -8422,6 +8514,20 @@ impl HamplardContract {
                 if env.ledger().sequence() >= expires_at {
                     soroban_sdk::panic_with_error!(&env, Error::AdminExpired);
                 }
+            }
+        }
+    }
+
+    fn store_review_note_hash(
+        env: &Env,
+        course_id: &String,
+        review_note_hash: &Option<BytesN<32>>,
+    ) {
+        let key = DataKey2::CourseReviewNoteHash(course_id.clone());
+        match review_note_hash {
+            Some(hash) => Self::persist(env, &key, hash),
+            None => {
+                env.storage().persistent().remove(&key);
             }
         }
     }
