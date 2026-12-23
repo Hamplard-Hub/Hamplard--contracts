@@ -16698,6 +16698,130 @@ fn test_sweep_platform_fees_sends_accrued_amount_to_treasury() {
 }
 
 #[test]
+fn test_sweep_platform_fees_rejects_zero_balance_with_typed_error() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let result = client.try_sweep_platform_fees(&admin, &token_id);
+    let Err(Ok(error)) = result else {
+        panic!("expected a contract error when no platform fees are accrued");
+    };
+    assert_eq!(
+        soroban_sdk::InvokeError::from(error),
+        soroban_sdk::InvokeError::Contract(Error::NoPlatformFeesToSweep as u32)
+    );
+    assert_eq!(client.get_platform_fees_accumulated(&token_id), 0);
+    assert!(!has_event(&env, &contract_id, "platform_fees_swept"));
+}
+
+#[test]
+fn test_sweep_platform_fees_after_refund() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 1_000_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-SWEEP-REFUND",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-SWEEP-REFUND");
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    let accrued_fee = client.get_platform_fees_accumulated(&token_id);
+    assert!(accrued_fee > 0);
+    assert_eq!(client.get_platform_fees_collected(&token_id), accrued_fee);
+
+    token::StellarAssetClient::new(&env, &token_id).mint(&treasury, &accrued_fee);
+    client.fund_refund_reserve(&treasury, &token_id, &accrued_fee);
+    client.request_refund(&student, &course_id);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    assert_eq!(client.get_platform_fees_collected(&token_id), 0);
+    assert_eq!(client.get_platform_fees_accumulated(&token_id), accrued_fee);
+
+    let treasury_before = token::Client::new(&env, &token_id).balance(&treasury);
+    client.sweep_platform_fees(&admin, &token_id);
+    let treasury_after = token::Client::new(&env, &token_id).balance(&treasury);
+
+    assert_eq!(treasury_after - treasury_before, accrued_fee);
+    assert_eq!(client.get_platform_fees_accumulated(&token_id), 0);
+    assert!(has_event(&env, &contract_id, "platform_fees_swept"));
+    let (event_treasury, event_token, event_amount, event_ledger): (Address, Address, i128, u32) =
+        last_event_val(&env, &contract_id, "platform_fees_swept")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_treasury, treasury);
+    assert_eq!(event_token, token_id);
+    assert_eq!(event_amount, accrued_fee);
+    assert_eq!(event_ledger, env.ledger().sequence());
+}
+
+#[test]
+fn test_sweep_platform_fees_uses_current_treasury_during_pending_update() {
+    let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 1_000_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-SWEEP-PENDING-TREASURY",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-SWEEP-PENDING-TREASURY");
+    client.enroll(&student, &course_id, &i128::MAX);
+    let accrued_fee = client.get_platform_fees_accumulated(&token_id);
+    assert!(accrued_fee > 0);
+
+    let pending_treasury = Address::generate(&env);
+    client.update_treasury(&admin, &sec_admin, &pending_treasury);
+    assert_eq!(client.get_treasury(), treasury);
+    assert_eq!(
+        client.get_pending_treasury().unwrap().address,
+        pending_treasury
+    );
+
+    client.sweep_platform_fees(&admin, &token_id);
+
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&treasury),
+        accrued_fee
+    );
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&pending_treasury),
+        0
+    );
+    assert_eq!(client.get_treasury(), treasury);
+    assert_eq!(
+        client.get_pending_treasury().unwrap().address,
+        pending_treasury
+    );
+    assert_eq!(client.get_platform_fees_accumulated(&token_id), 0);
+    assert!(has_event(&env, &contract_id, "platform_fees_swept"));
+    assert!(!has_event(&env, &contract_id, "treasury_activated"));
+    let (event_treasury, event_token, event_amount, event_ledger): (Address, Address, i128, u32) =
+        last_event_val(&env, &contract_id, "platform_fees_swept")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_treasury, treasury);
+    assert_eq!(event_token, token_id);
+    assert_eq!(event_amount, accrued_fee);
+    assert_eq!(event_ledger, env.ledger().sequence());
+}
+
+#[test]
 fn test_arbitration_fee_config_defaults_to_zero() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
