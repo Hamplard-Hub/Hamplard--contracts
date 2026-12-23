@@ -5898,7 +5898,15 @@ impl HamplardContract {
         );
     }
 
-    /// Returns whether a token is classified as BTC/ETH-denominated.
+    /// Returns whether `token` is classified as BTC/ETH-denominated.
+    ///
+    /// `token` is the token contract address whose classification is checked.
+    /// Admins set the flag with `set_token_btc_eth`; BTC/ETH tokens incur the
+    /// configured `btc_eth_surcharge_bps` risk fee. Permissionless: any caller
+    /// can invoke this read-only view.
+    ///
+    /// No authorization is required, no error code is returned, and no events
+    /// are emitted; an unclassified token returns `false`.
     pub fn is_btc_eth_token(env: Env, token: Address) -> bool {
         Self::is_btc_eth_token_internal(&env, &token)
     }
@@ -6219,17 +6227,40 @@ impl HamplardContract {
         );
     }
 
-    /// Check if an address is an approved approver
+    /// Returns whether `address` is an approved approver.
+    ///
+    /// `address` is the account whose approver status is checked. Admins add
+    /// approvers with `add_approver` and remove them with `remove_approver`.
+    /// Permissionless: any caller can invoke this read-only view.
+    ///
+    /// No authorization is required, no error code is returned, and no events
+    /// are emitted; an address that was never approved returns `false`.
     pub fn is_approver_address(env: Env, address: Address) -> bool {
         Self::is_approver(&env, &address)
     }
 
-    /// Check if an instructor is frozen/blocked
+    /// Returns whether `instructor` is frozen by an admin.
+    ///
+    /// `instructor` is the account whose moderation state is checked. Admins
+    /// set the flag with `freeze_instructor` and clear it with
+    /// `unfreeze_instructor`. Permissionless: any caller can invoke this
+    /// read-only view.
+    ///
+    /// No authorization is required, no error code is returned, and no events
+    /// are emitted; an instructor that is not frozen returns `false`.
     pub fn is_instructor_frozen(env: Env, instructor: Address) -> bool {
         Self::is_instructor_frozen_internal(&env, &instructor)
     }
 
-    /// Get the admin-supplied reason for freezing an instructor, if frozen.
+    /// Returns the admin-supplied reason for freezing `instructor`, if frozen.
+    ///
+    /// `instructor` is the account whose freeze reason is checked. The reason
+    /// is stored by `freeze_instructor` and removed by `unfreeze_instructor`.
+    /// Permissionless: any caller can invoke this read-only view.
+    ///
+    /// Returns `None` when the instructor is not frozen or no reason is stored.
+    /// No authorization is required, no error code is returned, and no events
+    /// are emitted.
     pub fn get_instructor_freeze_reason(env: Env, instructor: Address) -> Option<String> {
         env.storage()
             .persistent()
@@ -6281,12 +6312,27 @@ impl HamplardContract {
         );
     }
 
-    /// Check if a student is blocked/banned from the platform
+    /// Returns whether `student` is blocked by an admin.
+    ///
+    /// `student` is the account whose moderation state is checked. Admins set
+    /// the flag with `block_student` and clear it with `unblock_student`.
+    /// Permissionless: any caller can invoke this read-only view.
+    ///
+    /// No authorization is required, no error code is returned, and no events
+    /// are emitted; a student that is not blocked returns `false`.
     pub fn is_student_blocked(env: Env, student: Address) -> bool {
         Self::is_student_blocked_internal(&env, &student)
     }
 
-    /// Get the admin-supplied reason for blocking a student, if blocked.
+    /// Returns the admin-supplied reason for blocking `student`, if blocked.
+    ///
+    /// `student` is the account whose block reason is checked. The reason is
+    /// stored by `block_student` and removed by `unblock_student`.
+    /// Permissionless: any caller can invoke this read-only view.
+    ///
+    /// Returns `None` when the student is not blocked or no reason is stored.
+    /// No authorization is required, no error code is returned, and no events
+    /// are emitted.
     pub fn get_student_block_reason(env: Env, student: Address) -> Option<String> {
         env.storage()
             .persistent()
