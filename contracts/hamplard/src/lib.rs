@@ -1,4 +1,4 @@
-//! # Hamplard â€” On-chain course enrollment, payments, and certificates
+//! # Hamplard — On-chain course enrollment, payments, and certificates
 //!
 //! Hamplard is a Soroban contract for course registration, enrollment payments,
 //! certificates, and refund processing. Course records and payment state live
@@ -54,8 +54,8 @@
 //! permissionless and applies a matured update on-chain.
 //!
 //! ## Moderator Role
-//! - `set_moderator` â€” sets the moderator address (admin only)
-//! - `revoke_moderator` â€” revokes the configured moderator (admin only)
+//! - `set_moderator` — sets the moderator address (admin only)
+//! - `revoke_moderator` — revokes the configured moderator (admin only)
 //! - The moderator may perform day-to-day moderation: `approve_course`,
 //!   `reject_course`, `pause_course`, `block_student`, `unblock_student`,
 //!   and `mark_completed`.
@@ -211,7 +211,7 @@ const INSTANCE_TTL_THRESHOLD: u32 = 50_000;
 // FEE & RISK DATA TYPES
 // ============================================================
 
-/// Per-token fee configuration â€” allows the admin to configure different
+/// Per-token fee configuration — allows the admin to configure different
 /// platform fee rates for different approved tokens.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -371,23 +371,23 @@ pub struct CoInstructor {
 #[contracttype]
 #[derive(Clone, PartialEq, Debug)]
 pub enum CourseStatus {
-    /// Submitted by instructor â€” awaiting admin approval
+    /// Submitted by instructor — awaiting admin approval
     Pending,
-    /// Approved by admin â€” visible and enrollable
+    /// Approved by admin — visible and enrollable
     Active,
-    /// Paused by instructor or admin â€” not enrollable
+    /// Paused by instructor or admin — not enrollable
     Paused,
     /// Permanently removed from the platform
     Archived,
-    /// Rejected by admin â€” not approved for the platform
+    /// Rejected by admin — not approved for the platform
     Rejected,
 }
 
 /// Controls how `max_capacity` is enforced for a course.
 ///
-/// - `Lifetime`   â€” the default; `max_capacity` caps the all-time total number
+/// - `Lifetime`   — the default; `max_capacity` caps the all-time total number
 ///   of enrollments (existing behaviour, including completed and refunded seats).
-/// - `Concurrent` â€” `max_capacity` caps the number of *active* (i.e. enrolled
+/// - `Concurrent` — `max_capacity` caps the number of *active* (i.e. enrolled
 ///   but not yet completed or refunded) seats at any one time.  A seat is freed
 ///   when `mark_completed()` or a refund path decrements `active_enrollments`,
 ///   allowing a new student to take that seat.
@@ -396,7 +396,7 @@ pub enum CourseStatus {
 pub enum CapacityMode {
     /// Cap total lifetime enrollments (default).
     Lifetime,
-    /// Cap concurrent active seats â€” seats freed on completion or refund.
+    /// Cap concurrent active seats — seats freed on completion or refund.
     Concurrent,
 }
 
@@ -418,18 +418,18 @@ pub enum PausedBy {
 #[contracttype]
 #[derive(Clone)]
 pub struct Course {
-    /// Unique course ID â€” must match the backend DB record
+    /// Unique course ID — must match the backend DB record
     pub id: String,
-    /// Instructor's Stellar address â€” receives their revenue share
+    /// Instructor's Stellar address — receives their revenue share
     pub instructor: Address,
     /// USDC price per enrollment (in stroops, 7 decimal places).
     /// Must be either exactly 0 (free course) or within
     /// `[MIN_COURSE_PRICE_STROOPS, MAX_COURSE_PRICE_STROOPS]`
-    /// (0.01 USDC to 100,000 USDC) â€” enforced at registration to catch
+    /// (0.01 USDC to 100,000 USDC) — enforced at registration to catch
     /// prices accidentally entered in the wrong unit.
     pub price: i128,
     /// Platform fee percentage (0-100). Remainder goes to instructor.
-    /// e.g. platform_fee_percent = 20 â†’ instructor gets 80%
+    /// e.g. platform_fee_percent = 20 → instructor gets 80%
     pub platform_fee_percent: u32,
     /// USDC token contract address (Stellar Asset Contract)
     pub token: Address,
@@ -530,7 +530,7 @@ pub struct Course {
     pub paused_by: PausedBy,
 }
 
-/// An enrollment record â€” one per student per course
+/// An enrollment record — one per student per course
 #[contracttype]
 #[derive(Clone)]
 pub struct Enrollment {
@@ -591,7 +591,7 @@ pub struct CourseTerms {
 }
 
 /// An on-chain certificate of completion
-/// Acts as a lightweight NFT â€” a verifiable proof of skill attainment.
+/// Acts as a lightweight NFT — a verifiable proof of skill attainment.
 #[contracttype]
 #[derive(Clone)]
 pub struct Certificate {
@@ -811,15 +811,15 @@ pub enum DataKey {
     Enrollment(Address, String),
     /// Certificate record by certificate ID
     Certificate(String),
-    /// Admin address â€” set at init, can approve courses and issue certificates
+    /// Admin address — set at init, can approve courses and issue certificates
     Admin,
-    /// Moderator address â€” set by admin, can perform day-to-day moderation
+    /// Moderator address — set by admin, can perform day-to-day moderation
     Moderator,
     /// Secondary admin address for multi-sig operations
     SecondaryAdmin,
     /// Optional ledger sequence when the admin role expires
     AdminExpiresAt,
-    /// Platform treasury address â€” receives the platform fee share
+    /// Platform treasury address — receives the platform fee share
     Treasury,
     /// Platform default fee percentage (overrideable per course)
     DefaultFee,
@@ -827,7 +827,7 @@ pub enum DataKey {
     PendingTreasury,
     /// Whitelisted token contract address (used to validate course tokens)
     ApprovedToken(Address),
-    /// Pending new admin address â€” must call accept_admin() to take effect
+    /// Pending new admin address — must call accept_admin() to take effect
     PendingAdmin,
     /// Pending new secondary admin address
     PendingSecondaryAdmin,
@@ -848,7 +848,7 @@ pub enum DataKey {
     /// Number of currently pending courses for an instructor
     InstructorPendingCourseCount(Address),
     /// Ordered list of course IDs registered by a specific instructor
-    /// (append-only â€” course status changes never remove an entry).
+    /// (append-only — course status changes never remove an entry).
     InstructorCourseList(Address),
     /// Maximum number of courses an instructor can register
     MaxCoursesPerInstructor,
@@ -871,11 +871,11 @@ pub enum DataKey {
     /// `re_enroll()`.
     EnrollmentHistory(Address, String),
     /// Aggregate reputation stats for an instructor (total students,
-    /// completions, certificates issued) â€” see `InstructorStats`.
+    /// completions, certificates issued) — see `InstructorStats`.
     InstructorStats(Address),
     /// Blocklist of student addresses who are banned from the platform
     StudentBlocked(Address),
-    /// Per-token fee configuration (maps token address â†’ FeeConfig)
+    /// Per-token fee configuration (maps token address → FeeConfig)
     FeeConfig(Address),
     /// Risk fee configuration for surcharge pricing
     RiskFeeConfig,
@@ -916,7 +916,7 @@ pub enum DataKey {
     EnrollmentRefCounter,
     /// Global registry of approver addresses with course approval authority
     Approver(Address),
-    /// Ledger sequence when init() was called â€” used to enforce
+    /// Ledger sequence when init() was called — used to enforce
     /// a governance window before approve_course() can be called.
     InitLedger,
     /// Ledger sequence of the last successful transfer_admin() call.
@@ -1091,7 +1091,7 @@ impl HamplardContract {
     /// an absurd one.
     const MAX_COURSE_PRICE_STROOPS: i128 = 1_000_000_000_000;
     /// Default governance time-lock for contract upgrades, in ledger
-    /// sequences (~17,280 ledgers â‰ˆ 1 day at 5s/ledger). Used when the
+    /// sequences (~17,280 ledgers ≈ 1 day at 5s/ledger). Used when the
     /// admin has not configured a custom value via `set_upgrade_timelock`.
     const DEFAULT_UPGRADE_TIMELOCK_LEDGERS: u32 = 17_280;
     /// Keep a full review window even when admins configure the upgrade delay.
@@ -1102,17 +1102,17 @@ impl HamplardContract {
     /// before the same course ID can be re-registered. This prevents
     /// confusion where a new course inherits the identity of an archived
     /// one, potentially misleading students with historical enrollment
-    /// records. (~172,800 ledgers â‰ˆ 10 days at 5s/ledger)
+    /// records. (~172,800 ledgers ≈ 10 days at 5s/ledger)
     const ARCHIVE_COOLDOWN_LEDGERS: u32 = 172_800;
     /// Default revocation challenge period in ledger sequences
-    /// (~17,280 ledgers â‰ˆ 1 day at 5s/ledger).
+    /// (~17,280 ledgers ≈ 1 day at 5s/ledger).
     const DEFAULT_REVOCATION_CHALLENGE_PERIOD: u32 = 17_280;
 
     /// Maximum number of addresses that may be on a course waitlist at once.
     const MAX_WAITLIST_ENTRIES: u32 = 500;
 
     /// Default refund processing deadline in ledger sequences
-    /// (~17,280 ledgers â‰ˆ 1 day at 5s/ledger). After this many ledgers
+    /// (~17,280 ledgers ≈ 1 day at 5s/ledger). After this many ledgers
     /// elapse from a refund request, the student may self-approve it via
     /// `claim_refund` without admin action.
     const DEFAULT_REFUND_PROCESSING_DEADLINE: u32 = 17_280;
@@ -1123,7 +1123,7 @@ impl HamplardContract {
     const MIN_REFUND_PROCESSING_DEADLINE: u32 = 10;
     const MAX_REFUND_PROCESSING_DEADLINE: u32 = 1_000_000;
     /// Maximum allowed refund window in ledger sequences (~172,800 ledgers
-    /// â‰ˆ 10 days at 5s/ledger). Bounds `update_refund_window()` so an
+    /// ≈ 10 days at 5s/ledger). Bounds `update_refund_window()` so an
     /// excessively long window cannot leave instructor earnings exposed
     /// indefinitely or allow refunds long after a course was consumed.
     /// `init()` and `update_refund_window()` must reject values above this.
@@ -1142,9 +1142,9 @@ impl HamplardContract {
     pub(crate) const MAX_STUDENTS_TO_REFUND: u32 = 100;
     /// Minimum ledger sequences that must elapse between consecutive
     /// `transfer_admin()` calls. Prevents rapid admin key rotation
-    /// after a compromise (~17,280 ledgers â‰ˆ 1 day at 5s/ledger). (#176)
+    /// after a compromise (~17,280 ledgers ≈ 1 day at 5s/ledger). (#176)
     const MIN_ADMIN_TRANSFER_COOLDOWN: u32 = 17_280;
-    /// How long a pending admin transfer stays acceptable (~17,280 ledgers â‰ˆ 1 day
+    /// How long a pending admin transfer stays acceptable (~17,280 ledgers ≈ 1 day
     /// at 5s/ledger). After this window `accept_admin()` rejects the stale
     /// proposal and clears it, so compromised keys nominated long ago cannot be
     /// activated later. (#427)
@@ -1153,7 +1153,7 @@ impl HamplardContract {
     const MIN_ADMIN_EXPIRY_DELAY_LEDGERS: u32 = 17_280;
     const MAX_ADMIN_EXPIRY_DELAY_LEDGERS: u32 = 1_000_000;
     /// Time-lock delay in ledger sequences before a proposed treasury address
-    /// change takes effect (~17,280 ledgers â‰ˆ 1 day at 5s/ledger).
+    /// change takes effect (~17,280 ledgers ≈ 1 day at 5s/ledger).
     /// Gives monitors and admins sufficient time to detect and react to a
     /// malicious treasury change.
     pub const TREASURY_UPDATE_DELAY_LEDGERS: u32 = 17_280;
@@ -1197,15 +1197,15 @@ impl HamplardContract {
     /// Emits `initialized` so indexers can discover the initial configuration.
     ///
     /// # Arguments
-    /// - `admin`                       â€” admin address (approves courses, issues certificates)
-    /// - `secondary_admin`             â€” secondary admin address for multi-sig operations
-    /// - `treasury`                    â€” platform treasury address (receives platform fee share)
-    /// - `default_fee_pct`             â€” default platform fee percentage (e.g. 20 = 20%)
-    /// - `max_courses_per_instructor`  â€” max active courses per instructor
-    /// - `refund_window_ledgers`       â€” number of ledger sequences after enrollment during which a
+    /// - `admin`                       — admin address (approves courses, issues certificates)
+    /// - `secondary_admin`             — secondary admin address for multi-sig operations
+    /// - `treasury`                    — platform treasury address (receives platform fee share)
+    /// - `default_fee_pct`             — default platform fee percentage (e.g. 20 = 20%)
+    /// - `max_courses_per_instructor`  — max active courses per instructor
+    /// - `refund_window_ledgers`       — number of ledger sequences after enrollment during which a
     ///                                   refund request is accepted; requests after this window are
-    ///                                   automatically rejected (e.g. 17_280 â‰ˆ 1 day at 5s/ledger)
-    /// - `revocation_challenge_period` â€” ledger sequences during which a certificate revocation
+    ///                                   automatically rejected (e.g. 17_280 ≈ 1 day at 5s/ledger)
+    /// - `revocation_challenge_period` — ledger sequences during which a certificate revocation
     ///                                   can be challenged
     pub fn __constructor(
         env: Env,
@@ -1329,8 +1329,8 @@ impl HamplardContract {
     /// without holding the admin key that can move funds or change config.
     ///
     /// # Arguments
-    /// - `admin`     â€” current admin (must sign)
-    /// - `moderator` â€” new moderator address
+    /// - `admin`     — current admin (must sign)
+    /// - `moderator` — new moderator address
     pub fn set_moderator(env: Env, admin: Address, moderator: Address) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "set_moderator");
@@ -1385,9 +1385,9 @@ impl HamplardContract {
     /// greater than or equal to `enrollment_start_ledger`.
     ///
     /// # Arguments
-    /// - `caller`                  â€” must be the course instructor or admin
-    /// - `course_id`               â€” the course to update
-    /// - `enrollment_start_ledger` â€” optional ledger sequence when enrollment opens
+    /// - `caller`                  — must be the course instructor or admin
+    /// - `course_id`               — the course to update
+    /// - `enrollment_start_ledger` — optional ledger sequence when enrollment opens
     pub fn set_enrollment_start_ledger(
         env: Env,
         caller: Address,
@@ -1437,21 +1437,21 @@ impl HamplardContract {
     // ----------------------------------------------------------
 
     /// Instructor registers a new course on-chain.
-    /// The course starts in Pending status â€” an admin must approve it
+    /// The course starts in Pending status — an admin must approve it
     /// before students can enroll.
     ///
     /// # Arguments
-    /// - `instructor`       â€” instructor's Stellar address (must sign)
-    /// - `course_id`        â€” unique, case-sensitive ID stored as supplied
-    /// - `price`            â€” enrollment price in USDC stroops
-    /// - `token`            â€” USDC Stellar Asset Contract address; must already
+    /// - `instructor`       — instructor's Stellar address (must sign)
+    /// - `course_id`        — unique, case-sensitive ID stored as supplied
+    /// - `price`            — enrollment price in USDC stroops
+    /// - `token`            — USDC Stellar Asset Contract address; must already
     ///   be on the enrollment whitelist (`add_approved_token`), otherwise
     ///   registration reverts
-    /// - `platform_fee_pct` â€” optional fee override; pass 0 to follow the live
+    /// - `platform_fee_pct` — optional fee override; pass 0 to follow the live
     ///   per-token fee (`FeeConfig(token)` / `DefaultFee`). A non-zero value
     ///   must be at least the token's current fee and is charged at enrollment
     ///   as a floor on the live per-token fee.
-    /// - `content_hash`     â€” 32-byte hash of the off-chain course content at registration time
+    /// - `content_hash`     — 32-byte hash of the off-chain course content at registration time
     fn validate_course_id(env: &Env, input: &String) -> String {
         if input.is_empty() || input.len() > Self::MAX_COURSE_ID_LEN {
             soroban_sdk::panic_with_error!(env, Error::InvalidCourseInput);
@@ -1493,7 +1493,7 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
         }
 
-        // #705 â€” Precision was validated and cached when the token was
+        // #705 — Precision was validated and cached when the token was
         // approved, so registration never calls out to the token contract.
         let token_decimals: u32 = env
             .storage()
@@ -1533,7 +1533,7 @@ impl HamplardContract {
 
         // A price of exactly 0 is a valid free course. Any non-zero price
         // must be denominated in stroops at the token's expected 7-decimal
-        // precision â€” reject values so small or so large that they signal
+        // precision — reject values so small or so large that they signal
         // the price was entered in the wrong unit.
         if price != 0
             && (price < Self::MIN_COURSE_PRICE_STROOPS || price > Self::MAX_COURSE_PRICE_STROOPS)
@@ -1605,7 +1605,7 @@ impl HamplardContract {
 
         let fee = if platform_fee_pct == 0 {
             // Snapshot of the live token rate, rounded up to whole percent.
-            // Informational only â€” with no override, enrollment always
+            // Informational only — with no override, enrollment always
             // follows the live FeeConfig(token) / DefaultFee.
             token_fee_bps.div_ceil(100)
         } else {
@@ -1722,8 +1722,8 @@ impl HamplardContract {
     /// Admin or approved approver approves a Pending course, making it Active and enrollable.
     ///
     /// # Arguments
-    /// - `caller`    â€” must be admin or an approved approver
-    /// - `course_id` â€” the course to approve
+    /// - `caller`    — must be admin or an approved approver
+    /// - `course_id` — the course to approve
     pub fn approve_course(env: Env, caller: Address, course_id: String) {
         caller.require_auth();
         Self::require_admin_or_approver(&env, &caller, "approve_course");
@@ -1738,7 +1738,7 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::CourseNotPending);
         }
 
-        // #380 â€” Reject approval if the course's token is no longer (or never
+        // #380 — Reject approval if the course's token is no longer (or never
         // was) on the whitelist.  Without this guard a course could become
         // Active while its token is unapproved, making every subsequent
         // enrollment fail with "course token is not approved".
@@ -1801,7 +1801,7 @@ impl HamplardContract {
                 let prior_approver: Option<Address> = env.storage().persistent().get(&approval_key);
                 match prior_approver {
                     None => {
-                        // Record first approval and return â€” need a second admin.
+                        // Record first approval and return — need a second admin.
                         // Use persistent storage so the pending approval survives instance TTL bumps.
                         env.storage().persistent().set(&approval_key, &caller);
                         env.storage().persistent().extend_ttl(
@@ -1815,7 +1815,7 @@ impl HamplardContract {
                         soroban_sdk::panic_with_error!(&env, Error::HighValueApprovalConflict);
                     }
                     Some(_) => {
-                        // Different admin â€” proceed and clear the approval key.
+                        // Different admin — proceed and clear the approval key.
                         env.storage().persistent().remove(&approval_key);
                     }
                 }
@@ -1854,9 +1854,9 @@ impl HamplardContract {
     /// Admin or approved approver rejects a Pending course, transitioning it to Rejected status.
     ///
     /// # Arguments
-    /// - `caller`    â€” must be admin or an approved approver
-    /// - `course_id` â€” the course to reject
-    /// - `reason`    â€” rejection reason (e.g., "CONTENT_POLICY_VIOLATION", "DUPLICATE_COURSE")
+    /// - `caller`    — must be admin or an approved approver
+    /// - `course_id` — the course to reject
+    /// - `reason`    — rejection reason (e.g., "CONTENT_POLICY_VIOLATION", "DUPLICATE_COURSE")
     /// Sets the price threshold above which a course requires two different admins
     /// to approve (co-signature). Issue #167.
     pub fn set_high_value_course_threshold(env: Env, admin: Address, threshold: i128) {
@@ -1909,7 +1909,7 @@ impl HamplardContract {
             .persistent()
             .remove(&DataKey2::HighValueCourseApproval(course_id.clone()));
 
-        // #376 â€” Decrement the total course count so a rejected course does
+        // #376 — Decrement the total course count so a rejected course does
         // not permanently occupy a slot against MaxCoursesPerInstructor.
         let count_key = DataKey2::InstructorCourseCountPersistent(course.instructor.clone());
         let count = Self::read_instructor_course_count(&env, &course.instructor);
@@ -1957,8 +1957,8 @@ impl HamplardContract {
     /// existing backend record and simply re-enters the approval queue.
     ///
     /// # Arguments
-    /// - `instructor` â€” must be the course owner and must sign
-    /// - `course_id`  â€” the previously-rejected course to resubmit
+    /// - `instructor` — must be the course owner and must sign
+    /// - `course_id`  — the previously-rejected course to resubmit
     pub fn resubmit_course(env: Env, instructor: Address, course_id: String) {
         instructor.require_auth();
         env.storage()
@@ -2034,7 +2034,7 @@ impl HamplardContract {
     }
 
     /// Instructor, admin, or moderator pauses a course.
-    /// Existing enrollments are unaffected â€” students can still access content.
+    /// Existing enrollments are unaffected — students can still access content.
     /// New enrollments are blocked until the course is unpaused.
     pub fn pause_course(env: Env, caller: Address, course_id: String) {
         caller.require_auth();
@@ -2157,10 +2157,10 @@ impl HamplardContract {
     /// The course is neither archived nor re-registered.
     ///
     /// # Arguments
-    /// - `instructor`     â€” current course instructor (must sign)
-    /// - `admin`          â€” platform admin (must sign; co-approval)
-    /// - `course_id`      â€” the course to transfer
-    /// - `new_instructor` â€” address that will become the course instructor
+    /// - `instructor`     — current course instructor (must sign)
+    /// - `admin`          — platform admin (must sign; co-approval)
+    /// - `course_id`      — the course to transfer
+    /// - `new_instructor` — address that will become the course instructor
     pub fn transfer_course(
         env: Env,
         instructor: Address,
@@ -2316,14 +2316,14 @@ impl HamplardContract {
     }
 
     /// Admin archives a course permanently and optionally issues refunds.
-    /// This is the primary refund mechanism in Hamplard â€” only admins can initiate refunds.
+    /// This is the primary refund mechanism in Hamplard — only admins can initiate refunds.
     ///
     /// **Refund Behavior:**
     /// - If `students_to_refund` is provided, the contract refunds each listed student
     ///   their full enrollment amount (both platform fee and instructor share)
     /// - Only incomplete enrollments are refunded (where `completed == false`)
     /// - Refunds are proportionally sourced from the platform treasury and instructor account
-    /// - There is no time window restriction â€” refunds can be issued at any point
+    /// - There is no time window restriction — refunds can be issued at any point
     ///   so long as the course is paused before archiving
     ///
     /// **Multi-admin Authorization:**
@@ -2335,10 +2335,10 @@ impl HamplardContract {
     /// to prevent accidental archive of active courses. Pause first, then archive.
     ///
     /// # Arguments
-    /// - `admin1`              â€” primary admin address (must sign)
-    /// - `admin2`              â€” secondary admin address (must sign)
-    /// - `course_id`           â€” the course to archive
-    /// - `students_to_refund`  â€” optional list of student addresses to refund
+    /// - `admin1`              — primary admin address (must sign)
+    /// - `admin2`              — secondary admin address (must sign)
+    /// - `course_id`           — the course to archive
+    /// - `students_to_refund`  — optional list of student addresses to refund
     pub fn archive_course(
         env: Env,
         admin1: Address,
@@ -2462,7 +2462,7 @@ impl HamplardContract {
             return;
         }
 
-        // #376 â€” Capture the status before we overwrite it; we need to know
+        // #376 — Capture the status before we overwrite it; we need to know
         // whether to also release the pending slot.
         let pre_archive_status = course.status.clone();
 
@@ -2481,7 +2481,7 @@ impl HamplardContract {
             .persistent()
             .remove(&DataKey::Course(course_id.clone()));
 
-        // #376 â€” Decrement the total course count so an archived course does
+        // #376 — Decrement the total course count so an archived course does
         // not permanently occupy a slot against MaxCoursesPerInstructor.
         let count_key = DataKey2::InstructorCourseCountPersistent(course.instructor.clone());
         let count = Self::read_instructor_course_count(&env, &course.instructor);
@@ -2512,7 +2512,7 @@ impl HamplardContract {
                 Self::PERSISTENT_TTL_EXTEND_TO,
             );
         }
-        // #697 â€” Remove per-course storage entries that are no longer needed
+        // #697 — Remove per-course storage entries that are no longer needed
         // once a course is archived to avoid persistent rent leakage.
         env.storage()
             .persistent()
@@ -2546,8 +2546,8 @@ impl HamplardContract {
     /// there is no pending treasury update to cancel.
     ///
     /// # Arguments
-    /// - `admin1` â€” first admin (must sign)
-    /// - `admin2` â€” second admin (must sign)
+    /// - `admin1` — first admin (must sign)
+    /// - `admin2` — second admin (must sign)
     pub fn cancel_treasury_update(env: Env, admin1: Address, admin2: Address) {
         admin1.require_auth();
         admin2.require_auth();
@@ -2638,7 +2638,7 @@ impl HamplardContract {
         if let Some(mode) = new_capacity_mode {
             course.capacity_mode = mode;
             modified = true;
-            // #702 â€” switching mode redefines which counter max_capacity caps.
+            // #702 — switching mode redefines which counter max_capacity caps.
             // Validate against the existing cap when no new cap is supplied.
             if new_max_capacity.is_none() {
                 if let Some(cap) = course.max_capacity {
@@ -2756,9 +2756,9 @@ impl HamplardContract {
     /// as completed. Set to `None` to remove the expiry.
     ///
     /// # Arguments
-    /// - `caller`         â€” must be the course instructor or admin
-    /// - `course_id`      â€” the course to update
-    /// - `expiry_ledgers` â€” optional expiry duration in ledger sequences
+    /// - `caller`         — must be the course instructor or admin
+    /// - `course_id`      — the course to update
+    /// - `expiry_ledgers` — optional expiry duration in ledger sequences
     pub fn set_enrollment_expiry(
         env: Env,
         caller: Address,
@@ -2807,9 +2807,9 @@ impl HamplardContract {
     /// Passing `None` clears the expiry (#698).
     ///
     /// # Arguments
-    /// - `caller`              â€” must be the course instructor or admin
-    /// - `course_id`           â€” the course to update
-    /// - `expires_at_ledger`   â€” optional ledger sequence when course expires (no further enrollments)
+    /// - `caller`              — must be the course instructor or admin
+    /// - `course_id`           — the course to update
+    /// - `expires_at_ledger`   — optional ledger sequence when course expires (no further enrollments)
     pub fn set_course_expiry(
         env: Env,
         caller: Address,
@@ -2836,7 +2836,7 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
         }
 
-        // #698 â€” An expiry at or before "now", or one that closes enrollment
+        // #698 — An expiry at or before "now", or one that closes enrollment
         // before it even opens, silently makes the course unenrollable.
         if let Some(expiry) = expires_at_ledger {
             if expiry <= env.ledger().sequence() {
@@ -2860,17 +2860,17 @@ impl HamplardContract {
     }
 
     /// Instructor or admin configures the list of prerequisite course IDs
-    /// that a student must have completed â€” with an issued, non-revoked
-    /// certificate â€” before they may enroll in this course.
+    /// that a student must have completed — with an issued, non-revoked
+    /// certificate — before they may enroll in this course.
     ///
     /// Pass an empty list to remove all prerequisites. The list is bounded to
     /// `MAX_PREREQUISITE_COURSES`, de-duplicated, restricted to Active courses,
     /// and may not form a direct cycle with another course (#699).
     ///
     /// # Arguments
-    /// - `caller`                  â€” must be the course instructor or admin
-    /// - `course_id`               â€” the course to update
-    /// - `prerequisite_course_ids` â€” course IDs that must be completed first
+    /// - `caller`                  — must be the course instructor or admin
+    /// - `course_id`               — the course to update
+    /// - `prerequisite_course_ids` — course IDs that must be completed first
     pub fn set_prerequisite_courses(
         env: Env,
         caller: Address,
@@ -2902,7 +2902,7 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
         }
 
-        // #699 â€” Bound the list because it is walked on every enrollment.
+        // #699 — Bound the list because it is walked on every enrollment.
         if prerequisite_course_ids.len() > Self::MAX_PREREQUISITE_COURSES {
             soroban_sdk::panic_with_error!(&env, Error::InvalidPrerequisite);
         }
@@ -2957,13 +2957,13 @@ impl HamplardContract {
     /// Update the content hash commitment for a course.
     ///
     /// Only the course instructor or the platform admin may call this.
-    /// The course must not be Archived â€” content updates on a retired course
+    /// The course must not be Archived — content updates on a retired course
     /// have no practical effect and are rejected to avoid misleading auditors.
     ///
     /// # Arguments
-    /// - `caller`       â€” instructor or admin address (must sign)
-    /// - `course_id`    â€” the course whose hash is being updated
-    /// - `content_hash` â€” new 32-byte hash of the off-chain course content
+    /// - `caller`       — instructor or admin address (must sign)
+    /// - `course_id`    — the course whose hash is being updated
+    /// - `content_hash` — new 32-byte hash of the off-chain course content
     pub fn update_content_hash(
         env: Env,
         caller: Address,
@@ -3016,9 +3016,9 @@ impl HamplardContract {
     /// The course must not be Archived.
     ///
     /// # Arguments
-    /// - `caller`       â€” instructor or admin address (must sign)
-    /// - `course_id`    â€” the course whose certificate limit is being set
-    /// - `max_certs`    â€” optional maximum number of certificates. Pass None to remove the limit
+    /// - `caller`       — instructor or admin address (must sign)
+    /// - `course_id`    — the course whose certificate limit is being set
+    /// - `max_certs`    — optional maximum number of certificates. Pass None to remove the limit
     pub fn set_max_certificates(
         env: Env,
         caller: Address,
@@ -3046,7 +3046,7 @@ impl HamplardContract {
         }
 
         // Validate: if setting a limit, it must be at least as high as the current
-        // live (net-active) certificate count â€” issued minus already-revoked.
+        // live (net-active) certificate count — issued minus already-revoked.
         if let Some(limit) = max_certs {
             let live_certs = course
                 .certificates_issued
@@ -3088,10 +3088,10 @@ impl HamplardContract {
     /// proposal.
     ///
     /// # Arguments
-    /// - `caller`                    â€” course instructor or admin (must sign)
-    /// - `course_id`                 â€” the course to configure
-    /// - `co_instructor_addresses`   â€” co-instructor addresses to invite
-    /// - `co_instructor_shares_bps`  â€” matching revenue shares in basis points
+    /// - `caller`                    — course instructor or admin (must sign)
+    /// - `course_id`                 — the course to configure
+    /// - `co_instructor_addresses`   — co-instructor addresses to invite
+    /// - `co_instructor_shares_bps`  — matching revenue shares in basis points
     pub fn set_co_instructors(
         env: Env,
         caller: Address,
@@ -3184,7 +3184,7 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::CoInstructorSharesExceedTotal);
         }
 
-        // Clear the live co-instructor list â€” new assignments are not active
+        // Clear the live co-instructor list — new assignments are not active
         // until each address calls accept_co_instructor().
         course.co_instructors = Vec::new(&env);
         course.last_updated_ledger = env.ledger().sequence();
@@ -3248,8 +3248,8 @@ impl HamplardContract {
     /// never trapped with unreachable funds.
     ///
     /// # Arguments
-    /// - `co_instructor` â€” the invited address (must sign)
-    /// - `course_id`     â€” the course the invitation is for
+    /// - `co_instructor` — the invited address (must sign)
+    /// - `course_id`     — the course the invitation is for
     ///
     /// # Panics
     /// - If there is no pending invitation for `(course_id, co_instructor)`.
@@ -3341,25 +3341,25 @@ impl HamplardContract {
     /// Student enrolls in a course and pays the fee.
     ///
     /// The payment is split automatically:
-    ///   - Platform fee  â†’ treasury address
-    ///   - Instructor fee â†’ credited to instructor earnings (withdraw via withdraw_earnings)
+    ///   - Platform fee  → treasury address
+    ///   - Instructor fee → credited to instructor earnings (withdraw via withdraw_earnings)
     ///
     /// A student cannot enroll in the same course twice.
     ///
     /// # Arguments
-    /// - `student`   â€” student's Stellar address (must sign)
-    /// - `course_id` â€” the course to enroll in
+    /// - `student`   — student's Stellar address (must sign)
+    /// - `course_id` — the course to enroll in
     pub fn enroll(env: Env, student: Address, course_id: String, max_price: i128) -> bool {
         student.require_auth();
         Self::enroll_internal(&env, &student, &course_id, max_price)
     }
 
     /// Enroll a student in multiple courses atomically.
-    /// The entire batch succeeds or the entire batch fails â€” no partial state.
+    /// The entire batch succeeds or the entire batch fails — no partial state.
     ///
     /// # Arguments
-    /// - `student`    â€” student's Stellar address (must sign)
-    /// - `course_ids` â€” list of course IDs to enroll in
+    /// - `student`    — student's Stellar address (must sign)
+    /// - `course_ids` — list of course IDs to enroll in
     ///
     /// # Returns
     /// The exact total amount paid across all enrollments in the batch.
@@ -3405,11 +3405,11 @@ impl HamplardContract {
             let course = Self::get_course_internal(&env, &course_id)
                 .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
             Self::validate_enrollment(&env, &student, &course_id, &course);
-            // #361 â€” price guard for every course before any payment moves.
+            // #361 — price guard for every course before any payment moves.
             Self::assert_price_within_limit(&env, course.price, max_price);
         }
 
-        // All validations passed â€” enroll atomically. Use the same internal
+        // All validations passed — enroll atomically. Use the same internal
         // enrollment path as single enroll so risk flags, circuit breaker,
         // and student enrollment counts stay consistent. (#704)
         let mut total_paid = 0i128;
@@ -3434,7 +3434,7 @@ impl HamplardContract {
     }
 
 
-    /// #706 â€” Callers read the `Course` once and pass it in so validation does
+    /// #706 — Callers read the `Course` once and pass it in so validation does
     /// not load the same record again.
     fn validate_enrollment(env: &Env, student: &Address, course_id: &String, course: &Course) {
         Self::validate_enrollment_for(env, student, course_id, course, true);
@@ -3445,7 +3445,7 @@ impl HamplardContract {
     /// `enroll()` and `re_enroll()` both run it, so the two paid entry points
     /// can never drift apart again: every guard added here is enforced by both.
     ///
-    /// `require_not_enrolled` is the only genuine difference between them â€” a
+    /// `require_not_enrolled` is the only genuine difference between them — a
     /// first enrollment must not find an existing record, while a re-enrollment
     /// requires one and therefore skips that single check.
     fn validate_enrollment_for(
@@ -3465,7 +3465,7 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::PlatformPaused);
         }
 
-        // #706 â€” `course` is supplied by the caller; do not read it again.
+        // #706 — `course` is supplied by the caller; do not read it again.
 
         if Self::is_student_blocked_internal(env, student) {
             Self::emit_enrollment_failed(env, student, course_id, "STUDENT_BLOCKED");
@@ -3578,7 +3578,7 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
         }
 
-        // #705 â€” Token precision is validated once by add_approved_token and
+        // #705 — Token precision is validated once by add_approved_token and
         // cached at approval time. Only whitelisted tokens reach this point,
         // so enrollment no longer performs a cross-contract decimals() call.
 
@@ -3645,7 +3645,7 @@ impl HamplardContract {
         let mut course = Self::get_course_internal(env, course_id)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
-        // #361 â€” Guard against a price change between the price the student
+        // #361 — Guard against a price change between the price the student
         // approved and execution: revert before any payment is attempted when
         // the current price exceeds the student's stated maximum.
         Self::assert_price_within_limit(env, course.price, max_price);
@@ -3653,7 +3653,7 @@ impl HamplardContract {
         let token_client = token::Client::new(env, &course.token);
 
         // Atomicity guarantee: Soroban executes a single contract invocation
-        // (and everything it calls) as one atomic unit â€” no other
+        // (and everything it calls) as one atomic unit — no other
         // transaction can observe or mutate this course's state between the
         // status check in validate_enrollment() above and the token
         // transfer below. This re-check exists anyway, immediately before
@@ -3695,7 +3695,7 @@ impl HamplardContract {
         };
         let treasury = Self::effective_treasury(env);
 
-        // Transfer succeeded â€” reset the circuit-breaker failure counter.
+        // Transfer succeeded — reset the circuit-breaker failure counter.
         // Also check whether the pre-incremented count crossed the threshold:
         // if CIRCUIT_BREAKER_THRESHOLD consecutive calls all failed before this
         // success, the course will have been paused by a prior invocation, so
@@ -3708,7 +3708,7 @@ impl HamplardContract {
         // check whether we should auto-pause. In practice the course would already
         // be Paused from the last failing invocation reaching the threshold, but
         // we guard here for completeness. The real auto-pause path fires in the
-        // failure branch below â€” reached only when the transfer above panics and
+        // failure branch below — reached only when the transfer above panics and
         // Soroban reverts this transaction, leaving the incremented counter in
         // storage. On the *next* call, new_failure_count will equal the threshold
         // and we auto-pause before even attempting a transfer.
@@ -3776,7 +3776,7 @@ impl HamplardContract {
         Self::persist_course(&env, &course_id, &course);
         Self::write_course_stats(&env, &course_id, &stats);
 
-        // Platform-wide counter â€” written once (#641).
+        // Platform-wide counter — written once (#641).
         let total_active = Self::read_total_active_enrollments(env);
         Self::write_total_active_enrollments(
             env,
@@ -3835,7 +3835,7 @@ impl HamplardContract {
         let mut course = Self::get_course_internal(env, course_id)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
-        // #361 â€” See enroll_internal().
+        // #361 — See enroll_internal().
         Self::assert_price_within_limit(env, course.price, max_price);
 
         let token_client = token::Client::new(env, &course.token);
@@ -3885,7 +3885,7 @@ impl HamplardContract {
 
         // Transfer full price from student to contract, then distribute platform fee.
         //
-        // #178 â€” Circuit breaker: if the token transfer panics (e.g. broken token
+        // #178 — Circuit breaker: if the token transfer panics (e.g. broken token
         // contract, zero balance on the contract side, or a token-level pause),
         // the Soroban runtime will revert the entire transaction so we never reach
         // the failure-counter increment. Instead we track the number of *successful*
@@ -3928,7 +3928,7 @@ impl HamplardContract {
                 soroban_sdk::panic_with_error!(&env, Error::TransferAmountMismatch);
             }
 
-            // #368 â€” Accumulate the platform fee in-contract instead of
+            // #368 — Accumulate the platform fee in-contract instead of
             // pushing it to the treasury on every enrollment.  The fee is
             // swept to the treasury in a single call to sweep_platform_fees().
             if platform_amount > 0 {
@@ -3950,7 +3950,7 @@ impl HamplardContract {
                 );
             }
 
-            // Credit instructor earnings â€” pull-based withdrawal model.
+            // Credit instructor earnings — pull-based withdrawal model.
             // Co-instructors receive their configured share first; the lead
             // instructor receives the remainder.
             if instructor_amount > 0 {
@@ -4096,8 +4096,8 @@ impl HamplardContract {
     ///
     /// Unlike `enroll()`, this is allowed even though an `Enrollment` record
     /// already exists for this (student, course_id) pair when that record is
-    /// completed or has expired. The prior record â€” including evidence hash
-    /// and certificate linkage for completed attempts â€” is archived to
+    /// completed or has expired. The prior record — including evidence hash
+    /// and certificate linkage for completed attempts — is archived to
     /// `EnrollmentHistory` before a fresh `Enrollment` is created, so nothing
     /// about the original attempt or any certificate already issued for it
     /// is overwritten. The student is charged again, exactly as for a
@@ -4107,21 +4107,21 @@ impl HamplardContract {
     /// re-enrolling.
     ///
     /// # Arguments
-    /// - `student`   â€” student's Stellar address (must sign)
-    /// - `course_id` â€” the course to re-enroll in
+    /// - `student`   — student's Stellar address (must sign)
+    /// - `course_id` — the course to re-enroll in
     pub fn re_enroll(env: Env, student: Address, course_id: String, max_price: i128) -> bool {
         student.require_auth();
 
         let course = Self::get_course_internal(&env, &course_id)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
-        // #361 â€” Guard against a price change between the price the student
+        // #361 — Guard against a price change between the price the student
         // approved and execution: revert before any payment is attempted when
         // the current price exceeds the student's stated maximum.
         Self::assert_price_within_limit(&env, course.price, max_price);
 
         // A re-enrollment is a paid enrollment and must clear exactly the same
-        // guards as a first one â€” paused platform, blocked student, frozen
+        // guards as a first one — paused platform, blocked student, frozen
         // instructor, admin/contract/self-enrollment, course status/schedule,
         // token allowlist, prerequisites, capacity (capacity_mode aware) and
         // the platform-wide cap. The only skipped guard is "already enrolled",
@@ -4157,7 +4157,7 @@ impl HamplardContract {
         let previous_was_completed = previous_enrollment.completed;
         let previous_was_paid = previous_enrollment.amount_paid > 0;
 
-        // Archive the prior enrollment â€” completed or expired â€” before it is
+        // Archive the prior enrollment — completed or expired — before it is
         // overwritten. Completed attempts keep their evidence hash and
         // certificate_id linkage; expired attempts remain incomplete.
         let history_key = DataKey::EnrollmentHistory(student.clone(), course_id.clone());
@@ -4504,10 +4504,10 @@ impl HamplardContract {
     /// has finished all lessons and passed all assignments.
     ///
     /// # Arguments
-    /// - `admin`         â€” must match stored admin
-    /// - `student`       â€” the student's address
-    /// - `course_id`     â€” the course completed
-    /// - `evidence_hash` â€” fixed 32-byte proof of completion; when `None`, the
+    /// - `admin`         — must match stored admin
+    /// - `student`       — the student's address
+    /// - `course_id`     — the course completed
+    /// - `evidence_hash` — fixed 32-byte proof of completion; when `None`, the
     ///   student must co-sign instead
     pub fn mark_completed(
         env: Env,
@@ -4575,7 +4575,7 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError);
         }
 
-        // Check enrollment expiry â€” expired enrollments cannot be completed
+        // Check enrollment expiry — expired enrollments cannot be completed
         if Self::is_enrollment_expired(&env, &course, &enrollment) {
             soroban_sdk::panic_with_error!(&env, Error::EnrollmentExpiryError);
         }
@@ -4717,21 +4717,21 @@ impl HamplardContract {
     /// unique (e.g. generated by the backend as UUID or hash).
     ///
     /// The enrollment is looked up by the explicit `(student, course_id)`
-    /// pair â€” the same key it is stored under â€” so the certificate's
+    /// pair — the same key it is stored under — so the certificate's
     /// course_id is always the course the student actually enrolled in and
     /// completed. `enrollment_reference` is a free-form backend identifier
     /// (e.g. a UUID) stored on the certificate for off-chain reconciliation;
     /// it is never parsed.
     ///
     /// # Arguments
-    /// - `admin`                â€” must match stored admin
-    /// - `student`              â€” the student receiving the certificate
-    /// - `course_id`            â€” the course the student completed
-    /// - `certificate_id`       â€” unique certificate identifier
-    /// - `course_title`         â€” short title stored on-chain for verifiability
-    /// - `enrollment_reference` â€” free-form backend enrollment ID (e.g. UUID)
-    /// - `expires_at_ledger`       â€” optional expiry ledger
-    /// - `instructor_attestation`  â€” optional 64-byte blob supplied by the
+    /// - `admin`                — must match stored admin
+    /// - `student`              — the student receiving the certificate
+    /// - `course_id`            — the course the student completed
+    /// - `certificate_id`       — unique certificate identifier
+    /// - `course_title`         — short title stored on-chain for verifiability
+    /// - `enrollment_reference` — free-form backend enrollment ID (e.g. UUID)
+    /// - `expires_at_ledger`       — optional expiry ledger
+    /// - `instructor_attestation`  — optional 64-byte blob supplied by the
     ///   instructor as an off-chain attestation.  **Not verified on-chain**;
     ///   see `Certificate.instructor_attestation` for the full limitation note.
     pub fn issue_certificate(
@@ -4780,7 +4780,7 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
 
-        // Student must have completed the course â€” enrollment is looked up
+        // Student must have completed the course — enrollment is looked up
         // from the authoritative enrollment record for (student, course_id).
         let mut enrollment = Self::get_enrollment_internal(&env, &student, &course_id);
         if enrollment.course_id != course_id {
@@ -4827,7 +4827,7 @@ impl HamplardContract {
         let mut course = Self::get_course_internal(&env, &course_id)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
-        // Archived courses are immutable â€” reject before any write so the
+        // Archived courses are immutable — reject before any write so the
         // archived record is never promoted back to active storage.
         if course.status == CourseStatus::Archived {
             soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
@@ -5005,7 +5005,7 @@ impl HamplardContract {
     }
 
     /// Admin revokes a certificate (e.g. issued in error or academic dishonesty).
-    /// Revocation is not immediate â€” it enters a pending state during which the
+    /// Revocation is not immediate — it enters a pending state during which the
     /// certificate holder may dispute the revocation via `challenge_revocation()`.
     /// An unresolved dispute requires an admin decision; an unchallenged
     /// revocation becomes permanent when the configured challenge period expires.
@@ -5015,7 +5015,7 @@ impl HamplardContract {
     /// all persisted so the revocation is fully auditable after the fact.
     ///
     /// Revocation does **not** clear `Enrollment.certificate_issued` or
-    /// `Enrollment.certificate_id` â€” that enrollment record permanently
+    /// `Enrollment.certificate_id` — that enrollment record permanently
     /// carries the fact that a certificate was issued for it.
     ///
     /// When the reason is `ISSUED_IN_ERROR` (e.g. wrong title, wrong expiry),
@@ -5027,9 +5027,9 @@ impl HamplardContract {
     /// block reissuance against the same enrollment.
     ///
     /// # Arguments
-    /// - `admin`          â€” must match stored admin
-    /// - `certificate_id` â€” the certificate to revoke
-    /// - `reason`         â€” short reason code (e.g. "ACADEMIC_DISHONESTY", "ISSUED_IN_ERROR")
+    /// - `admin`          — must match stored admin
+    /// - `certificate_id` — the certificate to revoke
+    /// - `reason`         — short reason code (e.g. "ACADEMIC_DISHONESTY", "ISSUED_IN_ERROR")
     ///   must be non-empty and at most `MAX_REVOCATION_REASON_LEN` (64) bytes
     ///
     /// # Panics
@@ -5048,8 +5048,8 @@ impl HamplardContract {
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
         // The certificate must exist and must not already be revoked (either
-        // pending or permanent). This check is kept here â€” rather than only in
-        // the shared helper â€” so a duplicate single revocation still fails
+        // pending or permanent). This check is kept here — rather than only in
+        // the shared helper — so a duplicate single revocation still fails
         // loudly instead of silently succeeding.
         let cert = env
             .storage()
@@ -5066,8 +5066,8 @@ impl HamplardContract {
     /// Admin revokes a page of certificates issued for a single course.
     ///
     /// Used when a course as a whole is found to be fraudulent or its content
-    /// invalid: instead of calling `revoke_certificate()` once per graduate â€”
-    /// operationally infeasible for courses with hundreds of students â€” the
+    /// invalid: instead of calling `revoke_certificate()` once per graduate —
+    /// operationally infeasible for courses with hundreds of students — the
     /// admin revokes the entire cohort at once.
     ///
     /// Each certificate receives exactly the same pending-revocation semantics
@@ -5078,10 +5078,10 @@ impl HamplardContract {
     /// until it reaches the indexed certificate count.
     ///
     /// # Arguments
-    /// - `admin`     â€” must match stored admin
-    /// - `course_id` â€” the course whose certificates should be revoked
-    /// - `offset`    â€” zero-based index of the first certificate to process
-    /// - `limit`     â€” requested page size; must be positive and is clamped
+    /// - `admin`     — must match stored admin
+    /// - `course_id` — the course whose certificates should be revoked
+    /// - `offset`    — zero-based index of the first certificate to process
+    /// - `limit`     — requested page size; must be positive and is clamped
     ///
     /// # Returns
     /// A tuple of the number newly marked for revocation and the next offset.
@@ -5150,8 +5150,8 @@ impl HamplardContract {
     /// Returns `true` when the certificate was newly flagged as revoked and
     /// `false` when it was already revoked (pending or permanent). Both
     /// `revoke_certificate` and `bulk_revoke_course_certificates` route
-    /// through here so a certificate ends up in an identical state â€” same
-    /// metadata, same event, same challenge-period rules â€” regardless of which
+    /// through here so a certificate ends up in an identical state — same
+    /// metadata, same event, same challenge-period rules — regardless of which
     /// path revoked it.
     fn apply_revocation(
         env: &Env,
@@ -5244,8 +5244,8 @@ impl HamplardContract {
     /// certificate cannot be verified until an admin resolves the challenge.
     ///
     /// # Arguments
-    /// - `student`        â€” must be the certificate holder
-    /// - `certificate_id` â€” the certificate to challenge
+    /// - `student`        — must be the certificate holder
+    /// - `certificate_id` — the certificate to challenge
     pub fn challenge_revocation(env: Env, student: Address, certificate_id: String) {
         student.require_auth();
 
@@ -5422,10 +5422,10 @@ impl HamplardContract {
     /// Emergency sweep of contract-held tokens to a destination address.
     ///
     /// # Arguments
-    /// - `admin`       â€” admin address (must sign and be the registered admin)
-    /// - `token`       â€” token contract address to withdraw
-    /// - `amount`      â€” amount to withdraw in stroops; must be > 0
-    /// - `destination` â€” recipient address
+    /// - `admin`       — admin address (must sign and be the registered admin)
+    /// - `token`       — token contract address to withdraw
+    /// - `amount`      — amount to withdraw in stroops; must be > 0
+    /// - `destination` — recipient address
     ///
     /// Rejects `amount <= 0` with a clear message before attempting the
     /// token transfer, consistent with `withdraw_earnings()`. (#236)
@@ -5437,7 +5437,7 @@ impl HamplardContract {
         amount: i128,
         destination: Address,
     ) {
-        // #236 â€” Reject zero or negative amounts before any token interaction.
+        // #236 — Reject zero or negative amounts before any token interaction.
         // A zero-amount call would either be silently accepted by the token
         // contract (emitting a misleading tokens_withdrawn event) or panic
         // with an opaque error from the token contract rather than a clear
@@ -5534,7 +5534,7 @@ impl HamplardContract {
             }
         }
 
-        // #176 â€” Enforce minimum cooldown between consecutive transfer_admin() calls.
+        // #176 — Enforce minimum cooldown between consecutive transfer_admin() calls.
         // After a key compromise, rapid re-rotation confuses incident response
         // and makes recovery harder. The cooldown gives defenders a predictable
         // window to react before another rotation can be proposed.
@@ -5564,7 +5564,7 @@ impl HamplardContract {
         env.storage()
             .instance()
             .set(&DataKey::PendingSecondaryAdmin, &new_secondary_admin);
-        // #427 â€” the proposal must be accepted within a bounded window.
+        // #427 — the proposal must be accepted within a bounded window.
         env.storage().instance().set(
             &DataKey2::PendingAdminExpiresAt,
             &(current_ledger
@@ -5606,7 +5606,7 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
         }
 
-        // #427 â€” a stale proposal (e.g. to keys compromised later) must not be
+        // #427 — a stale proposal (e.g. to keys compromised later) must not be
         // activatable years after it was made. Expire it and clear the pending
         // state so the current admins can propose a fresh pair.
         if let Some(expires_at) = env
@@ -5811,7 +5811,7 @@ impl HamplardContract {
     }
     /// Apply a matured pending treasury update and emit `treasury_activated`.
     ///
-    /// This function is **permissionless** â€” any caller may invoke it once
+    /// This function is **permissionless** — any caller may invoke it once
     /// the `effective_ledger` of the pending update has been reached.  It
     /// exists so that:
     ///
@@ -5850,7 +5850,7 @@ impl HamplardContract {
             &Self::risk_fee_config(&env),
         );
 
-        // #175 â€” Reject a same-value update before writing or emitting an event.
+        // #175 — Reject a same-value update before writing or emitting an event.
         let current_fee: u32 = env
             .storage()
             .instance()
@@ -5896,7 +5896,7 @@ impl HamplardContract {
             return;
         }
 
-        // #705 â€” Reject unsupported precision with a dedicated error before
+        // #705 — Reject unsupported precision with a dedicated error before
         // the token enters the whitelist. CourseNotAvailable is reserved for
         // courses that cannot be enrolled in.
         let token_decimals = token::Client::new(&env, &token).decimals();
@@ -5966,7 +5966,7 @@ impl HamplardContract {
 
     /// Returns `true` if the given token address is on the enrollment whitelist.
     ///
-    /// No authentication required â€” instructors call this before registering a
+    /// No authentication required — instructors call this before registering a
     /// course to confirm their chosen token is accepted by the platform.
     pub fn is_token_approved(env: Env, token: Address) -> bool {
         env.storage().instance().has(&DataKey::ApprovedToken(token))
@@ -6008,7 +6008,7 @@ impl HamplardContract {
         env.storage()
             .instance()
             .remove(&DataKey2::BtcEthToken(token.clone()));
-        // #705 â€” Drop the cached precision alongside the approval flag.
+        // #705 — Drop the cached precision alongside the approval flag.
         env.storage()
             .instance()
             .remove(&DataKey2::ApprovedTokenDecimals(token.clone()));
@@ -6362,7 +6362,7 @@ impl HamplardContract {
             .unwrap_or(50)
     }
 
-    /// Set the admin role expiry ledger sequence 17,280â€“1,000,000 ledgers ahead.
+    /// Set the admin role expiry ledger sequence 17,280–1,000,000 ledgers ahead.
     /// Pass `None` to remove the expiry before it takes effect.
     pub fn set_admin_expiry(env: Env, admin1: Address, admin2: Address, expires_at: Option<u32>) {
         admin1.require_auth();
@@ -6710,7 +6710,7 @@ impl HamplardContract {
     /// is emitted as for a fresh request.
     ///
     /// Requests whose existing record has status `Pending` or `Approved` still
-    /// block a new request with `"refund request already exists"` â€” this
+    /// block a new request with `"refund request already exists"` — this
     /// prevents double refunds regardless of the window.
     ///
     /// Outside the window, a resubmission after rejection fails with
@@ -6774,7 +6774,7 @@ impl HamplardContract {
                 }
             }
         } else {
-            // No existing record â€” apply the normal window guard.
+            // No existing record — apply the normal window guard.
             if elapsed > refund_window {
                 soroban_sdk::panic_with_error!(&env, Error::RefundWindowExpired);
             }
@@ -6852,7 +6852,7 @@ impl HamplardContract {
     ///
     /// When `approved = false` the record is updated to `Rejected` and **no
     /// funds are moved**.  The student may resubmit a new request (resetting
-    /// it to `Pending`) as long as they are still inside the refund window â€”
+    /// it to `Pending`) as long as they are still inside the refund window —
     /// see `request_refund` for the full resubmission policy.
     pub fn process_refund(
         env: Env,
@@ -7232,8 +7232,8 @@ impl HamplardContract {
     /// changes only its `Course.status` and never removes it from the index,
     /// so it always reflects every course the instructor has ever registered.
     ///
-    /// - `offset` â€” zero-based index of the first course to return
-    /// - `limit`  â€” page size, clamped to `MAX_PAGE_SIZE`
+    /// - `offset` — zero-based index of the first course to return
+    /// - `limit`  — page size, clamped to `MAX_PAGE_SIZE`
     ///
     /// Returns an empty page when `offset` is past the instructor's last course.
     pub fn get_courses_by_instructor(
@@ -7265,7 +7265,7 @@ impl HamplardContract {
         page
     }
 
-    /// Get an instructor's on-chain reputation stats â€” total students
+    /// Get an instructor's on-chain reputation stats — total students
     /// enrolled, total completions, and total certificates issued across
     /// all of their courses. Gives students an on-chain signal of an
     /// instructor's track record. A completion rate can be derived off
@@ -7350,17 +7350,17 @@ impl HamplardContract {
     // ----------------------------------------------------------
     //
     // Upgrades are two-step and time-locked:
-    //   1. `propose_upgrade`  â€” both admins sign, recording the new Wasm
+    //   1. `propose_upgrade`  — both admins sign, recording the new Wasm
     //      hash and an `effective_ledger` at least `UpgradeTimelock`
     //      ledgers in the future.
-    //   2. `upgrade_contract` â€” both admins sign again, after
+    //   2. `upgrade_contract` — both admins sign again, after
     //      `effective_ledger` has passed, to actually swap the code.
     // This gives observers a mandatory window to review a pending upgrade
     // (and, if compromised, react) before it can take effect. A pending
     // upgrade can be withdrawn at any time via `cancel_upgrade`.
     //
     // Enrollment, certificate, and all other contract storage is untouched
-    // by an upgrade â€” only the executable Wasm code is replaced, so
+    // by an upgrade — only the executable Wasm code is replaced, so
     // existing data survives across versions.
 
     /// Propose a contract code upgrade. Requires both admin signatures.
@@ -7441,7 +7441,7 @@ impl HamplardContract {
     }
 
     /// Execute a pending upgrade once its time-lock has elapsed. Requires
-    /// both admin signatures. Replaces this contract's executable Wasm â€”
+    /// both admin signatures. Replaces this contract's executable Wasm —
     /// all persistent and instance storage (enrollments, certificates,
     /// courses, admin config, etc.) is preserved across the upgrade.
     pub fn upgrade_contract(env: Env, admin1: Address, admin2: Address) {
@@ -7478,9 +7478,9 @@ impl HamplardContract {
             .update_current_contract_wasm(pending.new_wasm_hash);
     }
 
-    /// Configure the upgrade governance time-lock, bounded to 17,280â€“1,000,000 ledgers.
+    /// Configure the upgrade governance time-lock, bounded to 17,280–1,000,000 ledgers.
     /// Requires both admin signatures. Does not affect an already-pending
-    /// upgrade's `effective_ledger` â€” propose a new upgrade to apply a
+    /// upgrade's `effective_ledger` — propose a new upgrade to apply a
     /// changed time-lock.
     pub fn set_upgrade_timelock(env: Env, admin1: Address, admin2: Address, ledgers: u32) {
         admin1.require_auth();
@@ -7529,7 +7529,7 @@ impl HamplardContract {
     pub fn get_course(env: Env, course_id: String) -> Option<Course> {
         let key = DataKey::Course(course_id.clone());
         // Extend TTL whenever the entry exists, regardless of whether we return
-        // Some or None â€” the has() check is cheap and the extend is a no-op when
+        // Some or None — the has() check is cheap and the extend is a no-op when
         // the entry is absent.
         if env.storage().persistent().has(&key) {
             env.storage().persistent().extend_ttl(
@@ -7759,9 +7759,9 @@ impl HamplardContract {
     /// Check whether a student has completed a course.
     ///
     /// Returns:
-    /// - `None`        â€” student has no enrollment record for this course
-    /// - `Some(false)` â€” enrolled but not yet completed
-    /// - `Some(true)`  â€” enrollment exists and is marked completed
+    /// - `None`        — student has no enrollment record for this course
+    /// - `Some(false)` — enrolled but not yet completed
+    /// - `Some(true)`  — enrollment exists and is marked completed
     pub fn has_completed(env: Env, student: Address, course_id: String) -> Option<bool> {
         if let Some(enrollment) = env
             .storage()
@@ -7771,7 +7771,7 @@ impl HamplardContract {
             if enrollment.completed {
                 return Some(true);
             }
-            // Not yet completed â€” expired and active-but-incomplete both
+            // Not yet completed — expired and active-but-incomplete both
             // report `Some(false)`.
             Some(false)
         } else {
@@ -7900,8 +7900,8 @@ impl HamplardContract {
     /// through larger catalogs with successive `offset` values.
     ///
     /// # Arguments
-    /// - `offset` â€” zero-based index of the first course to return
-    /// - `limit`  â€” requested page size; values above `MAX_PAGE_SIZE` are clamped
+    /// - `offset` — zero-based index of the first course to return
+    /// - `limit`  — requested page size; values above `MAX_PAGE_SIZE` are clamped
     ///
     /// Returns an empty list when `offset` is beyond the end of the catalog.
     pub fn list_courses(env: Env, offset: u32, limit: u32) -> Vec<String> {
@@ -9096,7 +9096,7 @@ impl HamplardContract {
         }
         Self::validate_fee_bps_with_risk(fee_bps, &Self::risk_fee_config(&env));
 
-        // Reject tokens that are not on the approved list â€” a per-token fee
+        // Reject tokens that are not on the approved list — a per-token fee
         // override for an unapproved token would be dead configuration that
         // is easy to mistake for a live one.
         if !env
@@ -9165,7 +9165,7 @@ impl HamplardContract {
         }
     }
 
-    /// Admin sets the arbitration fee configuration for a token â€” the minimum
+    /// Admin sets the arbitration fee configuration for a token — the minimum
     /// fee (in the token's stroops) required to escalate a dispute to
     /// arbitration. Fees are configured per token so tokens with different
     /// decimals and values can each have an appropriate fee.
@@ -9248,7 +9248,7 @@ impl HamplardContract {
             .unwrap_or(false)
     }
 
-    /// Admin sets the risk fee configuration â€” parameters that determine
+    /// Admin sets the risk fee configuration — parameters that determine
     /// surcharges based on payment size, customer history, and currency.
     ///
     /// # Panics
@@ -9348,14 +9348,14 @@ impl HamplardContract {
     /// Calculate a risk score and surcharge for a student's payment in `token`.
     ///
     /// The `is_new_customer` / `is_btc_eth` risk flags are derived from
-    /// on-chain state via `resolve_risk_flags()` â€” the same helper that
-    /// enroll()/re_enroll() use â€” rather than trusted from the caller, so
+    /// on-chain state via `resolve_risk_flags()` — the same helper that
+    /// enroll()/re_enroll() use — rather than trusted from the caller, so
     /// the preview always matches what enrollment actually charges.
     ///
     /// # Arguments
-    /// - `student` â€” the student who would make the payment
-    /// - `token` â€” the payment token address
-    /// - `payment_amount` â€” the payment amount in stroops
+    /// - `student` — the student who would make the payment
+    /// - `token` — the payment token address
+    /// - `payment_amount` — the payment amount in stroops
     ///
     /// Returns a `RiskScore` with score (0-100) and surcharge_bps to add.
     /// Disabled risk pricing yields zero; otherwise the stored or default config applies.
@@ -9373,9 +9373,9 @@ impl HamplardContract {
     /// risk-based surcharges exactly as `deduct_fee()` does at enrollment.
     ///
     /// # Arguments
-    /// - `student` â€” the student who would make the payment
-    /// - `token` â€” the token address (for per-token fee config)
-    /// - `payment_amount` â€” the payment amount in stroops
+    /// - `student` — the student who would make the payment
+    /// - `token` — the token address (for per-token fee config)
+    /// - `payment_amount` — the payment amount in stroops
     ///
     /// Returns a `RiskFeeApplied` struct with the full fee breakdown.
     pub fn get_effective_fee_for_payment(
@@ -9511,13 +9511,13 @@ impl HamplardContract {
     /// risk pricing config is enabled.
     ///
     /// # Arguments
-    /// - `env`        â€” the contract environment
-    /// - `token`      â€” the payment token address
-    /// - `amount`     â€” the total payment amount (in stroops)
-    /// - `course_fee_override_bps` â€” the course's explicit registration-time
+    /// - `env`        — the contract environment
+    /// - `token`      — the payment token address
+    /// - `amount`     — the total payment amount (in stroops)
+    /// - `course_fee_override_bps` — the course's explicit registration-time
     ///   fee override, if any; used as a floor on the live per-token fee
-    /// - `is_new_customer` â€” whether the student has no prior enrollments
-    /// - `is_btc_eth` â€” whether the token is BTC/ETH (higher volatility)
+    /// - `is_new_customer` — whether the student has no prior enrollments
+    /// - `is_btc_eth` — whether the token is BTC/ETH (higher volatility)
     ///
     /// Returns `(net_amount, fee_amount)` where `net_amount + fee_amount == amount`.
     fn deduct_fee(
@@ -9699,8 +9699,8 @@ impl HamplardContract {
 
     /// Admin function to resolve an open arbitration case and disburse the fee.
     ///
-    /// - `for_student = true`  â€” refund the fee to the original caller (student won).
-    /// - `for_student = false` â€” transfer the fee to the course instructor (instructor won).
+    /// - `for_student = true`  — refund the fee to the original caller (student won).
+    /// - `for_student = false` — transfer the fee to the course instructor (instructor won).
     ///
     /// Panics if the case does not exist or is not `Open`.
     pub fn resolve_arbitration(
@@ -9810,8 +9810,8 @@ impl HamplardContract {
     /// `waitlist_ready` event so they can self-enroll.
     ///
     /// # Arguments
-    /// - `student`   â€” student's address (must sign)
-    /// - `course_id` â€” the course to join waitlist for
+    /// - `student`   — student's address (must sign)
+    /// - `course_id` — the course to join waitlist for
     pub fn join_waitlist(env: Env, student: Address, course_id: String) {
         student.require_auth();
 
@@ -9886,8 +9886,8 @@ impl HamplardContract {
     /// Student leaves the waitlist for a course.
     ///
     /// # Arguments
-    /// - `student`   â€” student's address (must sign)
-    /// - `course_id` â€” the course to leave waitlist for
+    /// - `student`   — student's address (must sign)
+    /// - `course_id` — the course to leave waitlist for
     pub fn leave_waitlist(env: Env, student: Address, course_id: String) {
         student.require_auth();
 
@@ -9933,7 +9933,7 @@ impl HamplardContract {
     /// Get the waitlist for a course.
     ///
     /// # Arguments
-    /// - `course_id` â€” the course to get waitlist for
+    /// - `course_id` — the course to get waitlist for
     ///
     /// # Returns
     /// Ordered list of student addresses on the waitlist (first = next to be promoted)
@@ -9973,7 +9973,7 @@ impl HamplardContract {
                     let is_blocked = Self::is_student_blocked_internal(env, &candidate);
 
                     if already_enrolled || is_blocked {
-                        // Stale entry â€” drop it silently.
+                        // Stale entry — drop it silently.
                         continue;
                     }
 
