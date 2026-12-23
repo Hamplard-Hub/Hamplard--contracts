@@ -291,6 +291,7 @@ Initialises the contract atomically at deployment time. The admin must sign.
 
 | Function | Signer | Description |
 |---|---|---|
+| `register_instructor(instructor, profile_hash)` | Instructor | Register/update an instructor profile before publishing; adds the instructor to the indexed registry and emits `instructor_registered` |
 | `register_course(instructor, course_id, price, token, platform_fee_pct, max_capacity, content_hash, categories)` | Instructor | Register a course — starts as Pending |
 | `approve_course(caller, course_id)` | Admin or Approver | Move Pending → Active; high-value courses need two distinct approvals |
 | `reject_course(caller, course_id, reason)` | Admin or Approver | Move Pending → Rejected |
@@ -371,7 +372,8 @@ Initialises the contract atomically at deployment time. The admin must sign.
 | `extend_certificate_ttl(certificate_id)` | `()` — permissionlessly extends a certificate's persistent storage TTL |
 | `get_platform_fee(admin)` | `u32` — current default fee percentage (permissionless; `admin` is retained for client compatibility and ignored) |
 | `get_approved_tokens(admin)` | `Vec<Address>` — current approved-token list (permissionless; `admin` is retained for client compatibility and ignored) |
-| `get_all_instructors(admin)` | `Vec<Address>` — registered instructor list (permissionless; `admin` is retained for client compatibility and ignored) |
+| `get_all_instructors(admin)` | `Vec<Address>` — registered instructor list, including profile-only registrations (permissionless; `admin` is retained for client compatibility and ignored) |
+| `get_instructor_profile(instructor)` | `Option<BytesN<32>>` — profile hash from `register_instructor`, or `None` |
 | `get_instructor_earnings(instructor, token)` | `i128` — withdrawable balance |
 
 > The full, generated interface includes many more configuration and query
@@ -500,6 +502,7 @@ Returns `true` only if the certificate exists, has not expired, and has no unres
 
 | Event name                    | Payload                                     | When                                      |
 | ----------------------------- | ------------------------------------------- | ----------------------------------------- |
+| `instructor_registered`       | `(instructor, instructor, ledger, profile_hash, registry_entry_created)` | Instructor registers or updates their profile |
 | `course_registered`           | `(course_id, instructor, price, token, fee_pct, ledger)` | Instructor registers a course |
 | `course_approved`             | `course_id`                                 | Admin approves a course                   |
 | `course_paused`               | `course_id`                                 | Course paused                             |
