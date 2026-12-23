@@ -370,6 +370,7 @@ Initialises the contract atomically at deployment time. The admin must sign.
 | `verify_certificate(certificate_id)` | `bool` — true only when the certificate is valid, unexpired, and has no unresolved revocation dispute (extends TTL when called on-chain for a valid cert) |
 | `extend_certificate_ttl(certificate_id)` | `()` — permissionlessly extends a certificate's persistent storage TTL |
 | `get_platform_fee(admin)` | `u32` — current default fee percentage (permissionless; `admin` is retained for client compatibility and ignored) |
+| `get_platform_stats()` | `PlatformStats` — all platform totals in one read-only call |
 | `get_approved_tokens(admin)` | `Vec<Address>` — current approved-token list (permissionless; `admin` is retained for client compatibility and ignored) |
 | `get_all_instructors(admin)` | `Vec<Address>` — registered instructor list (permissionless; `admin` is retained for client compatibility and ignored) |
 | `get_instructor_earnings(instructor, token)` | `i128` — withdrawable balance |
@@ -377,6 +378,24 @@ Initialises the contract atomically at deployment time. The admin must sign.
 > The full, generated interface includes many more configuration and query
 > entrypoints. See the `#[contractimpl]` block in `lib.rs` for the exhaustive
 > list and exact argument types.
+
+### Platform statistics
+
+`get_platform_stats()` is a permissionless, read-only dashboard getter. It
+returns the number of courses currently in each lifecycle status (`pending`,
+`active`, `paused`, `archived`, and `rejected`), the total active paid
+enrollments, the number of currently live certificates, and a list of net
+platform fees grouped by token. A live certificate is one that has been issued
+and has not been revoked; overturning a challenged revocation restores it to
+the count.
+
+The course-status, active-enrollment, and certificate values are maintained
+incrementally during successful contract operations, so the getter does not
+scan the course catalog. Each `fees_by_token` item contains the token contract
+address and `total_fees`, denominated in that token's smallest units. Fee totals
+increase when an enrollment fee is collected and decrease when the platform
+fee share is refunded. The token list is append-only, so a token remains
+represented even if its current net total later reaches zero.
 
 ---
 
