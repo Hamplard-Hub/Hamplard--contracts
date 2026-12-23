@@ -1451,9 +1451,12 @@ impl HamplardContract {
     /// - `max_courses_per_instructor`  — max active courses per instructor
     /// - `refund_window_ledgers`       — number of ledger sequences after enrollment during which a
     ///                                   refund request is accepted; requests after this window are
-    ///                                   automatically rejected (e.g. 17_280 ≈ 1 day at 5s/ledger)
+    ///                                   automatically rejected (e.g. 17_280 ≈ 1 day at 5s/ledger).
+    ///                                   Unit: ledgers, 0 to `MAX_REFUND_WINDOW_LEDGERS`
+    ///                                   (172,800 ≈ 10 days at 5s/ledger)
     /// - `revocation_challenge_period` — ledger sequences during which a certificate revocation
-    ///                                   can be challenged
+    ///                                   can be challenged. Unit: ledgers, 1 to 1,209,600
+    ///                                   (≈ 70 days at 5s/ledger)
     pub fn __constructor(
         env: Env,
         admin: Address,
@@ -1544,6 +1547,31 @@ impl HamplardContract {
                 max_courses_per_instructor,
                 refund_window_ledgers,
             ),
+        );
+    }
+
+    /// Delegates to `__constructor`. `refund_window_ledgers` and
+    /// `revocation_challenge_period` are in ledgers, with the same bounds
+    /// (17,280 ledgers ≈ 1 day at 5s/ledger).
+    pub fn init(
+        env: Env,
+        admin: Address,
+        secondary_admin: Address,
+        treasury: Address,
+        default_fee_pct: u32,
+        max_courses_per_instructor: u32,
+        refund_window_ledgers: u32,
+        revocation_challenge_period: u32,
+    ) {
+        Self::__constructor(
+            env,
+            admin,
+            secondary_admin,
+            treasury,
+            default_fee_pct,
+            max_courses_per_instructor,
+            refund_window_ledgers,
+            revocation_challenge_period,
         );
     }
 
@@ -1647,7 +1675,9 @@ impl HamplardContract {
     /// # Arguments
     /// - `caller`                  — must be the course instructor or admin
     /// - `course_id`               — the course to update
-    /// - `enrollment_start_ledger` — optional ledger sequence when enrollment opens
+    /// - `enrollment_start_ledger` — optional ledger sequence when enrollment opens.
+    ///   Unit: an absolute ledger sequence number, not a duration
+    ///   (17,280 ledgers ≈ 1 day at 5s/ledger)
     pub fn set_enrollment_start_ledger(
         env: Env,
         caller: Address,
@@ -3397,7 +3427,9 @@ impl HamplardContract {
     /// # Arguments
     /// - `caller`         — must be the course instructor or admin
     /// - `course_id`      — the course to update
-    /// - `expiry_ledgers` — optional expiry duration in ledger sequences
+    /// - `expiry_ledgers` — optional expiry duration in ledger sequences.
+    ///   Unit: ledgers, counted from each student's enrollment ledger
+    ///   (17,280 ledgers ≈ 1 day at 5s/ledger)
     pub fn set_enrollment_expiry(
         env: Env,
         caller: Address,
@@ -3448,7 +3480,9 @@ impl HamplardContract {
     /// # Arguments
     /// - `caller`              — must be the course instructor or admin
     /// - `course_id`           — the course to update
-    /// - `expires_at_ledger`   — optional ledger sequence when course expires (no further enrollments)
+    /// - `expires_at_ledger`   — optional ledger sequence when course expires (no further enrollments).
+    ///   Unit: an absolute ledger sequence number, not a duration
+    ///   (17,280 ledgers ≈ 1 day at 5s/ledger)
     pub fn set_course_expiry(
         env: Env,
         caller: Address,
@@ -5896,7 +5930,9 @@ impl HamplardContract {
     /// - `certificate_id`       — unique certificate identifier
     /// - `course_title`         — short title stored on-chain for verifiability
     /// - `enrollment_reference` — free-form backend enrollment ID (e.g. UUID)
-    /// - `expires_at_ledger`       — optional expiry ledger
+    /// - `expires_at_ledger`       — optional expiry ledger. Unit: an absolute
+    ///   ledger sequence number after the current ledger, not a duration
+    ///   (17,280 ledgers ≈ 1 day at 5s/ledger)
     /// - `instructor_attestation`  — optional 64-byte blob supplied by the
     ///   instructor as an off-chain attestation.  **Not verified on-chain**;
     ///   see `Certificate.instructor_attestation` for the full limitation note.
@@ -6212,6 +6248,9 @@ impl HamplardContract {
     /// must not shorten the current validity window. Revoked certificates
     /// (including ones with a pending, challengeable revocation) cannot be
     /// renewed; they must be reissued instead.
+    ///
+    /// `new_expiry` is an absolute ledger sequence number, not a duration
+    /// (17,280 ledgers ≈ 1 day at 5s/ledger).
     ///
     /// Emits `certificate_renewed` with
     /// `(certificate_id, admin, new_expiry, ledger_sequence)`.
@@ -7912,6 +7951,10 @@ impl HamplardContract {
 
     /// Set the admin role expiry ledger sequence 17,280–1,000,000 ledgers ahead.
     /// Pass `None` to remove the expiry before it takes effect.
+    ///
+    /// `expires_at` is an absolute ledger sequence number, not a duration. Its
+    /// distance from the current ledger must be 17,280–1,000,000 ledgers
+    /// (≈ 1–58 days at 5s/ledger).
     pub fn set_admin_expiry(env: Env, admin1: Address, admin2: Address, expires_at: Option<u32>) {
         admin1.require_auth();
         admin2.require_auth();
@@ -8127,6 +8170,9 @@ impl HamplardContract {
     /// mark_completed(). Does not retroactively change already-registered
     /// courses (use `set_course_min_completion_ledgers` for per-course
     /// overrides).
+    ///
+    /// Unit: ledgers, 0 to `MAX_MIN_COMPLETION_LEDGERS` (1,000,000 ≈ 58 days
+    /// at 5s/ledger; 17,280 ledgers ≈ 1 day).
     pub fn update_min_completion_ledgers(env: Env, admin: Address, ledgers: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "update_min_completion_ledgers");
@@ -8170,6 +8216,9 @@ impl HamplardContract {
     }
 
     /// Set the refund window, measured in ledger sequences.
+    ///
+    /// Unit: ledgers, 0 to `MAX_REFUND_WINDOW_LEDGERS` (172,800 ≈ 10 days at
+    /// 5s/ledger; 17,280 ledgers ≈ 1 day).
     ///
     /// # Arguments
     /// - `admin` — registered admin address; it must authorize this call.
@@ -8228,6 +8277,9 @@ impl HamplardContract {
     /// After this many ledgers elapse from a refund request, the student
     /// may self-approve it via `claim_refund` without admin action. Bounded
     /// to `[MIN_REFUND_PROCESSING_DEADLINE, MAX_REFUND_PROCESSING_DEADLINE]`.
+    ///
+    /// Unit: ledgers, 10 to 1,000,000 (≈ 50 seconds to 58 days at 5s/ledger;
+    /// 17,280 ledgers ≈ 1 day).
     pub fn set_refund_processing_deadline(env: Env, admin: Address, ledgers: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "set_refund_processing_deadline");
@@ -8264,6 +8316,9 @@ impl HamplardContract {
     /// Update the revocation challenge period (in ledger sequences).
     /// This is the window during which a certificate holder may dispute
     /// a pending revocation after `revoke_certificate` is called.
+    ///
+    /// Unit: ledgers, 1 to 1,209,600 (≈ 70 days at 5s/ledger; 17,280 ledgers
+    /// ≈ 1 day).
     pub fn set_revocation_challenge_period(env: Env, admin: Address, period: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "set_revocation_challenge_period");
@@ -9130,6 +9185,8 @@ impl HamplardContract {
     /// Requires both admin signatures. Does not affect an already-pending
     /// upgrade's `effective_ledger` — propose a new upgrade to apply a
     /// changed time-lock.
+    ///
+    /// Unit: ledgers (17,280–1,000,000 ≈ 1–58 days at 5s/ledger).
     pub fn set_upgrade_timelock(env: Env, admin1: Address, admin2: Address, ledgers: u32) {
         admin1.require_auth();
         admin2.require_auth();

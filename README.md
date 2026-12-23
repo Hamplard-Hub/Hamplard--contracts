@@ -53,6 +53,7 @@ This is **Repo 1 of 3** in the Hamplard project:
 - [Architecture](#architecture)
 - [Data Structures](#data-structures)
 - [Contract Functions](#contract-functions)
+- [Ledger-Based Durations](#ledger-based-durations)
 - [Revenue Split Logic](#revenue-split-logic)
 - [Refunds](#refunds)
 - [Certificate Verification](#certificate-verification)
@@ -89,7 +90,7 @@ Enrollment is **price-protected**: `enroll()`, `batch_enroll()` and `re_enroll()
 **3. On-Chain Certificates**
 After a student completes a course (verified off-chain by the backend), the admin issues an on-chain certificate. Each certificate is a permanent record tied to the student's Stellar address and the course. Anyone can verify a certificate by querying `verify_certificate(certificate_id)` — no trusted middleman needed. An admin revocation has a challenge window. A holder's challenge records a dispute but does not cancel the revocation; verification remains false until an admin resolves the dispute by overturning or upholding it.
 
-> **Keeping Certificates Live (TTL):** Certificate entries are stored in Soroban persistent storage with an initial TTL of ~6.3M ledgers (~1 year). Read-only RPC simulations of `verify_certificate(certificate_id)` do not persist TTL extensions on-chain. To prevent archival, anyone (verifiers, students, issuers, or keeper bots) can call the permissionless `extend_certificate_ttl(certificate_id)` entrypoint on-chain to renew a certificate's TTL, or submit `verify_certificate(certificate_id)` as an on-chain transaction (which also extends the TTL for valid certificates).
+> **Keeping Certificates Live (TTL):** Certificate entries are stored in Soroban persistent storage with a requested TTL of ~6.3M ledgers (~1 year at 5 seconds per ledger; the network's maximum entry TTL caps it, see [Ledger-Based Durations](#ledger-based-durations)). Read-only RPC simulations of `verify_certificate(certificate_id)` do not persist TTL extensions on-chain. To prevent archival, anyone (verifiers, students, issuers, or keeper bots) can call the permissionless `extend_certificate_ttl(certificate_id)` entrypoint on-chain to renew a certificate's TTL, or submit `verify_certificate(certificate_id)` as an on-chain transaction (which also extends the TTL for valid certificates).
 
 > **Storage key enums:** `#[contracttype]` unions are limited to 50 cases. The original `DataKey` enum (50 variants, in their original order) holds the long-standing keys; the overflow enum `DataKey2` holds arbitration, course-terms, certificate-index and the seven newest keys (`LastAdminTransferLedger`, `CourseFailureCount`, `BtcEthToken`, `ApprovedTokenList`, `StudentEnrollmentCount`, `InstructorCourseCountPersistent`, `InstructorPendingCourseCountPersistent`). Keys are never reordered within an enum, so deployed storage encodings for existing keys are unchanged.
 
@@ -391,6 +392,69 @@ The only initialization path: initializes the contract atomically at deployment 
 > The full, generated interface includes many more configuration and query
 > entrypoints. See the `#[contractimpl]` block in `lib.rs` for the exhaustive
 > list and exact argument types.
+
+---
+
+## Ledger-Based Durations
+
+The contract measures time in ledgers. Every delay, window, cooldown and expiry is a number of ledgers or a ledger sequence number, and the contract never reads the ledger timestamp.
+
+To convert, use the network's target ledger close time of 5 seconds: **17,280 ledgers ≈ 1 day** (86,400 s ÷ 5 s). Stellar publishes this target as the `ledger_target_close_time_milliseconds` network setting (5,000 ms) in [Resource Limits & Fees](https://developers.stellar.org/docs/networks/resource-limits-fees).
+
+The real-time figures below assume 5 seconds per ledger. They are approximations, not wall-clock guarantees: the target close time is a network setting that can change, and a single ledger can take longer to close.
+
+### Duration constants
+
+| Constant (`lib.rs`) | Ledgers | ≈ Real time | Meaning |
+|---|---|---|---|
+| `DEFAULT_UPGRADE_TIMELOCK_LEDGERS` | 17,280 | 1 day | Upgrade time-lock used until `set_upgrade_timelock` stores another value |
+| `MIN_UPGRADE_TIMELOCK_LEDGERS` | 17,280 | 1 day | Shortest upgrade time-lock `set_upgrade_timelock` accepts |
+| `MAX_UPGRADE_TIMELOCK_LEDGERS` | 1,000,000 | 58 days | Longest upgrade time-lock `set_upgrade_timelock` accepts |
+| `ARCHIVE_COOLDOWN_LEDGERS` | 172,800 | 10 days | After a course is archived, its ID cannot be registered again for this long |
+| `DEFAULT_REVOCATION_CHALLENGE_PERIOD` | 17,280 | 1 day | Revocation challenge period used when none is stored |
+| *(literal, no named constant)* | 1,209,600 | 70 days | Longest revocation challenge period `__constructor` and `set_revocation_challenge_period` accept |
+| `DEFAULT_REFUND_PROCESSING_DEADLINE` | 17,280 | 1 day | Refund processing deadline used until `set_refund_processing_deadline` stores another value |
+| `MIN_REFUND_PROCESSING_DEADLINE` | 10 | 50 seconds | Shortest refund processing deadline `set_refund_processing_deadline` accepts |
+| `MAX_REFUND_PROCESSING_DEADLINE` | 1,000,000 | 58 days | Longest refund processing deadline `set_refund_processing_deadline` accepts |
+| `MAX_REFUND_WINDOW_LEDGERS` | 172,800 | 10 days | Longest refund window `__constructor` and `update_refund_window` accept |
+| `DEFAULT_REFUND_WINDOW_LEDGERS` | 17,280 | 1 day | Refund window `get_refund_window` reports when none is stored |
+| *(literal, no named constant)* | 1,000 | 83 minutes | Refund window `request_refund` applies when none is stored |
+| `MIN_ADMIN_TRANSFER_COOLDOWN` | 17,280 | 1 day | Minimum gap between two `transfer_admin` calls |
+| `ADMIN_PROPOSAL_VALIDITY_LEDGERS` | 17,280 | 1 day | How long a proposed admin pair has to call `accept_admin` |
+| `MIN_ADMIN_EXPIRY_DELAY_LEDGERS` | 17,280 | 1 day | Nearest admin expiry `set_admin_expiry` accepts, counted from the current ledger |
+| `MAX_ADMIN_EXPIRY_DELAY_LEDGERS` | 1,000,000 | 58 days | Farthest admin expiry `set_admin_expiry` accepts, counted from the current ledger |
+| `TREASURY_UPDATE_DELAY_LEDGERS` | 17,280 | 1 day | Delay between `update_treasury` and the new treasury address taking effect |
+| `MAX_MIN_COMPLETION_LEDGERS` | 1,000,000 | 58 days | Largest minimum completion duration `update_min_completion_ledgers` accepts |
+| `MAX_REVIEW_DELAY_LEDGERS` | 120,960 | 7 days | Largest review delay `update_min_review_delay` accepts |
+| `INSTANCE_TTL_THRESHOLD`, `PERSISTENT_TTL_THRESHOLD` | 6,000,000 | 347 days | An `extend_ttl` call extends an entry only when its remaining TTL is at or below this |
+| `INSTANCE_TTL_EXTEND_TO`, `PERSISTENT_TTL_EXTEND_TO` | 6,300,000 | 365 days | Storage TTL the contract requests on each extension |
+| `INSTANCE_TTL_EXTEND` (module level) | 100,000 | 6 days | Not referenced by any contract code |
+| `INSTANCE_TTL_THRESHOLD` (module level) | 50,000 | 3 days | Not referenced by any contract code; the TTL calls use the 6,000,000 constant of the same name |
+
+The table rounds to whole days and whole minutes: 1,000 ledgers is 83.3 minutes, 50,000 is 2.9 days, 100,000 is 5.8 days, 1,000,000 is 57.9 days, 6,000,000 is 347.2 days and 6,300,000 is 364.6 days. The other values are exact at 5 seconds per ledger.
+
+The network caps the TTL of a storage entry at its `max_entry_ttl` setting, which the same Stellar page lists as 3,110,400 ledgers (about 180 days) on Mainnet. The contract uses instance and persistent storage, and an entry of either kind extended past the cap is extended only up to the cap, so while the cap is below 6,300,000 ledgers an extension leaves an entry with less than 6,300,000 ledgers of TTL.
+
+### Duration parameters
+
+A **duration** is a number of ledgers. An **absolute** value is a ledger sequence number: to set a point *N* days ahead, pass the current ledger sequence plus *N* × 17,280.
+
+| Function | Parameter | Unit | Accepted values |
+|---|---|---|---|
+| `__constructor`, `init` | `refund_window_ledgers` | Duration | 0–172,800 |
+| `__constructor`, `init` | `revocation_challenge_period` | Duration | 1–1,209,600 |
+| `update_refund_window` | `window` | Duration | 0–172,800 |
+| `set_refund_processing_deadline` | `ledgers` | Duration | 10–1,000,000 |
+| `set_revocation_challenge_period` | `period` | Duration | 1–1,209,600 |
+| `update_min_review_delay` | `delay` | Duration | 0–120,960; 0 is the value used when none is stored |
+| `update_min_completion_ledgers` | `ledgers` | Duration | 0–1,000,000; 0 is the value used when none is stored |
+| `set_upgrade_timelock` | `ledgers` | Duration | 17,280–1,000,000 |
+| `set_enrollment_expiry` | `expiry_ledgers` | Duration, counted from each student's enrollment ledger | Any `u32`, or `None` for no expiry |
+| `set_admin_expiry` | `expires_at` | Absolute | 17,280–1,000,000 ledgers after the current ledger, or `None` to clear |
+| `set_enrollment_start_ledger` | `enrollment_start_ledger` | Absolute | Any `u32`, or `None` for no start gate |
+| `set_course_expiry` | `expires_at_ledger` | Absolute | After the current ledger and after `enrollment_start_ledger` when set, or `None` to clear |
+| `issue_certificate` | `expires_at_ledger` | Absolute | After the current ledger, or `None` for no expiry |
+| `renew_certificate` | `new_expiry` | Absolute | After the current ledger and, when the certificate already has an expiry, after that expiry |
 
 ---
 
