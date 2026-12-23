@@ -5,10 +5,14 @@ CONTRACT_NAME = hamplard
 WASM_PATH     = target/wasm32v1-none/release/$(CONTRACT_NAME).wasm
 WASM_OPT      = target/wasm32v1-none/release/$(CONTRACT_NAME).optimized.wasm
 
-.PHONY: test build optimize deploy-testnet deploy-and-init-testnet clean fmt fmt-check check lint deny snapshots
+.PHONY: test bench build optimize deploy-testnet deploy-and-init-testnet clean fmt fmt-check check lint deny snapshots
 
 test:		## Run the full test suite (all targets, reports every failure)
 	cargo test -p hamplard --no-fail-fast
+
+# Re-run the benchmark_* tests and regenerate the table in docs/BENCHMARKS.md.
+bench:
+	sh ./scripts/bench.sh
 
 build:
 	stellar contract build
