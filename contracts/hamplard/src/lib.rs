@@ -270,6 +270,8 @@ pub enum Error {
     /// components (un-withdrawn instructor earnings, arbitration fees held,
     /// refund reserve) are returned by get_liability_breakdown(token) (#919).
     InsufficientWithdrawalSurplus = 79,
+    /// rate_course() received a star rating outside 1..=5 (#962).
+    InvalidRating = 79,
 }
 
 impl From<Error> for soroban_sdk::Error {
@@ -1253,6 +1255,26 @@ pub struct CourseStats {
     pub total_earned: i128,
 }
 
+/// Aggregate on-chain rating for a course (#962): how many completed
+/// students have rated it and the sum of their star ratings, so the
+/// average is `sum / count` when `count > 0`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CourseRating {
+    pub count: u32,
+    pub sum: u32,
+}
+
+/// One student's current rating of a course (#962). Stored per
+/// (student, course) so re-rating updates this record and adjusts the
+/// aggregate instead of counting a second rating for the enrollment.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct StudentCourseRating {
+    pub stars: u32,
+    pub review_hash: BytesN<32>,
+}
+
 // ============================================================
 // STORAGE KEYS
 // ============================================================
@@ -1700,6 +1722,24 @@ pub enum DataKey2 {
     CourseStats(String),
     /// Counter used to mint unique arbitration case IDs.
     ArbitrationCaseCounter,
+    /// Cached token decimals for an approved token (#705).
+    ApprovedTokenDecimals(Address),
+    /// Pending co-instructor invitation for a course.
+    PendingCoInstructor(String, Address),
+    /// Ordered list of pending co-instructor addresses for a course.
+    PendingCoInstructorList(String),
+    /// Platform fees accumulated per token.
+    PlatformFeesAccumulated(Address),
+    /// Ledger sequence when a pending admin proposal expires.
+    PendingAdminExpiresAt,
+    /// Counter for generating arbitration case IDs.
+    ArbitrationCaseCounter,
+    /// Hot enrollment/revenue counters for a course (see `CourseStats`).
+    CourseStats(String),
+    /// Aggregate rating (count + star sum) for a course (#962).
+    CourseRating(String),
+    /// A student's current rating of a course (#962).
+    StudentCourseRating(Address, String),
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -1820,6 +1860,8 @@ impl HamplardContract {
     /// Minimum ledgers before persistent storage TTL extension is triggered (~1 year)
     pub(crate) const PERSISTENT_TTL_THRESHOLD: u32 = 6_000_000;
     pub(crate) const PERSISTENT_TTL_EXTEND_TO: u32 = 6_300_000;
+    const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+    /// Consecutive enrollment failures that trip the circuit breaker (#178).
     const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
     const MAX_COURSE_ID_LEN: u32 = 256;
     const MAX_COURSE_TITLE_LEN: u32 = 512;
@@ -6192,6 +6234,7 @@ impl HamplardContract {
         Self::validate_enrollment(env, student, course_id, &course);
         let cohort_id = Self::resolve_cohort_for_enrollment(env, course_id);
 
+        Self::validate_enrollment(env, student, course_id, &course);
         Self::validate_enrollment(env, student, course_id, &course);
         Self::validate_enrollment(env, student, course_id, &course);
         Self::validate_enrollment(env, student, course_id, &course);
@@ -12693,7 +12736,7 @@ impl HamplardContract {
         }
         let field = Symbol::new(env, "paused_by");
         if !fields.contains_key(field.clone()) {
-            fields.set(field, PausedBy::None.into_val(env));
+            fields.set(field, <PausedBy as IntoVal<Env, Val>>::into_val(&PausedBy::None, env));
         }
         let field = Symbol::new(env, "total_checkpoints");
         if !fields.contains_key(field.clone()) {

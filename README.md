@@ -392,6 +392,7 @@ Coupon codes are shareable promotions. The instructor registers the hash of the 
 | `is_enrolled(student, course_id)` | `bool` |
 | `get_enrollment_status(student, course_id)` | `EnrollmentStatus` |
 | `has_completed(student, course_id)` | `Option<bool>` |
+| `get_course_rating(course_id)` | `CourseRating { count, sum }` — aggregate star ratings from completed students (`{0, 0}` when unrated) |
 | `verify_certificate(certificate_id)` | `bool` — true only when the certificate is valid, unexpired, and has no unresolved revocation dispute (extends TTL when called on-chain for a valid cert) |
 | `extend_certificate_ttl(certificate_id)` | `()` — permissionlessly extends a certificate's persistent storage TTL |
 | `get_platform_fee()` | `u32` — current default fee percentage (permissionless) |

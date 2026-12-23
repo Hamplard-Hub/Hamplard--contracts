@@ -33,6 +33,11 @@ approximate merge date until a versioned release is tagged.
 - Event topics are aligned to one convention (#913): the legacy duplicate `FeeUpdated` publish is removed so `update_default_fee` emits only `default_fee_updated`, whose data tuple is now the canonical `(admin, ledger_seq, old_fee, new_fee)`; `waitlist_ready` is renamed `waitlist_promoted`; `moderator_set`, `moderator_revoked`, `fee_config_removed` and `risk_config_toggled` now publish a data tuple `(actor, subject, ledger_seq)` instead of a bare scalar; and `risk_fee_applied` topics carry the payment token as their primary key (`(topic, token)`), keeping the `RiskFeeApplied` struct payload.
 - Stale module declarations left behind by the earlier lib.rs module-split rollback (`mod types; storage; errors; fees; enrollment; certificate; admin;` and `pub use types::*;`) are removed; the crate had no such files, so it could not compile.
 
+### Added
+
+- On-chain course ratings (#962): `rate_course(student, course_id, stars, review_hash)` lets a student with a completed, non-refunded enrollment rate the course 1–5 stars (other values fail with `Error::InvalidRating`, 79). One rating per enrollment — re-rating updates the stored stars/review hash and adjusts the aggregate sum without increasing the count. `get_course_rating(course_id)` returns the `CourseRating { count, sum }` aggregate (`{0, 0}` when unrated), and each rating emits a `course_rated` event.
+- Also restored compilation of `lib.rs` on this branch: removed declarations of non-existent modules (`types`, `storage`, `errors`, `fees`, `enrollment`, `certificate`, `admin`), a duplicate `EnrollmentStatus` definition, duplicated nested conditions and a duplicated function signature, and added the missing `DataKey2` variants the code already referenced (`ApprovedTokenDecimals`, `PendingCoInstructor`, `PendingCoInstructorList`, `PlatformFeesAccumulated`, `PendingAdminExpiresAt`, `ArbitrationCaseCounter`, `CourseStats`).
+
 ### Storage layout change
 
 ---
