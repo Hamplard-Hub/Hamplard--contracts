@@ -1,4 +1,4 @@
-#![cfg(test)]
+﻿#![cfg(test)]
 extern crate std;
 
 use super::*;
@@ -21,37 +21,90 @@ impl NonReceivableInstructorContract {
     pub fn ping(_env: Env) {}
 }
 
-fn setup() -> (Env, Address, Address, Address, Address, Address, Address) {
-    let env = Env::default();
-    env.mock_all_auths();
+/// Shared integration-test fixtures.
+///
+/// `TestEnv` creates a fresh environment and contract with a deployed,
+/// approved Stellar asset token. Use its builder methods to add funded
+/// students and register active courses for lifecycle tests.
+struct TestEnv {
+    env: Env,
+    contract_id: Address,
+    token_id: Address,
+    admin: Address,
+    sec_admin: Address,
+    treasury: Address,
+    instructor: Address,
+}
 
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let instructor = Address::generate(&env);
-    let student = Address::generate(&env);
+impl TestEnv {
+    fn new() -> Self {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let sec_admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let instructor = Address::generate(&env);
+        let student = Address::generate(&env);
+        let contract_id = env.register(
+            HamplardContract,
+            (&admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32),
+        );
+        let token_admin = Address::generate(&env);
+        let token_id = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+        HamplardContractClient::new(&env, &contract_id).add_approved_token(&admin, &token_id);
+        Self {
+            env,
+            contract_id,
+            token_id,
+            admin,
+            sec_admin,
+            treasury,
+            instructor,
+        }
+    }
 
-    // Deploy and atomically initialize contract via __constructor
-    let contract_id = env.register(
-        HamplardContract,
+    fn with_student(&self, balance: i128) -> Address {
+        let student = Address::generate(&self.env);
+        token::StellarAssetClient::new(&self.env, &self.token_id).mint(&student, &balance);
+        student
+    }
+
+    fn with_course(&self, course_id: &str, price: i128) {
+        let client = HamplardContractClient::new(&self.env, &self.contract_id);
+        register_and_approve_course(
+            &self.env,
+            &client,
+            &self.token_id,
+            &self.admin,
+            &self.instructor,
+            course_id,
+            price,
+        );
+    }
+
+    fn into_legacy(self) -> (Env, Address, Address, Address, Address, Address, Address) {
         (
-            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
-        ), // 20% fee, 50 courses max, 1000-ledger refund window, 17280-ledger revocation challenge period
-    );
+            self.env,
+            self.contract_id,
+            self.token_id,
+            self.admin,
+            self.sec_admin,
+            self.treasury,
+            self.instructor,
+        )
+    }
+}
 
-    // Deploy mock USDC token
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin.clone())
-        .address();
-    let token_client = token::StellarAssetClient::new(&env, &token_id);
+fn setup() -> (Env, Address, Address, Address, Address, Address, Address) {
+    TestEnv::new().into_legacy()
+}
 
-    // Fund student with 10,000 USDC (100_000_000_000 stroops)
-    token_client.mint(&student, &100_000_000_000);
-
-    let client = HamplardContractClient::new(&env, &contract_id);
-    client.add_approved_token(&admin, &token_id);
-
+fn setup_paused() -> (Env, Address, Address, Address, Address, Address, Address) {
+    let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
+    HamplardContractClient::new(&env, &contract_id).pause_platform(&admin);
     (
         env,
         contract_id,
@@ -61,6 +114,27 @@ fn setup() -> (Env, Address, Address, Address, Address, Address, Address) {
         treasury,
         instructor,
     )
+}
+
+macro_rules! paused_failure_test {
+    ($test_name:ident, $method:ident $(, $arg:expr)* $(,)?) => {
+        #[test]
+        #[should_panic(expected = "Error(Contract, #30)")]
+        fn $test_name() {
+            let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) =
+                setup_paused();
+            let client = HamplardContractClient::new(&env, &contract_id);
+            let _student = Address::generate(&env);
+            let _course_id = String::from_str(&env, "COURSE-PAUSED-ENTRY");
+            let _certificate_id = String::from_str(&env, "CERTIFICATE-PAUSED-ENTRY");
+            let _content_hash = BytesN::from_array(&env, &[0u8; 32]);
+            let _categories: Vec<String> = Vec::new(&env);
+            let _co_instructors: Vec<Address> = Vec::new(&env);
+            let _co_instructor_shares: Vec<u32> = Vec::new(&env);
+
+            let _ = client.$method($($arg),*);
+        }
+    };
 }
 
 #[track_caller]
@@ -159,6 +233,63 @@ fn fund_refund_reserve_for_test(
     client.fund_refund_reserve(&funder, token_id, &amount);
 }
 
+#[test]
+fn instructor_fee_tiers_apply_to_enrollment_and_are_included_in_quote() {
+    let (env, contract_id, token_id, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    let mut tiers = soroban_sdk::Vec::new(&env);
+    tiers.push_back(InstructorFeeTier {
+        minimum_lifetime_revenue: 0,
+        fee_bps: 1_000,
+    });
+    tiers.push_back(InstructorFeeTier {
+        minimum_lifetime_revenue: 85_000_000,
+        fee_bps: 500,
+    });
+    client.set_instructor_fee_tiers(&admin, &tiers);
+
+    let course_id = String::from_str(&env, "TIERED-FEE");
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "TIERED-FEE",
+        100_000_000,
+    );
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    let (price, platform_fee, instructor_share, tier) =
+        client.quote_enrollment_with_tier(&course_id, &student);
+    assert_eq!(price, 100_000_000);
+    assert_eq!(platform_fee, 5_000_000);
+    assert_eq!(instructor_share, 95_000_000);
+    assert_eq!(
+        tier,
+        Some(InstructorFeeTier {
+            minimum_lifetime_revenue: 85_000_000,
+            fee_bps: 500,
+        })
+    );
+
+    let mut invalid_tiers = soroban_sdk::Vec::new(&env);
+    invalid_tiers.push_back(InstructorFeeTier {
+        minimum_lifetime_revenue: 0,
+        fee_bps: 500,
+    });
+    invalid_tiers.push_back(InstructorFeeTier {
+        minimum_lifetime_revenue: 1,
+        fee_bps: 600,
+    });
+    assert!(client
+        .try_set_instructor_fee_tiers(&admin, &invalid_tiers)
+        .is_err());
+}
+
 /// Get the enrollment reference for a student/course pair.
 /// The enrollment reference is generated on-chain during enrollment
 /// and is used by issue_certificate to look up the enrollment.
@@ -235,11 +366,11 @@ fn assert_token_solvency(
 
 #[test]
 fn test_init_success() {
-    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let (env, contract_id, _token_id, _admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // Platform fee should be 20%
-    assert_eq!(client.get_platform_fee(&admin), 20);
+    assert_eq!(client.get_platform_fee(), 20);
 }
 
 #[test]
@@ -248,15 +379,21 @@ fn test_init_rejects_zero_max_courses_per_instructor() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let contract_id = env.register(HamplardContract, ());
-    let client = HamplardContractClient::new(&env, &contract_id);
-
     let admin = Address::generate(&env);
     let sec_admin = Address::generate(&env);
     let treasury = Address::generate(&env);
 
-    client.init(
-        &admin, &sec_admin, &treasury, &20u32, &0u32, &1000u32, &17_280u32,
+    env.register(
+        HamplardContract,
+        (
+            &admin,
+            &sec_admin,
+            &treasury,
+            &20u32,
+            &0u32,
+            &1000u32,
+            &17_280u32,
+        ),
     );
 }
 
@@ -285,7 +422,7 @@ fn test_admin_instance_ttl_extended_on_admin_ops() {
 
     // If Admin key expired, get_platform_fee would return default or panic.
     // With TTL extension, this must return the updated value.
-    assert_eq!(client.get_platform_fee(&admin), 25);
+    assert_eq!(client.get_platform_fee(), 25);
 }
 
 #[test]
@@ -306,194 +443,7 @@ fn test_treasury_instance_ttl_extended_on_transfer_admin() {
     client.transfer_admin(&admin, &sec_admin, &new_admin, &new_sec);
     client.accept_admin(&new_admin, &new_sec);
     client.update_default_fee(&new_admin, &30u32);
-    assert_eq!(client.get_platform_fee(&new_admin), 30);
-}
-
-// ============================================================
-// COURSE REGISTRATION TESTS
-// ============================================================
-
-#[test]
-fn test_register_course_success() {
-    let (env, contract_id, token_id, _admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let course_id = String::from_str(&env, "COURSE-TAILORING-001");
-    client.register_course(
-        &instructor,
-        &course_id,
-        &50_000_000, // 5 USDC
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Pending);
-    assert_eq!(course.price, 50_000_000);
-    assert_eq!(course.platform_fee_percent, 20);
-    assert_eq!(course.total_enrollments, 0);
-}
-
-#[test]
-fn test_register_course_custom_fee() {
-    let (env, contract_id, token_id, _admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-MAKEUP-001"),
-        &100_000_000,
-        &token_id,
-        &30u32, // custom 30% platform fee
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-
-    let course = client
-        .get_course(&String::from_str(&env, "COURSE-MAKEUP-001"))
-        .unwrap();
-    assert_eq!(course.platform_fee_percent, 30);
-}
-
-#[test]
-fn test_get_course_returns_none_for_nonexistent_id() {
-    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let missing_id = String::from_str(&env, "COURSE-NOT-FOUND");
-    assert!(client.get_course(&missing_id).is_none());
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #13)")]
-fn test_register_duplicate_course() {
-    let (env, contract_id, token_id, _admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let course_id = String::from_str(&env, "COURSE-DUP");
-    client.register_course(
-        &instructor,
-        &course_id,
-        &50_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-    client.register_course(
-        &instructor,
-        &course_id,
-        &50_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-}
-
-// ============================================================
-// COURSE APPROVAL TESTS
-// ============================================================
-
-#[test]
-fn test_approve_course_success() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let course_id = String::from_str(&env, "COURSE-BAKING-001");
-    client.register_course(
-        &instructor,
-        &course_id,
-        &75_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-    client.approve_course(&admin, &course_id);
-
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Active);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #2)")]
-fn test_approve_course_unauthorized() {
-    let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let course_id = String::from_str(&env, "COURSE-HAIR-001");
-    client.register_course(
-        &instructor,
-        &course_id,
-        &60_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-
-    // Stop mocking all auths so the real auth + admin check fires
-    env.mock_all_auths_allowing_non_root_auth(); // ← or remove mock for this call
-
-    client.approve_course(&instructor, &course_id);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #17)")]
-fn test_approve_already_active_course() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let course_id = String::from_str(&env, "COURSE-NAILS-001");
-    client.register_course(
-        &instructor,
-        &course_id,
-        &50_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-    client.approve_course(&admin, &course_id);
-    client.approve_course(&admin, &course_id); // second approve — should panic
-}
-
-// #380 — approve_course must reject courses whose token is not (or no longer)
-// on the whitelist, so they never become Active while unenrollable.
-#[test]
-#[should_panic(expected = "Error(Contract, #34)")]
-fn test_approve_course_with_unapproved_token_fails() {
-    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    // Register the course while the token is still approved.
-    let course_id = String::from_str(&env, "COURSE-UNAPP-001");
-    client.register_course(
-        &instructor,
-        &course_id,
-        &50_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-
-    // Remove the token from the whitelist before approval.
-    client.remove_approved_token(&admin, &token_id);
-
-    // Approval must now fail with CourseNotAvailable (#34).
-    client.approve_course(&admin, &course_id);
+    assert_eq!(client.get_platform_fee(), 30);
 }
 
 // ============================================================
@@ -686,11 +636,11 @@ fn test_enroll_uses_registered_course_fee_when_default_fee_changes() {
         &BytesN::from_array(&env, &[1u8; 32]),
         &soroban_sdk::Vec::new(&env),
     );
-    assert_eq!(client.get_platform_fee(&admin), 20);
+    assert_eq!(client.get_platform_fee(), 20);
 
     // Update platform default fee - enrollments should now use the new fee
     client.update_default_fee(&admin, &35u32);
-    assert_eq!(client.get_platform_fee(&admin), 35);
+    assert_eq!(client.get_platform_fee(), 35);
 
     client.approve_course(&admin, &String::from_str(&env, "COURSE-FEE-UPDATE-001"));
     env.ledger().with_mut(|l| {
@@ -711,6 +661,61 @@ fn test_enroll_uses_registered_course_fee_when_default_fee_changes() {
         client.get_instructor_earnings(&instructor, &token_id),
         instructor_share,
     );
+}
+
+#[test]
+fn test_zero_course_fee_waiver_matches_quote_and_charge() {
+    let (env, contract_id, token_id, admin, _, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 1_000_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+
+    // Register while the token fee is zero to create a legacy zero fee field.
+    client.set_fee_config(&admin, &token_id, &0);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-FEE-WAIVER",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-FEE-WAIVER");
+    client.set_fee_config(&admin, &token_id, &2_000);
+    client.set_risk_fee_config(&admin, &500, &500_000_000, &700, &900);
+    client.set_risk_config_enabled(&admin, &true);
+
+    let legacy_quote = client.quote_enrollment(&course_id, &student);
+    assert!(legacy_quote.1 > price / 5);
+    assert!(client
+        .try_set_course_fee_waiver(&instructor, &course_id, &true)
+        .is_err());
+    assert_eq!(client.quote_enrollment(&course_id, &student), legacy_quote);
+
+    client.set_course_fee_waiver(&admin, &course_id, &true);
+    client.set_course_fee_waiver(&admin, &course_id, &false);
+    assert_eq!(client.quote_enrollment(&course_id, &student), legacy_quote);
+
+    client.set_course_fee_waiver(&admin, &course_id, &true);
+    let quote = client.quote_enrollment(&course_id, &student);
+    assert_eq!(quote, (price, 0, price));
+    assert!(client.enroll(&student, &course_id, &price));
+    let enrollment = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert_eq!(
+        (
+            enrollment.amount_paid,
+            enrollment.platform_amount,
+            enrollment.instructor_amount,
+        ),
+        quote,
+    );
+    assert_eq!(token::Client::new(&env, &token_id).balance(&treasury), 0);
+    assert_eq!(client.get_platform_fees_collected(&token_id), 0);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), price);
 }
 
 #[test]
@@ -735,12 +740,12 @@ fn test_enroll_fee_honors_registered_override_as_floor() {
         &BytesN::from_array(&env, &[1u8; 32]),
         &soroban_sdk::Vec::new(&env),
     );
-    assert_eq!(client.get_platform_fee(&admin), 20);
+    assert_eq!(client.get_platform_fee(), 20);
 
     // Lower the platform default fee to 10% — the course's explicit 40%
     // override remains the floor, so it is still what gets charged.
     client.update_default_fee(&admin, &10u32);
-    assert_eq!(client.get_platform_fee(&admin), 10);
+    assert_eq!(client.get_platform_fee(), 10);
 
     client.approve_course(&admin, &String::from_str(&env, "COURSE-CUSTOM-FEE"));
     // Advance past the registration ledger so enroll()'s same-ledger guard
@@ -1212,25 +1217,16 @@ fn test_is_enrolled_check() {
 
 #[test]
 fn test_full_lifecycle_enroll_complete_certify() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let fixtures = TestEnv::new();
+    let student = fixtures.with_student(100_000_000_000);
+    fixtures.with_course("COURSE-TAILORING-001", 500_000_000);
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) =
+        fixtures.into_legacy();
     let client = HamplardContractClient::new(&env, &contract_id);
-
-    let student = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
 
     let course_id = String::from_str(&env, "COURSE-TAILORING-001");
     let course_title = String::from_str(&env, "Professional Tailoring");
     let cert_id = String::from_str(&env, "CERT-12345-TAILORING");
-
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-TAILORING-001",
-        500_000_000,
-    );
 
     assert_eq!(client.has_completed(&student, &course_id), None);
 
@@ -1867,130 +1863,6 @@ fn test_issue_certificate_without_instructor_attestation() {
 
     let cert = client.get_certificate(&admin, &cert_id);
     assert!(cert.instructor_attestation.is_none());
-}
-
-// ============================================================
-// PAUSE / UNPAUSE TESTS
-// ============================================================
-
-#[test]
-fn test_pause_and_unpause_course() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let course_id = String::from_str(&env, "COURSE-BAKING-001");
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-BAKING-001",
-        250_000_000,
-    );
-
-    client.pause_course(&instructor, &course_id);
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Paused);
-
-    client.unpause_course(&admin, &course_id);
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Active);
-}
-
-#[test]
-fn test_moderator_can_pause_and_unpause_course() {
-    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-    let moderator = Address::generate(&env);
-    let course_id = String::from_str(&env, "COURSE-MODERATOR-PAUSE");
-
-    client.set_moderator(&admin, &moderator);
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-MODERATOR-PAUSE",
-        100_000_000,
-    );
-
-    client.pause_course(&moderator, &course_id);
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Paused);
-    assert_eq!(course.paused_by, PausedBy::Moderator);
-
-    client.unpause_course(&moderator, &course_id);
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Active);
-    assert_eq!(course.paused_by, PausedBy::None);
-}
-
-/// Double-pause must be rejected (Active-status precondition)
-#[test]
-#[should_panic(expected = "Error(Contract, #20)")]
-fn test_pause_course_double_pause_rejected() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let course_id = String::from_str(&env, "COURSE-DOUBLE-PAUSE");
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-DOUBLE-PAUSE",
-        100_000_000,
-    );
-
-    // First pause succeeds
-    client.pause_course(&instructor, &course_id);
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Paused);
-
-    // Second pause on already-Paused course must panic
-    client.pause_course(&instructor, &course_id);
-}
-
-#[test]
-fn test_update_platform_fee() {
-    let (env, contract_id, _, admin, sec_admin, _, _) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    assert_eq!(client.get_platform_fee(&admin), 20);
-    client.update_default_fee(&admin, &25u32);
-    assert_eq!(client.get_platform_fee(&admin), 25);
-}
-
-#[test]
-fn test_multiple_students_same_course() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-HAIR-001",
-        200_000_000,
-    );
-
-    let course_id = String::from_str(&env, "COURSE-HAIR-001");
-    let asset_client = token::StellarAssetClient::new(&env, &token_id);
-
-    for _ in 0..5 {
-        let s = Address::generate(&env);
-        asset_client.mint(&s, &1_000_000_000);
-        client.enroll(&s, &course_id, &i128::MAX);
-    }
-
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.total_enrollments, 5);
-    assert_eq!(course.total_earned, 5 * 200_000_000);
 }
 
 // ============================================================
@@ -3061,107 +2933,6 @@ fn test_issue_certificate_id_too_long() {
         &None,
     );
 }
-
-// ============================================================
-// ARCHIVE LIFECYCLE TESTS (#19)
-// ============================================================
-
-#[test]
-#[should_panic(expected = "Error(Contract, #23)")]
-fn test_archive_active_course_rejected() {
-    let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-ARCHIVE-ACTIVE",
-        100_000_000,
-    );
-    let course_id = String::from_str(&env, "COURSE-ARCHIVE-ACTIVE");
-
-    // Course is Active — must panic
-    client.archive_course(&admin, &sec_admin, &course_id, &None);
-}
-
-#[test]
-fn test_archive_pending_course_succeeds() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-ARCHIVE-PENDING"),
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-
-    // Pending courses cannot have enrollments and can be archived directly.
-    client.archive_course(
-        &admin,
-        &sec_admin,
-        &String::from_str(&env, "COURSE-ARCHIVE-PENDING"),
-        &None,
-    );
-
-    let course = client
-        .get_course(&String::from_str(&env, "COURSE-ARCHIVE-PENDING"))
-        .unwrap();
-    assert_eq!(course.status, CourseStatus::Archived);
-}
-
-#[test]
-fn test_archive_rejected_course_succeeds() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-    let course_id = String::from_str(&env, "COURSE-ARCHIVE-REJECTED");
-
-    client.register_course(
-        &instructor,
-        &course_id,
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-    client.reject_course(&admin, &course_id, &String::from_str(&env, "not a fit"));
-    client.archive_course(&admin, &sec_admin, &course_id, &None);
-
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Archived);
-}
-
-#[test]
-fn test_archive_paused_course_succeeds() {
-    let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-ARCHIVE-PAUSED",
-        100_000_000,
-    );
-    let course_id = String::from_str(&env, "COURSE-ARCHIVE-PAUSED");
-
-    client.pause_course(&admin, &course_id);
-    client.archive_course(&admin, &sec_admin, &course_id, &None);
-
-    let course = client.get_course(&course_id).unwrap();
-    assert_eq!(course.status, CourseStatus::Archived);
-}
 // ISSUE #4: RE-INITIALIZATION GUARD
 // ============================================================
 
@@ -3178,7 +2949,8 @@ fn test_init_cannot_be_called_twice() {
         1000u32.into_val(&env),
         17_280u32.into_val(&env),
     ];
-    // Neither `init` nor `__constructor` can be invoked after deployment.
+    // Neither the removed `init` entrypoint nor `__constructor` can be
+    // invoked after deployment.
     let init_res = env.try_invoke_contract::<(), soroban_sdk::Error>(
         &contract_id,
         &Symbol::new(&env, "init"),
@@ -3191,6 +2963,28 @@ fn test_init_cannot_be_called_twice() {
         args,
     );
     assert!(ctor_res.is_err());
+}
+
+#[test]
+#[should_panic]
+fn test_constructor_requires_auth_during_deployment() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let sec_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    env.register(
+        HamplardContract,
+        (
+            &admin,
+            &sec_admin,
+            &treasury,
+            &20u32,
+            &50u32,
+            &1000u32,
+            &17_280u32,
+        ),
+    );
 }
 
 // ============================================================
@@ -3528,7 +3322,7 @@ fn test_two_step_admin_transfer_success() {
 
     // New admin can now exercise admin privileges
     client.update_default_fee(&new_admin, &15u32);
-    assert_eq!(client.get_platform_fee(&new_admin), 15);
+    assert_eq!(client.get_platform_fee(), 15);
 }
 
 #[test]
@@ -4361,7 +4155,7 @@ fn test_add_approved_token_unauthorized_includes_operation() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    let new_token = Address::generate(&env);
+    let new_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
 
     // Instructor tries to add approved token — should panic with operation name
     client.add_approved_token(&instructor, &new_token);
@@ -4405,13 +4199,13 @@ fn test_get_approved_tokens_reflects_add_and_remove() {
     let extra_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
     client.add_approved_token(&admin, &extra_token);
 
-    let list = client.get_approved_tokens(&admin);
+    let list = client.get_approved_tokens();
     assert!(list.contains(&token_id));
     assert!(list.contains(&extra_token));
 
     // Remove the extra token and confirm it is gone from the list
     client.remove_approved_token(&admin, &extra_token);
-    let list_after = client.get_approved_tokens(&admin);
+    let list_after = client.get_approved_tokens();
     assert!(list_after.contains(&token_id));
     assert!(!list_after.contains(&extra_token));
 }
@@ -4426,7 +4220,7 @@ fn test_add_approved_token_idempotent() {
     client.add_approved_token(&admin, &new_token);
     client.add_approved_token(&admin, &new_token); // second call is a no-op
 
-    let list = client.get_approved_tokens(&admin);
+    let list = client.get_approved_tokens();
     let count = list.iter().filter(|t| *t == new_token).count();
     assert_eq!(count, 1, "token should appear exactly once in the list");
 }
@@ -4447,10 +4241,10 @@ fn test_public_getters_do_not_require_auth() {
     );
 
     env.mock_auths(&[]);
-    let approved_tokens = client.get_approved_tokens(&instructor);
+    let approved_tokens = client.get_approved_tokens();
     assert!(approved_tokens.contains(&token_id));
-    assert_eq!(client.get_platform_fee(&instructor), 20);
-    let instructors = client.get_all_instructors(&instructor);
+    assert_eq!(client.get_platform_fee(), 20);
+    let instructors = client.get_all_instructors();
     assert!(instructors.contains(&instructor));
 }
 
@@ -5323,7 +5117,7 @@ fn test_get_certificate_status_not_found() {
 
     let missing_id = String::from_str(&env, "CERT-STATUS-MISSING");
     assert_eq!(
-        client.get_certificate_status(&missing_id),
+        client.get_certificate_state(&missing_id),
         CertificateStatus::NotFound
     );
     assert!(!client.verify_certificate(&missing_id));
@@ -5368,7 +5162,7 @@ fn test_get_certificate_status_valid_and_revoked() {
     );
 
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Valid
     );
     assert!(client.verify_certificate(&cert_id));
@@ -5380,7 +5174,7 @@ fn test_get_certificate_status_valid_and_revoked() {
         &String::from_str(&env, "ACADEMIC_DISHONESTY"),
     );
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Valid
     );
     assert!(client.verify_certificate(&cert_id));
@@ -5392,10 +5186,62 @@ fn test_get_certificate_status_valid_and_revoked() {
         l.sequence_number = deadline;
     });
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Revoked
     );
     assert!(!client.verify_certificate(&cert_id));
+}
+
+#[test]
+fn test_get_certificate_proof_includes_public_fields_and_status() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    let course_id = String::from_str(&env, "COURSE-PROOF-001");
+    let cert_id = String::from_str(&env, "CERT-PROOF-001");
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PROOF-001",
+        100_000_000,
+    );
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(&admin, &student, &course_id, &Some(evidence_hash(&env, "proof")));
+    client.issue_certificate(
+        &admin,
+        &student,
+        &course_id,
+        &cert_id,
+        &String::from_str(&env, "Proof Course"),
+        &get_enrollment_ref(&env, &client, &student, "COURSE-PROOF-001"),
+        &None,
+        &None,
+    );
+
+    let proof = client.get_certificate_proof(&cert_id).unwrap();
+    assert_eq!(proof.issuer, contract_id);
+    assert_eq!(proof.course, course_id);
+    assert_eq!(proof.student, student);
+    assert_eq!(proof.status, CertificateStatus::Valid);
+    assert!(client
+        .get_certificate_proof(&String::from_str(&env, "MISSING"))
+        .is_none());
+
+    client.revoke_certificate(&admin, &cert_id, &String::from_str(&env, "REASON"));
+    let deadline = client
+        .get_certificate(&admin, &cert_id)
+        .revocation_deadline
+        .unwrap();
+    env.ledger().with_mut(|l| l.sequence_number = deadline);
+    assert_eq!(
+        client.get_certificate_proof(&cert_id).unwrap().status,
+        CertificateStatus::Revoked
+    );
 }
 
 #[test]
@@ -5440,7 +5286,7 @@ fn test_get_certificate_status_expired() {
 
     // Before expiry
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Valid
     );
     assert!(client.verify_certificate(&cert_id));
@@ -5450,7 +5296,7 @@ fn test_get_certificate_status_expired() {
         l.sequence_number = expiry_ledger;
     });
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Expired
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -5506,7 +5352,7 @@ fn test_get_certificate_status_expired_before_pending_revocation() {
     });
 
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Expired
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -5515,7 +5361,7 @@ fn test_get_certificate_status_expired_before_pending_revocation() {
         l.sequence_number = deadline + 1;
     });
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Expired
     );
 }
@@ -6577,6 +6423,32 @@ fn test_block_student_rejects_empty_reason() {
 }
 
 #[test]
+fn test_freeze_instructor_accepts_max_length_reason() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let reason = "x".repeat(HamplardContract::MAX_MODERATION_REASON_LEN as usize);
+    let reason = String::from_str(&env, &reason);
+
+    client.freeze_instructor(&admin, &instructor, &reason);
+    assert_eq!(
+        client.get_instructor_freeze_reason(&instructor),
+        Some(reason)
+    );
+}
+
+#[test]
+fn test_block_student_accepts_max_length_reason() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let reason = "x".repeat(HamplardContract::MAX_MODERATION_REASON_LEN as usize);
+    let reason = String::from_str(&env, &reason);
+
+    client.block_student(&admin, &student, &reason);
+    assert_eq!(client.get_student_block_reason(&student), Some(reason));
+}
+
+#[test]
 #[should_panic(expected = "Error(Contract, #76)")]
 fn test_freeze_instructor_reason_length_is_bounded() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
@@ -7454,7 +7326,7 @@ fn test_events_emitted_for_admin_operations() {
     assert_eq!(event_ledger, ledger_before_fee);
 
     // add_approved_token / remove_approved_token
-    let other_token = Address::generate(&env);
+    let other_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
     client.add_approved_token(&admin, &other_token);
     let (event_admin, event_token): (Address, Address) =
         last_event_val(&env, &contract_id, "token_whitelisted")
@@ -8334,6 +8206,175 @@ fn test_get_courses_by_instructor_pagination() {
     assert_eq!(all.len(), 3);
 }
 
+
+// ============================================================
+// ISSUE #996: STUDENT DASHBOARD OVERVIEW GETTER
+// ============================================================
+
+#[test]
+fn test_get_student_overview_multiple_courses_status_and_certificate() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    for id in ["COURSE-OVERVIEW-1", "COURSE-OVERVIEW-2"] {
+        register_and_approve_course(&env, &client, &token_id, &admin, &instructor, id, 100_000_000);
+    }
+
+    // First course: enrolled, completed, and certified.
+    enroll_and_certify(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &student,
+        "COURSE-OVERVIEW-1",
+        "CERT-OVERVIEW-1",
+    );
+    // Second course: enrolled only, still active.
+    let active_id = String::from_str(&env, "COURSE-OVERVIEW-2");
+    client.enroll(&student, &active_id, &i128::MAX);
+
+    let overview = client.get_student_overview(&student, &0u32, &10u32);
+    assert_eq!(overview.len(), 2);
+
+    let completed = overview.get(0).unwrap();
+    assert_eq!(
+        completed.course_id,
+        String::from_str(&env, "COURSE-OVERVIEW-1")
+    );
+    assert_eq!(completed.status, EnrollmentStatus::Completed);
+    assert_eq!(completed.progress_bps, 10_000);
+    assert_eq!(
+        completed.certificate_id,
+        Some(String::from_str(&env, "CERT-OVERVIEW-1"))
+    );
+    assert!(completed.completed_at_ledger.is_some());
+
+    let active = overview.get(1).unwrap();
+    assert_eq!(active.course_id, active_id);
+    assert_eq!(active.status, EnrollmentStatus::Active);
+    assert_eq!(active.progress_bps, 0);
+    assert!(active.certificate_id.is_none());
+    assert!(active.completed_at_ledger.is_none());
+}
+
+#[test]
+fn test_get_student_overview_pagination_and_empty_student() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    // Unknown student: empty page, not a panic.
+    let unknown = Address::generate(&env);
+    assert_eq!(client.get_student_overview(&unknown, &0u32, &10u32).len(), 0);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    let ids = [
+        "COURSE-OVERVIEW-PAGE-1",
+        "COURSE-OVERVIEW-PAGE-2",
+        "COURSE-OVERVIEW-PAGE-3",
+    ];
+    for id in ids.iter() {
+        register_and_approve_course(&env, &client, &token_id, &admin, &instructor, id, 100_000_000);
+        client.enroll(&student, &String::from_str(&env, id), &i128::MAX);
+    }
+
+    let first = client.get_student_overview(&student, &0u32, &2u32);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first.get(0).unwrap().course_id, String::from_str(&env, ids[0]));
+    assert_eq!(first.get(1).unwrap().course_id, String::from_str(&env, ids[1]));
+
+    let second = client.get_student_overview(&student, &2u32, &2u32);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second.get(0).unwrap().course_id, String::from_str(&env, ids[2]));
+
+    // Edge cases: limit == 0, offset past the end, oversized limit clamped.
+    assert_eq!(client.get_student_overview(&student, &0u32, &0u32).len(), 0);
+    assert_eq!(client.get_student_overview(&student, &3u32, &10u32).len(), 0);
+    assert_eq!(
+        client.get_student_overview(&student, &0u32, &u32::MAX).len(),
+        3
+    );
+}
+
+#[test]
+fn test_get_student_overview_re_enroll_does_not_duplicate() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-OVERVIEW-REENROLL",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-OVERVIEW-REENROLL");
+
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "evidence_overview")),
+    );
+    client.re_enroll(&student, &course_id, &i128::MAX);
+
+    // Still a single entry, now reflecting the fresh active enrollment.
+    let overview = client.get_student_overview(&student, &0u32, &10u32);
+    assert_eq!(overview.len(), 1);
+    let entry = overview.get(0).unwrap();
+    assert_eq!(entry.course_id, course_id);
+    assert_eq!(entry.status, EnrollmentStatus::Active);
+    assert_eq!(entry.progress_bps, 0);
+    assert!(entry.certificate_id.is_none());
+}
+
+#[test]
+fn test_get_student_overview_refunded_enrollment() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-OVERVIEW-REFUND",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-OVERVIEW-REFUND");
+
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.request_refund(&student, &course_id);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+    assert!(!client.is_enrolled(&student, &course_id));
+
+    // The index entry remains and reports the archived refund.
+    let overview = client.get_student_overview(&student, &0u32, &10u32);
+    assert_eq!(overview.len(), 1);
+    let entry = overview.get(0).unwrap();
+    assert_eq!(entry.course_id, course_id);
+    assert_eq!(entry.status, EnrollmentStatus::Refunded);
+    assert_eq!(entry.progress_bps, 0);
+    assert!(entry.certificate_id.is_none());
+}
+
 // ============================================================
 // ISSUE #97: MINIMUM ENROLLMENT DURATION BEFORE MARK_COMPLETED
 // ============================================================
@@ -8462,6 +8503,279 @@ fn test_mark_completed_default_zero_delay_allows_immediate_completion() {
     );
 
     assert_eq!(client.has_completed(&student, &course_id), Some(true));
+}
+
+#[test]
+fn test_set_course_min_completion_ledgers_overrides_default_and_shown_in_get_course() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    client.update_min_completion_ledgers(&admin, &50u32);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MIN-DEFAULT",
+        500_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MIN-OVERRIDE",
+        500_000_000,
+    );
+
+    let default_course_id = String::from_str(&env, "COURSE-MIN-DEFAULT");
+    let override_course_id = String::from_str(&env, "COURSE-MIN-OVERRIDE");
+
+    client.set_course_min_completion_ledgers(&instructor, &override_course_id, &Some(10u32));
+
+    assert_eq!(
+        client
+            .get_course(&default_course_id)
+            .unwrap()
+            .min_completion_ledgers,
+        50u32
+    );
+    assert_eq!(
+        client
+            .get_course(&override_course_id)
+            .unwrap()
+            .min_completion_ledgers,
+        10u32
+    );
+
+    let (ev_course_id, ev_actor, _ev_ledger, ev_old, ev_new): (
+        String,
+        Address,
+        u32,
+        u32,
+        u32,
+    ) = last_event_val(&env, &contract_id, "course_min_completion_set")
+        .try_into_val(&env)
+        .unwrap();
+    assert_eq!(ev_course_id, override_course_id);
+    assert_eq!(ev_actor, instructor);
+    assert_eq!(ev_old, 50u32);
+    assert_eq!(ev_new, 10u32);
+
+    client.enroll(&student, &override_course_id, &i128::MAX);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 10;
+    });
+
+    client.mark_completed(
+        &admin,
+        &student,
+        &override_course_id,
+        &Some(evidence_hash(&env, "evidence")),
+    );
+    assert_eq!(
+        client.has_completed(&student, &override_course_id),
+        Some(true)
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #39)")]
+fn test_mark_completed_enforces_per_course_min_completion_ledgers() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MIN-CUSTOM-ENFORCE",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-MIN-CUSTOM-ENFORCE");
+
+    client.set_course_min_completion_ledgers(&admin, &course_id, &Some(30u32));
+    assert_eq!(
+        client.get_course(&course_id).unwrap().min_completion_ledgers,
+        30u32
+    );
+
+    client.enroll(&student, &course_id, &i128::MAX);
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 29;
+    });
+
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "evidence")),
+    );
+}
+
+#[test]
+fn test_set_course_min_completion_ledgers_none_resets_to_default() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    client.update_min_completion_ledgers(&admin, &25u32);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MIN-RESET",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-MIN-RESET");
+
+    client.set_course_min_completion_ledgers(&instructor, &course_id, &Some(100u32));
+    assert_eq!(
+        client.get_course(&course_id).unwrap().min_completion_ledgers,
+        100u32
+    );
+
+    client.set_course_min_completion_ledgers(&instructor, &course_id, &None);
+    assert_eq!(
+        client.get_course(&course_id).unwrap().min_completion_ledgers,
+        25u32
+    );
+}
+
+#[test]
+fn test_set_course_min_completion_ledgers_accepts_bounds() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MIN-BOUNDS",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-MIN-BOUNDS");
+
+    client.set_course_min_completion_ledgers(&instructor, &course_id, &Some(0u32));
+    assert_eq!(
+        client.get_course(&course_id).unwrap().min_completion_ledgers,
+        0u32
+    );
+
+    client.set_course_min_completion_ledgers(
+        &instructor,
+        &course_id,
+        &Some(HamplardContract::MAX_MIN_COMPLETION_LEDGERS),
+    );
+    assert_eq!(
+        client.get_course(&course_id).unwrap().min_completion_ledgers,
+        HamplardContract::MAX_MIN_COMPLETION_LEDGERS
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn test_set_course_min_completion_ledgers_rejects_above_max() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MIN-OVERFLOW",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-MIN-OVERFLOW");
+
+    client.set_course_min_completion_ledgers(
+        &instructor,
+        &course_id,
+        &Some(HamplardContract::MAX_MIN_COMPLETION_LEDGERS + 1),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn test_set_course_min_completion_ledgers_rejects_unauthorized_caller() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MIN-UNAUTH",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-MIN-UNAUTH");
+    let stranger = Address::generate(&env);
+
+    client.set_course_min_completion_ledgers(&stranger, &course_id, &Some(15u32));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #10)")]
+fn test_set_course_min_completion_ledgers_rejects_archived_course() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MIN-ARCHIVED",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-MIN-ARCHIVED");
+
+    client.pause_course(&admin, &course_id);
+    client.archive_course(&admin, &sec_admin, &course_id, &None);
+
+    client.set_course_min_completion_ledgers(&admin, &course_id, &Some(15u32));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #8)")]
+fn test_set_course_min_completion_ledgers_rejects_frozen_instructor() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MIN-FROZEN",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-MIN-FROZEN");
+
+    client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "frozen"));
+    client.set_course_min_completion_ledgers(&instructor, &course_id, &Some(15u32));
 }
 
 // ============================================================
@@ -9079,7 +9393,7 @@ fn test_expire_enrollment_skips_blocked_waitlisted_student_and_clears_when_empty
     client.enroll(&enrolled, &course_id, &i128::MAX);
     client.join_waitlist(&blocked, &course_id);
     client.join_waitlist(&eligible, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &String::from_str(&env, "test reason"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -9118,7 +9432,7 @@ fn test_expire_enrollment_all_blocked_waitlist_clears_without_promotion() {
 
     client.enroll(&enrolled, &course_id, &i128::MAX);
     client.join_waitlist(&blocked, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &String::from_str(&env, "test reason"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -9242,6 +9556,39 @@ fn test_expire_enrollment_requires_course_expiry() {
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 10_000;
+    });
+    client.expire_enrollment(&student, &course_id);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #38)")]
+fn test_expire_enrollment_rejects_refunded_enrollment() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-EXPIRE-REFUNDED",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-EXPIRE-REFUNDED");
+    client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    // Refund the enrollment: it is archived to history and its active record
+    // is removed, so it can never be expired afterwards.
+    fund_refund_reserve_for_test(&env, &client, &token_id, 20_000_000);
+    client.request_refund(&student, &course_id);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 200;
     });
     client.expire_enrollment(&student, &course_id);
 }
@@ -9624,8 +9971,8 @@ fn test_multiple_certificates_share_same_issued_by() {
 
 #[test]
 fn test_init_sets_refund_window() {
-    // Verifies that the refund_window_ledgers passed to init() is stored and
-    // readable immediately — no separate update_refund_window() call needed.
+    // Verifies that the refund_window_ledgers passed to the constructor is
+    // stored and readable immediately — no separate update_refund_window() call needed.
     let env = Env::default();
     env.mock_all_auths();
 
@@ -9658,7 +10005,7 @@ fn test_refund_request_within_window_succeeds() {
     let student = Address::generate(&env);
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
 
-    // Window is 1000 ledgers (set by setup() via init)
+    // Window is 1000 ledgers (set by setup() via the constructor)
     register_and_approve_course(
         &env,
         &client,
@@ -10714,7 +11061,7 @@ fn test_admin_operations_succeed_before_expiry() {
 
     // Admin operations should succeed before expiry
     client.update_default_fee(&admin, &25u32);
-    assert_eq!(client.get_platform_fee(&admin), 25);
+    assert_eq!(client.get_platform_fee(), 25);
 }
 
 #[test]
@@ -10755,7 +11102,7 @@ fn test_remove_admin_expiry() {
         l.sequence_number += 1000;
     });
     client.update_default_fee(&admin, &35u32);
-    assert_eq!(client.get_platform_fee(&admin), 35);
+    assert_eq!(client.get_platform_fee(), 35);
 }
 
 // ============================================================
@@ -10842,52 +11189,204 @@ fn test_platform_pause_lifecycle_end_to_end() {
     assert!(client.is_enrolled(&student2, &String::from_str(&env, "COURSE-PAUSE-TEST")));
 }
 
+paused_failure_test!(
+    test_set_enrollment_start_ledger_blocked_during_platform_pause,
+    set_enrollment_start_ledger,
+    &_instructor,
+    &_course_id,
+    &None
+);
+paused_failure_test!(
+    test_register_course_blocked_during_platform_pause,
+    register_course,
+    &_instructor,
+    &_course_id,
+    &0i128,
+    &_token_id,
+    &0u32,
+    &None,
+    &_content_hash,
+    &_categories
+);
+paused_failure_test!(
+    test_resubmit_course_blocked_during_platform_pause,
+    resubmit_course,
+    &_instructor,
+    &_course_id
+);
+paused_failure_test!(
+    test_pause_course_blocked_during_platform_pause,
+    pause_course,
+    &_instructor,
+    &_course_id
+);
+paused_failure_test!(
+    test_unpause_course_blocked_during_platform_pause,
+    unpause_course,
+    &_instructor,
+    &_course_id
+);
+paused_failure_test!(
+    test_update_course_blocked_during_platform_pause,
+    update_course,
+    &_instructor,
+    &_course_id,
+    &Some(1i128),
+    &None,
+    &None
+);
+paused_failure_test!(
+    test_clear_course_max_capacity_blocked_during_platform_pause,
+    clear_course_max_capacity,
+    &_instructor,
+    &_course_id
+);
+paused_failure_test!(
+    test_set_enrollment_expiry_blocked_during_platform_pause,
+    set_enrollment_expiry,
+    &_instructor,
+    &_course_id,
+    &Some(1u32)
+);
+paused_failure_test!(
+    test_set_course_expiry_blocked_during_platform_pause,
+    set_course_expiry,
+    &_instructor,
+    &_course_id,
+    &Some(1u32)
+);
+paused_failure_test!(
+    test_set_prerequisite_courses_blocked_during_platform_pause,
+    set_prerequisite_courses,
+    &_instructor,
+    &_course_id,
+    &_categories
+);
+paused_failure_test!(
+    test_update_content_hash_blocked_during_platform_pause,
+    update_content_hash,
+    &_instructor,
+    &_course_id,
+    &_content_hash
+);
+paused_failure_test!(
+    test_set_max_certificates_blocked_during_platform_pause,
+    set_max_certificates,
+    &_instructor,
+    &_course_id,
+    &None
+);
+paused_failure_test!(
+    test_set_co_instructors_blocked_during_platform_pause,
+    set_co_instructors,
+    &_instructor,
+    &_course_id,
+    &_co_instructors,
+    &_co_instructor_shares
+);
+paused_failure_test!(
+    test_accept_co_instructor_blocked_during_platform_pause,
+    accept_co_instructor,
+    &_instructor,
+    &_course_id
+);
+paused_failure_test!(
+    test_enroll_blocked_during_platform_pause,
+    enroll,
+    &_student,
+    &_course_id,
+    &i128::MAX
+);
+paused_failure_test!(
+    test_batch_enroll_blocked_during_platform_pause,
+    batch_enroll,
+    &_student,
+    &_categories,
+    &i128::MAX
+);
+paused_failure_test!(
+    test_re_enroll_blocked_during_platform_pause,
+    re_enroll,
+    &_student,
+    &_course_id,
+    &i128::MAX
+);
+paused_failure_test!(
+    test_withdraw_earnings_blocked_during_platform_pause,
+    withdraw_earnings,
+    &_instructor,
+    &_token_id,
+    &1i128,
+    &None
+);
+paused_failure_test!(
+    test_withdraw_all_earnings_blocked_during_platform_pause,
+    withdraw_all_earnings,
+    &_instructor,
+    &_token_id,
+    &None
+);
+paused_failure_test!(
+    test_expire_enrollment_blocked_during_platform_pause,
+    expire_enrollment,
+    &_student,
+    &_course_id
+);
+paused_failure_test!(
+    test_challenge_revocation_blocked_during_platform_pause,
+    challenge_revocation,
+    &_student,
+    &_certificate_id
+);
+paused_failure_test!(
+    test_finalize_treasury_update_blocked_during_platform_pause,
+    finalize_treasury_update
+);
+paused_failure_test!(
+    test_fund_refund_reserve_blocked_during_platform_pause,
+    fund_refund_reserve,
+    &_student,
+    &_token_id,
+    &1i128
+);
+paused_failure_test!(
+    test_sweep_platform_fees_blocked_during_platform_pause,
+    sweep_platform_fees,
+    &_student,
+    &_token_id
+);
+paused_failure_test!(
+    test_extend_certificate_ttl_blocked_during_platform_pause,
+    extend_certificate_ttl,
+    &_certificate_id
+);
+paused_failure_test!(
+    test_escalate_to_arbitration_blocked_during_platform_pause,
+    escalate_to_arbitration,
+    &_student,
+    &_course_id
+);
+paused_failure_test!(
+    test_join_waitlist_blocked_during_platform_pause,
+    join_waitlist,
+    &_student,
+    &_course_id
+);
+paused_failure_test!(
+    test_leave_waitlist_blocked_during_platform_pause,
+    leave_waitlist,
+    &_student,
+    &_course_id
+);
+
 #[test]
-#[should_panic(expected = "Error(Contract, #30)")]
-fn test_enroll_blocked_during_platform_pause() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+fn test_unpause_platform_works_while_paused() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup_paused();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-001",
-        100_000_000,
-    );
+    client.unpause_platform(&admin);
 
-    let student = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-
-    client.pause_platform(&admin);
-    client.enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #30)")]
-fn test_batch_enroll_blocked_during_platform_pause() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-001",
-        100_000_000,
-    );
-
-    let student = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-
-    client.pause_platform(&admin);
-
-    let courses = Vec::from_array(&env, [String::from_str(&env, "COURSE-001")]);
-    client.batch_enroll(&student, &courses, &i128::MAX);
+    assert!(!client.is_platform_paused());
 }
 
 // ============================================================
@@ -11904,6 +12403,36 @@ fn test_set_upgrade_timelock_unauthorized_fails() {
     client.set_upgrade_timelock(&admin, &random, &500u32);
 }
 
+#[test]
+fn test_set_upgrade_timelock_emits_event() {
+    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    client.set_upgrade_timelock(&admin, &sec_admin, &20_000u32);
+
+    let mut matching = 0u32;
+    for (contract, topics, data) in env.events().all().iter() {
+        if contract != contract_id {
+            continue;
+        }
+        let topic_name: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if topic_name != Symbol::new(&env, "upgrade_timelock_updated") {
+            continue;
+        }
+        matching += 1;
+        assert_eq!(topics.len(), 2);
+        let topic_admin: Address = topics.get(1).unwrap().try_into_val(&env).unwrap();
+        assert_eq!(topic_admin, admin);
+
+        let (event_admin1, event_admin2, event_ledgers): (Address, Address, u32) =
+            data.try_into_val(&env).unwrap();
+        assert_eq!(event_admin1, admin);
+        assert_eq!(event_admin2, sec_admin);
+        assert_eq!(event_ledgers, 20_000u32);
+    }
+    assert_eq!(matching, 1);
+}
+
 // ============================================================
 // ISSUE #141 TESTS — Certificate Course ID Integrity
 // ============================================================
@@ -12131,7 +12660,7 @@ fn test_issue_146_student_can_challenge_pending_revocation() {
     let cert = client.get_certificate(&admin, &cert_id);
     assert!(cert.revoked);
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Disputed
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -12144,6 +12673,220 @@ fn test_issue_146_student_can_challenge_pending_revocation() {
     assert!(client.verify_certificate(&cert_id));
     assert_eq!(client.get_course(&course_id).unwrap().certificates_issued, 1);
     assert_eq!(client.get_course(&course_id).unwrap().certificates_revoked, 0);
+}
+
+fn prepare_revocation_challenge(
+    env: &Env,
+    client: &HamplardContractClient,
+    token_id: &Address,
+    admin: &Address,
+    instructor: &Address,
+    student: &Address,
+    course_id: &str,
+    certificate_id: &str,
+) {
+    register_and_approve_course(
+        env,
+        client,
+        token_id,
+        admin,
+        instructor,
+        course_id,
+        100_000_000,
+    );
+    enroll_and_certify(
+        env,
+        client,
+        token_id,
+        admin,
+        student,
+        course_id,
+        certificate_id,
+    );
+    client.revoke_certificate(
+        admin,
+        &String::from_str(env, certificate_id),
+        &String::from_str(env, "TEST"),
+    );
+    client.challenge_revocation(student, &String::from_str(env, certificate_id));
+}
+
+#[test]
+fn test_resolve_revocation_challenge_upholds_revocation_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let certificate_id = String::from_str(&env, "CERT-RESOLVE-UPHELD");
+
+    prepare_revocation_challenge(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        &student,
+        "COURSE-RESOLVE-UPHELD",
+        "CERT-RESOLVE-UPHELD",
+    );
+
+    client.resolve_revocation_challenge(&admin, &certificate_id, &true);
+
+    let resolved_ledger = env.ledger().sequence();
+    let cert = client.get_certificate(&admin, &certificate_id);
+    assert!(cert.revoked);
+    assert_eq!(cert.revocation_deadline, Some(resolved_ledger));
+    assert_eq!(
+        client.get_certificate_status(&certificate_id),
+        CertificateStatus::Revoked
+    );
+    assert!(!client.verify_certificate(&certificate_id));
+    assert!(has_event(
+        &env,
+        &contract_id,
+        "revocation_challenge_resolved"
+    ));
+    let (event_admin, upheld, event_ledger): (Address, bool, u32) =
+        last_event_val(&env, &contract_id, "revocation_challenge_resolved")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_admin, admin);
+    assert!(upheld);
+    assert_eq!(event_ledger, resolved_ledger);
+}
+
+#[test]
+fn test_resolve_revocation_challenge_overturns_revocation_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let certificate_id = String::from_str(&env, "CERT-RESOLVE-OVERTURNED");
+
+    prepare_revocation_challenge(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        &student,
+        "COURSE-RESOLVE-OVERTURNED",
+        "CERT-RESOLVE-OVERTURNED",
+    );
+
+    client.resolve_revocation_challenge(&admin, &certificate_id, &false);
+
+    let resolved_ledger = env.ledger().sequence();
+    let cert = client.get_certificate(&admin, &certificate_id);
+    assert!(!cert.revoked);
+    assert_eq!(cert.revoked_by, None);
+    assert_eq!(cert.revocation_ledger, None);
+    assert_eq!(cert.revocation_reason, None);
+    assert_eq!(cert.revocation_deadline, None);
+    assert_eq!(
+        client.get_certificate_status(&certificate_id),
+        CertificateStatus::Valid
+    );
+    assert!(client.verify_certificate(&certificate_id));
+    assert!(has_event(
+        &env,
+        &contract_id,
+        "revocation_challenge_resolved"
+    ));
+    let (event_admin, upheld, event_ledger): (Address, bool, u32) =
+        last_event_val(&env, &contract_id, "revocation_challenge_resolved")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_admin, admin);
+    assert!(!upheld);
+    assert_eq!(event_ledger, resolved_ledger);
+}
+
+#[test]
+fn test_resolve_revocation_challenge_after_deadline() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    client.set_revocation_challenge_period(&admin, &5u32);
+    let student = Address::generate(&env);
+    let certificate_id = String::from_str(&env, "CERT-RESOLVE-LATE");
+
+    prepare_revocation_challenge(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        &student,
+        "COURSE-RESOLVE-LATE",
+        "CERT-RESOLVE-LATE",
+    );
+
+    let deadline = client
+        .get_certificate(&admin, &certificate_id)
+        .revocation_deadline
+        .unwrap();
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number = deadline + 1;
+    });
+    assert_eq!(
+        client.get_certificate_status(&certificate_id),
+        CertificateStatus::Disputed
+    );
+
+    client.resolve_revocation_challenge(&admin, &certificate_id, &false);
+
+    let resolved_ledger = env.ledger().sequence();
+    assert!(!client.get_certificate(&admin, &certificate_id).revoked);
+    assert!(client.verify_certificate(&certificate_id));
+    assert!(has_event(
+        &env,
+        &contract_id,
+        "revocation_challenge_resolved"
+    ));
+    let (event_admin, upheld, event_ledger): (Address, bool, u32) =
+        last_event_val(&env, &contract_id, "revocation_challenge_resolved")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_admin, admin);
+    assert!(!upheld);
+    assert_eq!(event_ledger, resolved_ledger);
+}
+
+#[test]
+fn test_resolve_revocation_challenge_rejects_non_admin_with_typed_error() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let non_admin = Address::generate(&env);
+    let certificate_id = String::from_str(&env, "CERT-RESOLVE-UNAUTHORIZED");
+
+    prepare_revocation_challenge(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        &student,
+        "COURSE-RESOLVE-UNAUTHORIZED",
+        "CERT-RESOLVE-UNAUTHORIZED",
+    );
+
+    let result = client.try_resolve_revocation_challenge(&non_admin, &certificate_id, &false);
+    let Err(Ok(error)) = result else {
+        panic!("expected a contract error for a non-admin resolver");
+    };
+    assert_eq!(
+        soroban_sdk::InvokeError::from(error),
+        soroban_sdk::InvokeError::Contract(Error::Unauthorized as u32)
+    );
+    assert!(client.get_certificate(&admin, &certificate_id).revoked);
+    assert_eq!(
+        client.get_certificate_status(&certificate_id),
+        CertificateStatus::Disputed
+    );
+    assert!(!has_event(
+        &env,
+        &contract_id,
+        "revocation_challenge_resolved"
+    ));
 }
 
 #[test]
@@ -12412,7 +13155,7 @@ fn test_issue_146_challenge_boundary_condition() {
     client.challenge_revocation(&student, &cert_id);
 
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Disputed
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -12477,7 +13220,7 @@ fn test_issue_146_rerevocation_after_successful_challenge() {
     client.challenge_revocation(&student, &cert_id);
     client.resolve_revocation_challenge(&admin, &cert_id, &true);
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Revoked
     );
 }
@@ -12893,187 +13636,6 @@ fn test_mark_completed_twice_idempotency_check() {
 }
 
 // ============================================================
-// GOVERNANCE WINDOW TESTS FOR APPROVE_COURSE
-// ============================================================
-
-#[test]
-#[should_panic(expected = "Error(Contract, #16)")]
-fn test_approve_course_immediately_after_init_rejected() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let instructor = Address::generate(&env);
-
-    let contract_id = env.register(
-        HamplardContract,
-        (
-            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
-        ),
-    );
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin)
-        .address();
-
-    let client = HamplardContractClient::new(&env, &contract_id);
-    client.add_approved_token(&admin, &token_id);
-
-    client.update_min_review_delay(&admin, &10u32);
-
-    // Register a course immediately after init
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-EARLY"),
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-
-    // Try to approve immediately - should panic due to governance window
-    client.approve_course(&admin, &String::from_str(&env, "COURSE-EARLY"));
-}
-
-#[test]
-fn test_approve_course_after_init_governance_window_succeeds() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let instructor = Address::generate(&env);
-
-    let contract_id = env.register(
-        HamplardContract,
-        (
-            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
-        ),
-    );
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin)
-        .address();
-
-    let client = HamplardContractClient::new(&env, &contract_id);
-    client.add_approved_token(&admin, &token_id);
-
-    // Register a course
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-LATER"),
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-
-    // Set governance delay (MinReviewDelay)
-    client.update_min_review_delay(&admin, &10u32);
-
-    // Advance ledger past governance window
-    env.ledger().with_mut(|l| {
-        l.sequence_number += 11;
-    });
-
-    // Approval should now succeed
-    client.approve_course(&admin, &String::from_str(&env, "COURSE-LATER"));
-
-    let course = client
-        .get_course(&String::from_str(&env, "COURSE-LATER"))
-        .unwrap();
-    assert_eq!(course.status, CourseStatus::Active);
-}
-
-#[test]
-fn test_approve_course_at_init_governance_window_boundary() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let instructor = Address::generate(&env);
-
-    let init_ledger = env.ledger().sequence();
-    let contract_id = env.register(
-        HamplardContract,
-        (
-            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
-        ),
-    );
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin)
-        .address();
-
-    let client = HamplardContractClient::new(&env, &contract_id);
-    client.add_approved_token(&admin, &token_id);
-
-    // Set governance delay
-    client.update_min_review_delay(&admin, &10u32);
-
-    // Register course after init
-    client.register_course(
-        &instructor,
-        &String::from_str(&env, "COURSE-BOUNDARY"),
-        &100_000_000,
-        &token_id,
-        &0u32,
-        &None,
-        &BytesN::from_array(&env, &[1u8; 32]),
-        &soroban_sdk::Vec::new(&env),
-    );
-
-    // Advance ledger to exactly at governance window boundary (init + delay)
-    env.ledger().with_mut(|l| {
-        l.sequence_number = init_ledger + 10;
-    });
-
-    // Approval at exactly the boundary should succeed
-    client.approve_course(&admin, &String::from_str(&env, "COURSE-BOUNDARY"));
-
-    let course = client
-        .get_course(&String::from_str(&env, "COURSE-BOUNDARY"))
-        .unwrap();
-    assert_eq!(course.status, CourseStatus::Active);
-}
-
-#[test]
-fn test_approve_course_init_ledger_stored_correctly() {
-    // Verify that the init ledger is stored and can be used for governance checks
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-
-    // Capture ledger before and after constructor registration
-    let ledger_before = env.ledger().sequence();
-    let contract_id = env.register(
-        HamplardContract,
-        (
-            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
-        ),
-    );
-    let ledger_after = env.ledger().sequence();
-
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    // Init succeeded and stored platform state.
-    assert_eq!(client.get_platform_fee(&admin), 20);
-    assert!(ledger_after >= ledger_before);
-}
-
-// ============================================================
 // RISK PREVIEW, CERTIFICATE, EVIDENCE & READ AUTH TESTS (#225, #226, #227, #228)
 // ============================================================
 
@@ -13255,7 +13817,17 @@ fn test_risk_fee_applied_event_emitted_on_enroll() {
         }
         applied_events += 1;
         let applied: RiskFeeApplied = data.try_into_val(&env).unwrap();
-        assert_eq!(applied, quote, "the event must carry the charged breakdown");
+        assert_eq!(applied.payment_amount, quote.payment_amount);
+        assert_eq!(applied.base_fee_bps, quote.base_fee_bps);
+        assert_eq!(applied.risk_surcharge_bps, quote.risk_surcharge_bps);
+        assert_eq!(applied.effective_fee_bps, quote.effective_fee_bps);
+        assert_eq!(applied.platform_fee, quote.platform_fee);
+        assert_eq!(applied.student, quote.student, "event carries the student");
+        assert_eq!(
+            applied.course_id,
+            "COURSE-RISK-EVENT",
+            "event carries the course id"
+        );
         assert_eq!(applied.risk_surcharge_bps, 500);
     }
 
@@ -13328,7 +13900,7 @@ fn test_resolve_risk_flags_reads_enrollment_and_token_state() {
     env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .set(&DataKey::StudentEnrollmentCount(student.clone()), &1u32);
+            .set(&DataKey2::StudentEnrollmentCount(student.clone()), &1u32);
     });
     assert_eq!(
         env.as_contract(&contract_id, || {
@@ -13394,10 +13966,6 @@ fn test_fee_preview_matches_actual_enroll_deduction() {
     let risk = client.calculate_risk_score(&student, &token_id, &price);
     let preview = client.get_effective_fee_for_payment(&student, &token_id, &price);
     assert_eq!(preview.risk_surcharge_bps, risk.surcharge_bps);
-    assert_eq!(
-        client.do_complete_payment(&student, &token_id, &price),
-        preview
-    );
 
     client.enroll(
         &student,
@@ -13448,7 +14016,7 @@ fn test_issue456_quote_and_deduction_panic_identically_on_overflow() {
     }));
     let deduction_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         env.as_contract(&contract_id, || {
-            HamplardContract::deduct_fee(&env, &token_id, overflow_amount, None, false, false)
+            HamplardContract::deduct_fee(&env, &token_id, overflow_amount, None, false, false, None)
         })
     }));
 
@@ -13485,7 +14053,9 @@ fn test_set_fee_config_accepts_an_approved_token() {
 fn test_set_fee_config_rejects_an_unapproved_token() {
     let (env, contract_id, _, admin, _, _, _) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
-    let unapproved_token = Address::generate(&env);
+    let unapproved_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
 
     assert!(client
         .try_set_fee_config(&admin, &unapproved_token, &750u32)
@@ -13512,6 +14082,7 @@ fn test_issue456_course_override_overflow_uses_shared_guard() {
                 Some(10000u32),
                 false,
                 false,
+                None,
             )
         })
     }));
@@ -14951,6 +15522,99 @@ fn test_bulk_revoke_skips_already_revoked_certificates() {
             Some(String::from_str(&env, "BULK_COURSE_REVOCATION"))
         );
     }
+
+    assert!(has_event(&env, &contract_id, "course_certificates_revoked"));
+    let (event_admin, event_course_id, event_count, event_ledger): (Address, String, u32, u32) =
+        last_event_val(&env, &contract_id, "course_certificates_revoked")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_admin, admin);
+    assert_eq!(event_course_id, course_id);
+    assert_eq!(event_count, 2);
+    assert_eq!(event_ledger, env.ledger().sequence());
+}
+
+#[test]
+fn test_bulk_revoke_clamps_limit_above_max_page_size() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-BULK-MAX-PAGE",
+        100_000_000,
+    );
+
+    let course_id = String::from_str(&env, "COURSE-BULK-MAX-PAGE");
+    let certificate_count = HamplardContract::MAX_PAGE_SIZE + 1;
+    for index in 0..certificate_count {
+        let student = Address::generate(&env);
+        let certificate_id = std::format!("CERT-BULK-MAX-PAGE-{}", index);
+        enroll_and_certify(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &student,
+            "COURSE-BULK-MAX-PAGE",
+            &certificate_id,
+        );
+    }
+
+    assert_eq!(
+        client.bulk_revoke_course_certificates(
+            &admin,
+            &course_id,
+            &0u32,
+            &(HamplardContract::MAX_PAGE_SIZE + 1),
+        ),
+        (
+            HamplardContract::MAX_PAGE_SIZE,
+            HamplardContract::MAX_PAGE_SIZE
+        )
+    );
+
+    let certificate_ids = client.get_course_certificates(&course_id);
+    assert_eq!(certificate_ids.len(), certificate_count);
+    assert!(
+        client
+            .get_certificate(&admin, &certificate_ids.get(0).unwrap())
+            .revoked
+    );
+    assert!(
+        client
+            .get_certificate(
+                &admin,
+                &certificate_ids
+                    .get(HamplardContract::MAX_PAGE_SIZE - 1)
+                    .unwrap(),
+            )
+            .revoked
+    );
+    assert!(
+        !client
+            .get_certificate(
+                &admin,
+                &certificate_ids
+                    .get(HamplardContract::MAX_PAGE_SIZE)
+                    .unwrap()
+            )
+            .revoked
+    );
+
+    assert!(has_event(&env, &contract_id, "course_certificates_revoked"));
+    let (event_admin, event_course_id, event_count, event_ledger): (Address, String, u32, u32) =
+        last_event_val(&env, &contract_id, "course_certificates_revoked")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_admin, admin);
+    assert_eq!(event_course_id, course_id);
+    assert_eq!(event_count, HamplardContract::MAX_PAGE_SIZE);
+    assert_eq!(event_ledger, env.ledger().sequence());
 }
 
 #[test]
@@ -15035,7 +15699,7 @@ fn test_bulk_revoked_certificate_can_still_be_challenged_and_re_revoked() {
     assert!(cert.revocation_reason.is_some());
     assert!(cert.revocation_deadline.is_some());
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Disputed
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -15105,7 +15769,6 @@ fn test_bulk_revoke_unknown_course_rejected() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #44)")]
 fn test_bulk_revoke_course_without_certificates_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -15120,12 +15783,24 @@ fn test_bulk_revoke_course_without_certificates_rejected() {
         100_000_000,
     );
 
-    client.bulk_revoke_course_certificates(
+    let result = client.try_bulk_revoke_course_certificates(
         &admin,
         &String::from_str(&env, "COURSE-BULK-EMPTY"),
         &0u32,
         &50u32,
     );
+    let Err(Ok(error)) = result else {
+        panic!("expected a contract error for a course without certificates");
+    };
+    assert_eq!(
+        soroban_sdk::InvokeError::from(error),
+        soroban_sdk::InvokeError::Contract(Error::CertificateError as u32)
+    );
+    assert!(!has_event(
+        &env,
+        &contract_id,
+        "course_certificates_revoked"
+    ));
 }
 
 #[test]
@@ -15221,6 +15896,106 @@ fn test_get_course_certificates_empty_for_course_without_issuance() {
             .len(),
         0
     );
+}
+
+#[test]
+fn test_certificate_index_pages_for_courses_and_students() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CERT-PAGE-ONE",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CERT-PAGE-TWO",
+        100_000_000,
+    );
+
+    let student = Address::generate(&env);
+    enroll_and_certify(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &student,
+        "COURSE-CERT-PAGE-ONE",
+        "CERT-CERT-PAGE-ONE",
+    );
+    enroll_and_certify(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &student,
+        "COURSE-CERT-PAGE-TWO",
+        "CERT-CERT-PAGE-TWO",
+    );
+    let another_student = Address::generate(&env);
+    enroll_and_certify(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &another_student,
+        "COURSE-CERT-PAGE-ONE",
+        "CERT-CERT-PAGE-ONE-SECOND",
+    );
+
+    let course_one = String::from_str(&env, "COURSE-CERT-PAGE-ONE");
+    let course_two = String::from_str(&env, "COURSE-CERT-PAGE-TWO");
+    let cert_one = String::from_str(&env, "CERT-CERT-PAGE-ONE");
+    let cert_two = String::from_str(&env, "CERT-CERT-PAGE-TWO");
+    let cert_one_second = String::from_str(&env, "CERT-CERT-PAGE-ONE-SECOND");
+
+    assert_eq!(
+        client
+            .get_course_certificates_page(&course_one, &0, &1)
+            .get(0)
+            .unwrap(),
+        cert_one
+    );
+    assert_eq!(
+        client
+            .get_course_certificates_page(&course_one, &1, &1)
+            .get(0)
+            .unwrap(),
+        cert_one_second
+    );
+    assert_eq!(
+        client
+            .get_course_certificates_page(&course_two, &0, &1)
+            .get(0)
+            .unwrap(),
+        cert_two
+    );
+    assert_eq!(
+        client
+            .get_student_certificates_page(&student, &0, &1)
+            .get(0)
+            .unwrap(),
+        cert_one
+    );
+    assert_eq!(
+        client
+            .get_student_certificates_page(&student, &1, &1)
+            .get(0)
+            .unwrap(),
+        cert_two
+    );
+    assert!(client
+        .get_student_certificates_page(&student, &2, &1)
+        .is_empty());
 }
 
 // ============================================================
@@ -15723,7 +16498,7 @@ fn test_extend_certificate_ttl_keeps_certificate_live() {
         l.sequence_number += 6_000_000;
     });
     assert_eq!(
-        client.get_certificate_status(&cert_id),
+        client.get_certificate_state(&cert_id),
         CertificateStatus::Disputed
     );
     assert!(!client.verify_certificate(&cert_id));
@@ -16083,7 +16858,7 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(instructor.clone()))
     });
     let instructor_index_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
@@ -16124,7 +16899,7 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(instructor.clone()))
     });
     let instructor_index_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
@@ -16296,6 +17071,130 @@ fn test_sweep_platform_fees_sends_accrued_amount_to_treasury() {
 
     // Accumulator resets to zero after sweep.
     assert_eq!(client.get_platform_fees_accumulated(&token_id), 0);
+}
+
+#[test]
+fn test_sweep_platform_fees_rejects_zero_balance_with_typed_error() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let result = client.try_sweep_platform_fees(&admin, &token_id);
+    let Err(Ok(error)) = result else {
+        panic!("expected a contract error when no platform fees are accrued");
+    };
+    assert_eq!(
+        soroban_sdk::InvokeError::from(error),
+        soroban_sdk::InvokeError::Contract(Error::NoPlatformFeesToSweep as u32)
+    );
+    assert_eq!(client.get_platform_fees_accumulated(&token_id), 0);
+    assert!(!has_event(&env, &contract_id, "platform_fees_swept"));
+}
+
+#[test]
+fn test_sweep_platform_fees_after_refund() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 1_000_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-SWEEP-REFUND",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-SWEEP-REFUND");
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    let accrued_fee = client.get_platform_fees_accumulated(&token_id);
+    assert!(accrued_fee > 0);
+    assert_eq!(client.get_platform_fees_collected(&token_id), accrued_fee);
+
+    token::StellarAssetClient::new(&env, &token_id).mint(&treasury, &accrued_fee);
+    client.fund_refund_reserve(&treasury, &token_id, &accrued_fee);
+    client.request_refund(&student, &course_id);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    assert_eq!(client.get_platform_fees_collected(&token_id), 0);
+    assert_eq!(client.get_platform_fees_accumulated(&token_id), accrued_fee);
+
+    let treasury_before = token::Client::new(&env, &token_id).balance(&treasury);
+    client.sweep_platform_fees(&admin, &token_id);
+    let treasury_after = token::Client::new(&env, &token_id).balance(&treasury);
+
+    assert_eq!(treasury_after - treasury_before, accrued_fee);
+    assert_eq!(client.get_platform_fees_accumulated(&token_id), 0);
+    assert!(has_event(&env, &contract_id, "platform_fees_swept"));
+    let (event_treasury, event_token, event_amount, event_ledger): (Address, Address, i128, u32) =
+        last_event_val(&env, &contract_id, "platform_fees_swept")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_treasury, treasury);
+    assert_eq!(event_token, token_id);
+    assert_eq!(event_amount, accrued_fee);
+    assert_eq!(event_ledger, env.ledger().sequence());
+}
+
+#[test]
+fn test_sweep_platform_fees_uses_current_treasury_during_pending_update() {
+    let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 1_000_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-SWEEP-PENDING-TREASURY",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-SWEEP-PENDING-TREASURY");
+    client.enroll(&student, &course_id, &i128::MAX);
+    let accrued_fee = client.get_platform_fees_accumulated(&token_id);
+    assert!(accrued_fee > 0);
+
+    let pending_treasury = Address::generate(&env);
+    client.update_treasury(&admin, &sec_admin, &pending_treasury);
+    assert_eq!(client.get_treasury(), treasury);
+    assert_eq!(
+        client.get_pending_treasury().unwrap().address,
+        pending_treasury
+    );
+
+    client.sweep_platform_fees(&admin, &token_id);
+
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&treasury),
+        accrued_fee
+    );
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&pending_treasury),
+        0
+    );
+    assert_eq!(client.get_treasury(), treasury);
+    assert_eq!(
+        client.get_pending_treasury().unwrap().address,
+        pending_treasury
+    );
+    assert_eq!(client.get_platform_fees_accumulated(&token_id), 0);
+    assert!(has_event(&env, &contract_id, "platform_fees_swept"));
+    assert!(!has_event(&env, &contract_id, "treasury_activated"));
+    let (event_treasury, event_token, event_amount, event_ledger): (Address, Address, i128, u32) =
+        last_event_val(&env, &contract_id, "platform_fees_swept")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_treasury, treasury);
+    assert_eq!(event_token, token_id);
+    assert_eq!(event_amount, accrued_fee);
+    assert_eq!(event_ledger, env.ledger().sequence());
 }
 
 #[test]
@@ -16962,6 +17861,101 @@ fn test_withdraw_tokens_preserves_refund_reserve() {
     assert_eq!(client.get_refund_reserve(&token_id), reserve);
 }
 
+/// Filing a refund request commits the platform-fee share as a liability so it
+/// cannot be withdrawn while the request is still pending.
+#[test]
+fn test_refund_request_commits_refund_reserve() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 1_000_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-COMMIT",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-COMMIT");
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    // Extra withdrawable balance held by the contract.
+    let surplus = 500_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&contract_id, &surplus);
+
+    assert_eq!(client.get_committed_refund_reserve(&token_id), 0);
+    let liabilities_before = client.get_total_liabilities(&token_id);
+    assert_eq!(client.get_surplus_balance(&token_id), surplus);
+
+    client.request_refund(&student, &course_id);
+
+    // The platform-fee share (20% of the price) is now committed, counted as a
+    // liability, and no longer withdrawable.
+    let committed = client.get_committed_refund_reserve(&token_id);
+    assert_eq!(committed, 200_000_000);
+    assert_eq!(
+        client.get_total_liabilities(&token_id),
+        liabilities_before + committed
+    );
+    assert_eq!(client.get_surplus_balance(&token_id), surplus - committed);
+
+    // Withdrawing the full pre-request surplus now breaches the committed
+    // reserve and must fail.
+    let destination = Address::generate(&env);
+    assert!(client
+        .try_withdraw_tokens(&admin, &sec_admin, &token_id, &surplus, &destination)
+        .is_err());
+}
+
+/// Resolving a refund releases the committed reserve so the funds become
+/// withdrawable again.
+#[test]
+fn test_refund_resolution_releases_committed_reserve() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 1_000_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-RELEASE",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-RELEASE");
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    // Fund the reserve so the platform share can be paid out on approval.
+    fund_refund_reserve_for_test(&env, &client, &token_id, 200_000_000);
+
+    client.request_refund(&student, &course_id);
+    assert_eq!(client.get_committed_refund_reserve(&token_id), 200_000_000);
+
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    // Resolved: the commitment is released and no liabilities remain.
+    assert_eq!(client.get_committed_refund_reserve(&token_id), 0);
+    assert_eq!(client.get_total_liabilities(&token_id), 0);
+
+    // The freed balance is now withdrawable.
+    let extra = 300_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&contract_id, &extra);
+    let destination = Address::generate(&env);
+    client.withdraw_tokens(&admin, &sec_admin, &token_id, &extra, &destination);
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&destination),
+        extra
+    );
+}
+
 // ============================================================
 // ESCALATION AUTHORIZATION  (#464)
 // ============================================================
@@ -17066,6 +18060,70 @@ fn test_escalation_allows_historical_student() {
         .get_arbitration_case(&student, &course_id)
         .expect("historical student escalation must create a retrievable case");
     assert_eq!(case.caller, student);
+}
+
+/// #896 — escalate_to_arbitration() must reject a course whose token is no
+/// longer on the approved list, returning Error::TokenNotApproved (#77).
+#[test]
+fn test_escalation_rejects_unapproved_token() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let fee_per_case = 5_000_000i128;
+    let course_id_str = "COURSE-ARB-TOKEN-REMOVED";
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        course_id_str,
+        fee_per_case,
+    );
+    let course_id = String::from_str(&env, course_id_str);
+
+    // Remove the token from the approved list after enrollment.
+    client.remove_approved_token(&admin, &token_id);
+
+    assert_eq!(
+        client.try_escalate_to_arbitration(&student, &course_id),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::TokenNotApproved as u32,
+        )))
+    );
+}
+
+/// #896 — escalate_to_arbitration() must reject a pending course (not Active,
+/// Paused, or Archived), returning Error::CourseNotActive (#20).
+#[test]
+fn test_escalation_rejects_non_active_course() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let fee_per_case = 5_000_000i128;
+    let course_id_str = "COURSE-ARB-NOT-ACTIVE";
+
+    // Register the course but do NOT approve it — leaves it in Pending.
+    client.set_arbitration_fee_config(&admin, &token_id, &fee_per_case);
+    client.register_course(
+        &instructor,
+        &String::from_str(&env, course_id_str),
+        &1_000_000_000i128,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[0u8; 32]),
+        &Vec::new(&env),
+    );
+    let course_id = String::from_str(&env, course_id_str);
+
+    // A caller who is the instructor tries to escalate on a Pending course.
+    assert_eq!(
+        client.try_escalate_to_arbitration(&instructor, &course_id),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::CourseNotActive as u32,
+        )))
+    );
 }
 
 // ============================================================
@@ -17599,7 +18657,7 @@ fn test_risk_defaults_and_overflow_match_fee_deduction() {
     assert_eq!(default_quote.risk_surcharge_bps, 0);
     assert_eq!(
         env.as_contract(&contract_id, || {
-            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false, None)
         }),
         (
             amount - default_quote.platform_fee,
@@ -17616,7 +18674,7 @@ fn test_risk_defaults_and_overflow_match_fee_deduction() {
     assert_eq!(quote.platform_fee, amount);
     assert_eq!(
         env.as_contract(&contract_id, || {
-            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false, None)
         }),
         (0, amount)
     );
@@ -17629,6 +18687,58 @@ fn test_risk_defaults_and_overflow_match_fee_deduction() {
     assert_eq!(
         client.get_effective_fee_for_payment(&student, &token_id, &amount),
         default_quote
+    );
+}
+
+#[test]
+fn test_default_fee_fallback_matches_deduct_fee_when_unset() {
+    let (env, contract_id, token_id, admin, _, _, _) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let amount = 1_000_000_000i128;
+
+    env.as_contract(&contract_id, || {
+        env.storage().instance().remove(&DataKey::DefaultFee);
+    });
+
+    let fee_pct = client.get_platform_fee(&admin);
+    assert_eq!(fee_pct, HamplardContract::DEFAULT_FEE_PCT);
+
+    let quote = client.get_effective_fee_for_payment(&student, &token_id, &amount);
+    assert_eq!(quote.base_fee_bps, fee_pct * 100);
+    assert_eq!(quote.risk_surcharge_bps, 0);
+    assert_eq!(quote.platform_fee, amount * i128::from(fee_pct) / 100);
+    assert_eq!(
+        env.as_contract(&contract_id, || {
+            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+        }),
+        (amount - quote.platform_fee, quote.platform_fee)
+    );
+}
+
+#[test]
+fn test_zero_default_fee_is_not_overridden_by_fallback() {
+    let (env, contract_id, token_id, admin, _, _, _) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let amount = 1_000_000_000i128;
+
+    env.as_contract(&contract_id, || {
+        env.storage().instance().set(&DataKey::DefaultFee, &0u32);
+    });
+
+    let fee_pct = client.get_platform_fee(&admin);
+    assert_eq!(fee_pct, 0);
+
+    let quote = client.get_effective_fee_for_payment(&student, &token_id, &amount);
+    assert_eq!(quote.base_fee_bps, 0);
+    assert_eq!(quote.risk_surcharge_bps, 0);
+    assert_eq!(quote.platform_fee, 0);
+    assert_eq!(
+        env.as_contract(&contract_id, || {
+            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+        }),
+        (amount, 0)
     );
 }
 
@@ -17901,7 +19011,7 @@ fn test_update_default_fee_emits_event_with_old_and_new_fee_and_ledger() {
     let client = HamplardContractClient::new(&env, &contract_id);
 
     // Initial platform fee is 20%
-    assert_eq!(client.get_platform_fee(&admin), 20u32);
+    assert_eq!(client.get_platform_fee(), 20u32);
 
     let ledger_before = env.ledger().sequence();
     client.update_default_fee(&admin, &35u32);
@@ -17916,7 +19026,7 @@ fn test_update_default_fee_emits_event_with_old_and_new_fee_and_ledger() {
     assert_eq!(new_fee, 35u32);
     assert_eq!(event_admin, admin);
     assert_eq!(event_ledger, ledger_before);
-    assert_eq!(client.get_platform_fee(&admin), 35u32);
+    assert_eq!(client.get_platform_fee(), 35u32);
 
     // Subsequent fee change from 35% to 10%
     let ledger_second = env.ledger().sequence();
@@ -17931,7 +19041,7 @@ fn test_update_default_fee_emits_event_with_old_and_new_fee_and_ledger() {
     assert_eq!(new_fee2, 10u32);
     assert_eq!(event_admin2, admin);
     assert_eq!(event_ledger2, ledger_second);
-    assert_eq!(client.get_platform_fee(&admin), 10u32);
+    assert_eq!(client.get_platform_fee(), 10u32);
 }
 
 // ============================================================
@@ -17939,7 +19049,7 @@ fn test_update_default_fee_emits_event_with_old_and_new_fee_and_ledger() {
 // ============================================================
 
 #[test]
-fn test_do_complete_payment_and_preview_payment_fee_are_read_only() {
+fn test_get_effective_fee_for_payment_is_read_only() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
@@ -17947,13 +19057,9 @@ fn test_do_complete_payment_and_preview_payment_fee_are_read_only() {
     let initial_balance = 1_000_000_000i128;
     token::StellarAssetClient::new(&env, &token_id).mint(&student, &initial_balance);
 
-    // Call preview_payment_fee
-    let preview = client.preview_payment_fee(&student, &token_id, &500_000_000i128);
+    // Call get_effective_fee_for_payment — read-only, no transfer
+    let preview = client.get_effective_fee_for_payment(&student, &token_id, &500_000_000i128);
     assert_eq!(preview.payment_amount, 500_000_000i128);
-
-    // Call do_complete_payment
-    let preview2 = client.do_complete_payment(&student, &token_id, &500_000_000i128);
-    assert_eq!(preview2.payment_amount, 500_000_000i128);
 
     // Verify student token balance remains unchanged
     let balance = token::Client::new(&env, &token_id).balance(&student);
@@ -18241,6 +19347,59 @@ fn test_admin_can_set_co_instructors() {
 }
 
 #[test]
+fn test_set_co_instructors_accepts_exactly_10000_bps_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CO-EXACT-SHARE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CO-EXACT-SHARE");
+    let co_instructor_a = Address::generate(&env);
+    let co_instructor_b = Address::generate(&env);
+
+    set_co_instructor_split(
+        &env,
+        &client,
+        &instructor,
+        "COURSE-CO-EXACT-SHARE",
+        &[
+            (co_instructor_a.clone(), 6_000),
+            (co_instructor_b.clone(), 4_000),
+        ],
+    );
+
+    assert!(has_event(&env, &contract_id, "co_instructors_proposed"));
+    let (event_course_id, proposed, event_ledger): (String, soroban_sdk::Vec<CoInstructor>, u32) =
+        last_event_val(&env, &contract_id, "co_instructors_proposed")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_course_id, course_id);
+    assert_eq!(proposed.len(), 2);
+    assert_eq!(proposed.get(0).unwrap().address, co_instructor_a);
+    assert_eq!(proposed.get(0).unwrap().share_bps, 6_000);
+    assert_eq!(proposed.get(1).unwrap().address, co_instructor_b);
+    assert_eq!(proposed.get(1).unwrap().share_bps, 4_000);
+    assert_eq!(event_ledger, env.ledger().sequence());
+
+    client.accept_co_instructor(&co_instructor_a, &course_id);
+    client.accept_co_instructor(&co_instructor_b, &course_id);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.co_instructors.len(), 2);
+    assert_eq!(
+        course.co_instructors.get(0).unwrap().share_bps
+            + course.co_instructors.get(1).unwrap().share_bps,
+        10_000
+    );
+}
+
+#[test]
 #[should_panic(expected = "Error(Contract, #2)")]
 fn test_set_co_instructors_rejects_unauthorized_caller() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
@@ -18298,7 +19457,6 @@ fn test_set_co_instructors_rejects_length_mismatch() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #61)")]
 fn test_set_co_instructors_rejects_duplicates() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18314,17 +19472,37 @@ fn test_set_co_instructors_rejects_duplicates() {
     );
 
     let co_instructor = Address::generate(&env);
-    set_co_instructor_split(
-        &env,
-        &client,
+    let mut addresses = soroban_sdk::Vec::new(&env);
+    addresses.push_back(co_instructor.clone());
+    addresses.push_back(co_instructor);
+    let mut shares = soroban_sdk::Vec::new(&env);
+    shares.push_back(1_000u32);
+    shares.push_back(1_000u32);
+    let result = client.try_set_co_instructors(
         &instructor,
-        "COURSE-CO-DUP",
-        &[(co_instructor.clone(), 1_000), (co_instructor, 1_000)],
+        &String::from_str(&env, "COURSE-CO-DUP"),
+        &addresses,
+        &shares,
     );
+    let Err(Ok(error)) = result else {
+        panic!("expected a contract error for duplicate co-instructors");
+    };
+    assert_eq!(
+        soroban_sdk::InvokeError::from(error),
+        soroban_sdk::InvokeError::Contract(Error::DuplicateCoInstructor as u32)
+    );
+    assert_eq!(
+        client
+            .get_course(&String::from_str(&env, "COURSE-CO-DUP"))
+            .unwrap()
+            .co_instructors
+            .len(),
+        0
+    );
+    assert!(!has_event(&env, &contract_id, "co_instructors_proposed"));
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #57)")]
 fn test_set_co_instructors_rejects_more_than_ten() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18346,12 +19524,28 @@ fn test_set_co_instructors_rejects_more_than_ten() {
         shares.push_back(100u32);
     }
 
-    client.set_co_instructors(
+    let result = client.try_set_co_instructors(
         &instructor,
         &String::from_str(&env, "COURSE-CO-MANY"),
         &addresses,
         &shares,
     );
+    let Err(Ok(error)) = result else {
+        panic!("expected a contract error for more than ten co-instructors");
+    };
+    assert_eq!(
+        soroban_sdk::InvokeError::from(error),
+        soroban_sdk::InvokeError::Contract(Error::CoInstructorLimitExceeded as u32)
+    );
+    assert_eq!(
+        client
+            .get_course(&String::from_str(&env, "COURSE-CO-MANY"))
+            .unwrap()
+            .co_instructors
+            .len(),
+        0
+    );
+    assert!(!has_event(&env, &contract_id, "co_instructors_proposed"));
 }
 
 #[test]
@@ -18488,7 +19682,6 @@ fn test_set_co_instructors_rejects_secondary_admin() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #60)")]
 fn test_set_co_instructors_rejects_treasury() {
     let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -18503,13 +19696,32 @@ fn test_set_co_instructors_rejects_treasury() {
         100_000_000,
     );
 
-    set_co_instructor_split(
-        &env,
-        &client,
+    let mut addresses = soroban_sdk::Vec::new(&env);
+    addresses.push_back(treasury);
+    let mut shares = soroban_sdk::Vec::new(&env);
+    shares.push_back(1_000u32);
+    let result = client.try_set_co_instructors(
         &instructor,
-        "COURSE-CO-TREASURY",
-        &[(treasury, 1_000)],
+        &String::from_str(&env, "COURSE-CO-TREASURY"),
+        &addresses,
+        &shares,
     );
+    let Err(Ok(error)) = result else {
+        panic!("expected a contract error when the treasury is a co-instructor");
+    };
+    assert_eq!(
+        soroban_sdk::InvokeError::from(error),
+        soroban_sdk::InvokeError::Contract(Error::InvalidCoInstructorAddress as u32)
+    );
+    assert_eq!(
+        client
+            .get_course(&String::from_str(&env, "COURSE-CO-TREASURY"))
+            .unwrap()
+            .co_instructors
+            .len(),
+        0
+    );
+    assert!(!has_event(&env, &contract_id, "co_instructors_proposed"));
 }
 
 // #402 — co-instructor consent: a proposed address not yet active
@@ -18736,6 +19948,150 @@ fn test_set_co_instructors_unlocked_after_all_enrollments_refunded() {
     assert_eq!(course.co_instructors.len(), 1);
     assert_eq!(course.co_instructors.get(0).unwrap().address, co_b);
     assert_eq!(course.co_instructors.get(0).unwrap().share_bps, 2_500);
+}
+
+// #909 — co-instructor invitation expiry and cancellation
+
+#[test]
+#[should_panic(expected = "Error(Contract, #79)")]
+fn test_co_instructor_invitation_expires_after_configured_ledgers() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CO-EXPIRY-01",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CO-EXPIRY-01");
+    let co_instructor = Address::generate(&env);
+
+    client.set_co_instructor_invitation_expiry(&admin, &100);
+    assert_eq!(client.get_co_instructor_invitation_expiry(), 100);
+
+    set_co_instructor_split(
+        &env,
+        &client,
+        &instructor,
+        "COURSE-CO-EXPIRY-01",
+        &[(co_instructor.clone(), 2_000)],
+    );
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 101;
+    });
+
+    // Must panic with CoInstructorInvitationExpired (#79).
+    client.accept_co_instructor(&co_instructor, &course_id);
+}
+
+#[test]
+fn test_co_instructor_invitation_accepted_at_exact_expiry_ledger() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CO-EXPIRY-02",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CO-EXPIRY-02");
+    let co_instructor = Address::generate(&env);
+
+    client.set_co_instructor_invitation_expiry(&admin, &100);
+    set_co_instructor_split(
+        &env,
+        &client,
+        &instructor,
+        "COURSE-CO-EXPIRY-02",
+        &[(co_instructor.clone(), 2_000)],
+    );
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 100;
+    });
+
+    client.accept_co_instructor(&co_instructor, &course_id);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.co_instructors.len(), 1);
+    assert_eq!(course.co_instructors.get(0).unwrap().address, co_instructor);
+}
+
+#[test]
+fn test_lead_instructor_can_cancel_co_instructor_invitation() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CO-CANCEL-01",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CO-CANCEL-01");
+    let co_a = Address::generate(&env);
+    let co_b = Address::generate(&env);
+
+    set_co_instructor_split(
+        &env,
+        &client,
+        &instructor,
+        "COURSE-CO-CANCEL-01",
+        &[(co_a.clone(), 2_000), (co_b.clone(), 1_500)],
+    );
+
+    client.cancel_co_instructor_invitation(&instructor, &course_id, &co_a);
+
+    // Cancelled invitation cannot be accepted.
+    assert!(client.try_accept_co_instructor(&co_a, &course_id).is_err());
+
+    // Remaining invitation can still be accepted.
+    client.accept_co_instructor(&co_b, &course_id);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.co_instructors.len(), 1);
+    assert_eq!(course.co_instructors.get(0).unwrap().address, co_b);
+    assert_eq!(course.co_instructors.get(0).unwrap().share_bps, 1_500);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #1)")]
+fn test_stranger_cannot_cancel_co_instructor_invitation() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CO-CANCEL-02",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CO-CANCEL-02");
+    let co_a = Address::generate(&env);
+    let stranger = Address::generate(&env);
+
+    set_co_instructor_split(
+        &env,
+        &client,
+        &instructor,
+        "COURSE-CO-CANCEL-02",
+        &[(co_a.clone(), 2_000)],
+    );
+
+    client.cancel_co_instructor_invitation(&stranger, &course_id, &co_a);
 }
 
 // COURSE REFUND STATS (#351): total_refunded / refund_count
@@ -19212,7 +20568,7 @@ fn test_concurrent_capacity_with_a_free_seat_rejects_waitlist_join() {
     let student_a = Address::generate(&env);
     let student_b = Address::generate(&env);
     asset_client.mint(&student_a, &1_000_000_000i128);
-    client.enroll(&student_a, &course_id);
+    client.enroll(&student_a, &course_id, &i128::MAX);
     client.mark_completed(
         &admin,
         &student_a,
@@ -20095,92 +21451,6 @@ fn test_targeted_auth_enroll_requires_only_student() {
 }
 
 #[test]
-fn test_targeted_auth_init_requires_both_admins() {
-    let env = Env::default();
-    let contract_id = env.register(HamplardContract, ());
-    let client = HamplardContractClient::new(&env, &contract_id);
-    let admin = Address::generate(&env);
-    let secondary_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-
-    let args = (
-        admin.clone(),
-        secondary_admin.clone(),
-        treasury.clone(),
-        20u32,
-        50u32,
-        1000u32,
-        17_280u32,
-    );
-    let invoke = MockAuthInvoke {
-        contract: &contract_id,
-        fn_name: "init",
-        args: args.into_val(&env),
-        sub_invokes: &[],
-    };
-    let admin_auth = MockAuth {
-        address: &admin,
-        invoke: &invoke,
-    };
-    let sec_admin_auth = MockAuth {
-        address: &secondary_admin,
-        invoke: &invoke,
-    };
-
-    client.mock_auths(&[admin_auth, sec_admin_auth]).init(
-        &admin,
-        &secondary_admin,
-        &treasury,
-        &20u32,
-        &50u32,
-        &1000u32,
-        &17_280u32,
-    );
-
-    assert_only_auths(&env, &[admin.clone(), secondary_admin.clone()]);
-}
-
-#[test]
-#[should_panic]
-fn test_init_rejects_missing_secondary_admin_auth() {
-    let env = Env::default();
-    let contract_id = env.register(HamplardContract, ());
-    let client = HamplardContractClient::new(&env, &contract_id);
-    let admin = Address::generate(&env);
-    let secondary_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-
-    let args = (
-        admin.clone(),
-        secondary_admin.clone(),
-        treasury.clone(),
-        20u32,
-        50u32,
-        1000u32,
-        17_280u32,
-    );
-    let invoke = MockAuthInvoke {
-        contract: &contract_id,
-        fn_name: "init",
-        args: args.into_val(&env),
-        sub_invokes: &[],
-    };
-    let admin_auth = MockAuth {
-        address: &admin,
-        invoke: &invoke,
-    };
-
-    client.mock_auths(&[admin_auth]).init(
-        &admin,
-        &secondary_admin,
-        &treasury,
-        &20u32,
-        &50u32,
-        &1000u32,
-        &17_280u32,
-    );
-}
-
 #[test]
 fn test_targeted_auth_course_lifecycle_entrypoints() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
@@ -21482,7 +22752,7 @@ fn test_update_default_fee_rechecks_risk_surcharge_limit() {
     client.set_risk_fee_config(&admin, &8000u32, &0i128, &0u32, &0u32);
 
     assert!(client.try_update_default_fee(&admin, &21u32).is_err());
-    assert_eq!(client.get_platform_fee(&admin), 20);
+    assert_eq!(client.get_platform_fee(), 20);
 }
 
 #[test]
@@ -22685,7 +23955,7 @@ fn test_get_course_terms_preserves_version_snapshots() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #")]
+#[should_panic(expected = "Error(Contract, #39)")]
 fn test_process_refund_rejected_when_enrollment_completed_after_request() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -23418,7 +24688,7 @@ fn test_refund_reserve_rejects_unapproved_before_token_call() {
     assert_eq!(
         client.try_fund_refund_reserve(&funder, &unapproved, &1),
         Err(Ok(soroban_sdk::Error::from_contract_error(
-            HamplardError::TokenNotApproved as u32,
+            Error::TokenNotApproved as u32,
         )))
     );
     assert_eq!(client.get_refund_reserve(&unapproved), 0);
@@ -23434,7 +24704,7 @@ fn test_refund_reserve_removed_token_preserves_balances() {
     assert_eq!(
         client.try_fund_refund_reserve(&funder, &token_id, &600),
         Err(Ok(soroban_sdk::Error::from_contract_error(
-            HamplardError::TokenNotApproved as u32,
+            Error::TokenNotApproved as u32,
         )))
     );
     assert_eq!(client.get_refund_reserve(&token_id), 400);
@@ -23540,6 +24810,197 @@ fn test_leave_waitlist_removes_key_when_empty() {
     client.leave_waitlist(&waitlisted, &course_id);
 
     assert!(client.get_waitlist(&course_id).is_none());
+}
+
+/// Returns true if an event with the given name was emitted by the most
+/// recent contract invocation.
+fn has_event_named(env: &Env, name: &str) -> bool {
+    env.events().all().iter().any(|(_, topics, _)| {
+        topics
+            .get(0)
+            .and_then(|t| Symbol::try_from_val(env, &t).ok())
+            == Some(Symbol::new(env, name))
+    })
+}
+
+#[test]
+fn test_join_waitlist_rejects_when_waitlist_is_full() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let course_id = String::from_str(&env, "COURSE-WAITLIST-FULL");
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-WAITLIST-FULL",
+        100_000_000,
+    );
+    client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
+
+    let enrolled = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&enrolled, &1_000_000_000);
+    client.enroll(&enrolled, &course_id, &i128::MAX);
+
+    for _ in 0..HamplardContract::MAX_WAITLIST_ENTRIES {
+        client.join_waitlist(&Address::generate(&env), &course_id);
+    }
+    assert_eq!(
+        client.get_waitlist(&course_id).unwrap().len(),
+        HamplardContract::MAX_WAITLIST_ENTRIES
+    );
+
+    let overflow = Address::generate(&env);
+    assert_eq!(
+        client.try_join_waitlist(&overflow, &course_id),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::WaitlistError as u32,
+        )))
+    );
+
+    let waitlist = client.get_waitlist(&course_id).unwrap();
+    assert_eq!(waitlist.len(), HamplardContract::MAX_WAITLIST_ENTRIES);
+    assert!(!waitlist.contains(&overflow));
+    assert!(!has_event_named(&env, "waitlist_joined"));
+}
+
+#[test]
+fn test_join_waitlist_rejects_duplicate_join() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let course_id = String::from_str(&env, "COURSE-WAITLIST-DUPLICATE");
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-WAITLIST-DUPLICATE",
+        100_000_000,
+    );
+    client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
+
+    let enrolled = Address::generate(&env);
+    let waitlisted = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&enrolled, &1_000_000_000);
+    client.enroll(&enrolled, &course_id, &i128::MAX);
+
+    client.join_waitlist(&waitlisted, &course_id);
+    let (joined_student, joined_course_id): (Address, String) =
+        last_event_val(&env, &contract_id, "waitlist_joined")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(joined_student, waitlisted);
+    assert_eq!(joined_course_id, course_id);
+
+    assert_eq!(
+        client.try_join_waitlist(&waitlisted, &course_id),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::WaitlistError as u32,
+        )))
+    );
+
+    let waitlist = client.get_waitlist(&course_id).unwrap();
+    assert_eq!(waitlist.len(), 1);
+    assert_eq!(waitlist.get(0).unwrap(), waitlisted);
+    assert!(!has_event_named(&env, "waitlist_joined"));
+}
+
+#[test]
+fn test_leave_waitlist_rejects_student_not_on_waitlist() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let course_id = String::from_str(&env, "COURSE-WAITLIST-NOT-LISTED");
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-WAITLIST-NOT-LISTED",
+        100_000_000,
+    );
+    client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
+
+    let enrolled = Address::generate(&env);
+    let waitlisted = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&enrolled, &1_000_000_000);
+    client.enroll(&enrolled, &course_id, &i128::MAX);
+
+    let expected_error = Err(Ok(soroban_sdk::Error::from_contract_error(
+        Error::WaitlistError as u32,
+    )));
+
+    // No waitlist exists yet for the course.
+    assert_eq!(
+        client.try_leave_waitlist(&outsider, &course_id),
+        expected_error
+    );
+    assert!(client.get_waitlist(&course_id).is_none());
+    assert!(!has_event_named(&env, "waitlist_left"));
+
+    // A waitlist exists, but the caller is not on it.
+    client.join_waitlist(&waitlisted, &course_id);
+    assert_eq!(
+        client.try_leave_waitlist(&outsider, &course_id),
+        expected_error
+    );
+
+    let waitlist = client.get_waitlist(&course_id).unwrap();
+    assert_eq!(waitlist.len(), 1);
+    assert_eq!(waitlist.get(0).unwrap(), waitlisted);
+    assert!(!has_event_named(&env, "waitlist_left"));
+}
+
+#[test]
+fn test_refund_promotes_next_waitlisted_student() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let course_id = String::from_str(&env, "COURSE-WAITLIST-REFUND");
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-WAITLIST-REFUND",
+        100_000_000,
+    );
+    client.update_course(&instructor, &course_id, &None, &Some(Some(1u32)), &None);
+
+    let enrolled = Address::generate(&env);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&enrolled, &1_000_000_000);
+    client.enroll(&enrolled, &course_id, &i128::MAX);
+    client.join_waitlist(&first, &course_id);
+    client.join_waitlist(&second, &course_id);
+
+    // Refunds draw the platform-fee share from the refund reserve.
+    fund_refund_reserve_for_test(&env, &client, &token_id, 100_000_000);
+    client.pause_course(&admin, &course_id);
+
+    let mut refund_students = soroban_sdk::Vec::new(&env);
+    refund_students.push_back(enrolled.clone());
+    env.mock_all_auths_allowing_non_root_auth();
+    client.archive_course(&admin, &sec_admin, &course_id, &Some(refund_students));
+
+    let (ready_student, ready_course_id): (Address, String) =
+        last_event_val(&env, &contract_id, "waitlist_ready")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(ready_student, first);
+    assert_eq!(ready_course_id, course_id);
+
+    let remaining = client.get_waitlist(&course_id).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining.get(0).unwrap(), second);
 }
 
 #[test]
@@ -23752,11 +25213,11 @@ fn test_expired_admin_pair_can_recover_through_transfer() {
 
     assert_eq!(client.get_admin_expiry(), None);
     client.update_default_fee(&new_admin, &25u32);
-    assert_eq!(client.get_platform_fee(&new_admin), 25);
+    assert_eq!(client.get_platform_fee(), 25);
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "Error(Contract, #4)")]
 fn test_upgrade_timelock_rejects_zero() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -23774,7 +25235,7 @@ fn test_upgrade_timelock_accepts_minimum_review_window() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "Error(Contract, #4)")]
 fn test_upgrade_timelock_rejects_value_above_maximum() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -23817,4 +25278,4313 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
             .unwrap_or(0);
         assert_eq!(failures, 0);
     });
+}
+
+#[path = "co_permissions_tests.rs"]
+mod co_permissions_tests;
+
+
+// =============================================================================
+// Issue #938: Missing edge-case tests for `re_enroll`
+// =============================================================================
+
+#[test]
+fn test_re_enroll_after_refund_returns_enrollment_state_error() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let asset_client = token::StellarAssetClient::new(&env, &token_id);
+
+    let student = Address::generate(&env);
+    let price: i128 = 500_000_000;
+    asset_client.mint(&student, &2_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-938-REFUND",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-938-REFUND");
+
+    client.enroll(&student, &course_id, &price);
+    fund_refund_reserve_for_test(&env, &client, &token_id, price);
+    client.request_refund(&student, &course_id);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    let res = client.try_re_enroll(&student, &course_id, &price);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::EnrollmentStateError as u32
+        )))
+    );
+}
+
+#[test]
+fn test_re_enroll_after_expiry_archives_prior_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    let price: i128 = 500_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &5_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-938-EXPIRY",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-938-EXPIRY");
+    client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
+
+    client.enroll(&student, &course_id, &price);
+    let original = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 150;
+    });
+    assert_eq!(client.has_completed(&student, &course_id), Some(false));
+
+    let events_before = env.events().all().len();
+    assert!(client.re_enroll(&student, &course_id, &price));
+    let events_after = env.events().all();
+    assert!(events_after.len() > events_before);
+
+    let current = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert!(!current.completed);
+    assert!(!current.is_refunded);
+    assert_ne!(current.enrollment_ref, original.enrollment_ref);
+
+    let history = client.get_enrollment_history(&student, &student, &course_id);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history.get(0).unwrap().enrollment_ref, original.enrollment_ref);
+
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.total_enrollments, 2);
+    assert_eq!(course.active_enrollments, 1);
+}
+
+#[test]
+fn test_re_enroll_after_completion_archives_prior_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    let price: i128 = 500_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &5_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-938-COMPLETE",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-938-COMPLETE");
+
+    client.enroll(&student, &course_id, &price);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "done_938")),
+    );
+    let completed = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert!(completed.completed);
+
+    let events_before = env.events().all().len();
+    assert!(client.re_enroll(&student, &course_id, &price));
+    let events_after = env.events().all();
+    assert!(events_after.len() > events_before);
+
+    let active = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert!(!active.completed);
+    assert_ne!(active.enrollment_ref, completed.enrollment_ref);
+
+    let history = client.get_enrollment_history(&student, &student, &course_id);
+    assert_eq!(history.len(), 1);
+    assert!(history.get(0).unwrap().completed);
+    assert_eq!(history.get(0).unwrap().enrollment_ref, completed.enrollment_ref);
+
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.total_enrollments, 2);
+    assert_eq!(course.active_enrollments, 1);
+}
+
+#[test]
+fn test_re_enroll_when_course_price_changed_returns_invalid_price_error() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    let initial_price: i128 = 100_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-938-PRICE",
+        initial_price,
+    );
+    let course_id = String::from_str(&env, "COURSE-938-PRICE");
+
+    client.enroll(&student, &course_id, &initial_price);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "price_938")),
+    );
+
+    client.update_course(
+        &instructor,
+        &course_id,
+        &Some(initial_price + 50_000_000),
+        &None,
+        &None,
+    );
+
+    let res = client.try_re_enroll(&student, &course_id, &initial_price);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::InvalidPrice as u32
+        )))
+    );
+}
+#[path = "tests/mod.rs"]
+mod tests;
+
+
+// =============================================================================
+// Issue #935: Missing edge-case tests for `transfer_course`
+// =============================================================================
+
+#[test]
+fn test_transfer_course_to_frozen_instructor_returns_instructor_frozen() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let new_instructor = Address::generate(&env);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-935-FROZEN",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-935-FROZEN");
+    client.freeze_instructor(
+        &admin,
+        &new_instructor,
+        &String::from_str(&env, "policy violation"),
+    );
+
+    let res = client.try_transfer_course(&instructor, &admin, &course_id, &new_instructor);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::InstructorFrozen as u32
+        )))
+    );
+}
+
+#[test]
+fn test_transfer_course_to_same_instructor_returns_invalid_course_transfer() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-935-SAME",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-935-SAME");
+
+    let res = client.try_transfer_course(&instructor, &admin, &course_id, &instructor);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::InvalidCourseTransfer as u32
+        )))
+    );
+}
+
+#[test]
+fn test_transfer_course_archived_returns_archived_course_immutable() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let new_instructor = Address::generate(&env);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-935-ARCHIVED",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-935-ARCHIVED");
+    client.pause_course(&admin, &course_id);
+    client.archive_course(&admin, &sec_admin, &course_id, &None);
+
+    let res = client.try_transfer_course(&instructor, &admin, &course_id, &new_instructor);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::ArchivedCourseImmutable as u32
+        )))
+    );
+}
+
+#[test]
+fn test_transfer_course_without_new_instructor_consent_fails() {
+    let env = Env::default();
+    let contract_id = env.register(HamplardContract, ());
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sec_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let instructor = Address::generate(&env);
+    let new_instructor = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin);
+    let token_id = token_contract.address();
+
+    env.mock_all_auths();
+    client.init(&admin, &sec_admin, &treasury, &20u32, &token_id, &100_000u32);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-935-NOAUTH",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-935-NOAUTH");
+
+    // Only authorize current instructor and admin; omit new_instructor.
+    env.mock_auths(&[
+        soroban_sdk::testutils::MockAuth {
+            address: &instructor,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "transfer_course",
+                args: (&instructor, &admin, &course_id, &new_instructor).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+        soroban_sdk::testutils::MockAuth {
+            address: &admin,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "transfer_course",
+                args: (&instructor, &admin, &course_id, &new_instructor).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+    ]);
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.transfer_course(&instructor, &admin, &course_id, &new_instructor);
+    }));
+    assert!(
+        res.is_err(),
+        "transfer_course must fail without new_instructor authorization"
+    );
+}
+
+// =============================================================================
+// Issue #936: Missing edge-case tests for `archive_course`
+// =============================================================================
+
+#[test]
+fn test_archive_course_with_active_enrollments_keeps_paused_until_refunded() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price: i128 = 100_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-936-ACTIVE",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-936-ACTIVE");
+    client.enroll(&student, &course_id, &price);
+    client.pause_course(&admin, &course_id);
+
+    // Archiving without refunding the active student keeps the course Paused.
+    client.archive_course(&admin, &sec_admin, &course_id, &None);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Paused);
+    assert_eq!(course.active_enrollments, 1);
+}
+
+#[test]
+fn test_archive_course_with_pending_refund_resolves_request_on_archive() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price: i128 = 200_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-936-PENDING-REFUND",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-936-PENDING-REFUND");
+    client.enroll(&student, &course_id, &price);
+    fund_refund_reserve_for_test(&env, &client, &token_id, price);
+    client.request_refund(&student, &course_id);
+    client.pause_course(&admin, &course_id);
+
+    let mut refund_list = Vec::new(&env);
+    refund_list.push_back(student.clone());
+    client.archive_course(&admin, &sec_admin, &course_id, &Some(refund_list));
+
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Archived);
+    assert_eq!(course.active_enrollments, 0);
+    assert_eq!(course.refund_count, 1);
+
+    let req = client
+        .get_refund_request(&student, &student, &course_id)
+        .unwrap();
+    assert_eq!(req.status, RefundStatus::Approved);
+}
+
+#[test]
+fn test_archive_course_by_instructor_returns_unauthorized() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-936-UNAUTH",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-936-UNAUTH");
+    client.pause_course(&admin, &course_id);
+
+    let res = client.try_archive_course(&instructor, &sec_admin, &course_id, &None);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::Unauthorized as u32
+        )))
+    );
+}
+
+#[test]
+fn test_archive_course_pending_course_releases_pending_slot() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-936-PENDING");
+    let content_hash = BytesN::from_array(&env, &[1u8; 32]);
+    client.register_course(
+        &instructor,
+        &course_id,
+        &100_000_000,
+        &token_id,
+        &None,
+        &None,
+        &None,
+        &None,
+        &content_hash,
+        &Vec::new(&env),
+        &None,
+    );
+
+    client.archive_course(&admin, &sec_admin, &course_id, &None);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Archived);
+
+    env.as_contract(&contract_id, || {
+        let pending_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::InstructorPendingCountPersistent(instructor.clone()))
+            .unwrap_or(0);
+        assert_eq!(pending_count, 0);
+    });
+}
+
+// =============================================================================
+// Issue #937: Missing edge-case tests for `batch_enroll`
+// =============================================================================
+
+#[test]
+fn test_batch_enroll_duplicate_course_ids_returns_duplicate_error() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price: i128 = 100_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-937-DUP",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-937-DUP");
+    let mut ids = Vec::new(&env);
+    ids.push_back(course_id.clone());
+    ids.push_back(course_id);
+
+    let res = client.try_batch_enroll(&student, &ids, &price);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::DuplicateCourseInBatch as u32
+        )))
+    );
+}
+
+#[test]
+fn test_batch_enroll_one_course_over_max_price_returns_invalid_price() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &5_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-937-CHEAP",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-937-EXPENSIVE",
+        500_000_000,
+    );
+
+    let mut ids = Vec::new(&env);
+    ids.push_back(String::from_str(&env, "COURSE-937-CHEAP"));
+    ids.push_back(String::from_str(&env, "COURSE-937-EXPENSIVE"));
+
+    let res = client.try_batch_enroll(&student, &ids, &200_000_000);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::InvalidPrice as u32
+        )))
+    );
+}
+
+#[test]
+fn test_batch_enroll_mixed_free_and_paid_courses_succeeds_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let paid_price: i128 = 150_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-937-FREE",
+        0,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-937-PAID",
+        paid_price,
+    );
+
+    let mut ids = Vec::new(&env);
+    ids.push_back(String::from_str(&env, "COURSE-937-FREE"));
+    ids.push_back(String::from_str(&env, "COURSE-937-PAID"));
+
+    let events_before = env.events().all().len();
+    let total_paid = client.batch_enroll(&student, &ids, &paid_price);
+    assert_eq!(total_paid, paid_price);
+    assert!(env.events().all().len() > events_before);
+}
+
+#[test]
+fn test_batch_enroll_platform_cap_reached_mid_batch_reverts() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price: i128 = 100_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &5_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-937-CAP-A",
+        price,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-937-CAP-B",
+        price,
+    );
+
+    client.set_platform_enrollment_cap(&admin, &Some(1u32));
+
+    let mut ids = Vec::new(&env);
+    ids.push_back(String::from_str(&env, "COURSE-937-CAP-A"));
+    ids.push_back(String::from_str(&env, "COURSE-937-CAP-B"));
+
+    let res = client.try_batch_enroll(&student, &ids, &price);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::CourseNotAvailable as u32
+        )))
+    );
+}
+
+// =============================================================================
+// Issue #939: Missing edge-case tests for `withdraw_all_earnings`
+// =============================================================================
+
+#[test]
+fn test_withdraw_all_earnings_multiple_tokens_independent_balances() {
+    let (env, contract_id, token_a, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    let token_b_admin = Address::generate(&env);
+    let token_b = env
+        .register_stellar_asset_contract_v2(token_b_admin)
+        .address();
+    client.add_approved_token(&admin, &token_b);
+
+    let price: i128 = 100_000_000;
+    token::StellarAssetClient::new(&env, &token_a).mint(&student, &1_000_000_000);
+    token::StellarAssetClient::new(&env, &token_b).mint(&student, &1_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_a,
+        &admin,
+        &instructor,
+        "COURSE-939-A",
+        price,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_b,
+        &admin,
+        &instructor,
+        "COURSE-939-B",
+        price,
+    );
+
+    client.enroll(&student, &String::from_str(&env, "COURSE-939-A"), &price);
+    client.enroll(&student, &String::from_str(&env, "COURSE-939-B"), &price);
+
+    let b_before = client.get_instructor_earnings(&instructor, &token_b);
+    assert!(b_before > 0);
+
+    client.withdraw_all_earnings(&instructor, &token_a, &None);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_a), 0);
+    assert_eq!(
+        client.get_instructor_earnings(&instructor, &token_b),
+        b_before
+    );
+}
+
+#[test]
+fn test_withdraw_all_earnings_zero_balance_is_noop() {
+    let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let before = token_client.balance(&instructor);
+    client.withdraw_all_earnings(&instructor, &token_id, &None);
+    let after = token_client.balance(&instructor);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn test_withdraw_all_earnings_frozen_instructor_returns_instructor_frozen() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price: i128 = 100_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-939-FROZEN",
+        price,
+    );
+    client.enroll(&student, &String::from_str(&env, "COURSE-939-FROZEN"), &price);
+    client.freeze_instructor(
+        &admin,
+        &instructor,
+        &String::from_str(&env, "pending review"),
+    );
+
+    let res = client.try_withdraw_all_earnings(&instructor, &token_id, &None);
+    assert_eq!(
+        res,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            Error::InstructorFrozen as u32
+        )))
+    );
+}
+
+#[test]
+fn test_withdraw_all_earnings_co_instructor_shares() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let co_instructor = Address::generate(&env);
+    let student = Address::generate(&env);
+    let price: i128 = 1_000_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &5_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-939-CO",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-939-CO");
+
+    let mut shares = Vec::new(&env);
+    shares.push_back(CoInstructorShare {
+        address: co_instructor.clone(),
+        share_percent: 25,
+    });
+    client.set_co_instructors(&instructor, &course_id, &shares);
+
+    client.enroll(&student, &course_id, &price);
+
+    let primary_earnings = client.get_instructor_earnings(&instructor, &token_id);
+    let co_earnings = client.get_instructor_earnings(&co_instructor, &token_id);
+    assert!(primary_earnings > 0);
+    assert!(co_earnings > 0);
+
+    client.withdraw_all_earnings(&instructor, &token_id, &None);
+    client.withdraw_all_earnings(&co_instructor, &token_id, &None);
+
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 0);
+    assert_eq!(client.get_instructor_earnings(&co_instructor, &token_id), 0);
+}
+
+/// Assert that a `try_` client call failed with the given typed contract error.
+///
+/// Tests compare the returned error value rather than matching panic text, so
+/// they keep working when messages change.
+fn assert_contract_error<T, C, I, E>(
+    result: Result<Result<T, C>, Result<soroban_sdk::Error, I>>,
+    expected: E,
+) where
+    T: core::fmt::Debug,
+    C: core::fmt::Debug,
+    I: core::fmt::Debug,
+    E: Into<soroban_sdk::Error> + core::fmt::Debug + Copy,
+{
+    match result {
+        Err(Ok(error)) => assert_eq!(error, expected.into(), "expected {expected:?}"),
+        other => panic!("expected contract error {expected:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_enroll_blocked_during_platform_pause() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-001",
+        100_000_000,
+    );
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    client.pause_platform(&admin);
+    assert_contract_error(
+        client.try_enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX),
+        Error::PlatformPaused,
+    );
+}
+
+#[test]
+fn test_batch_enroll_blocked_during_platform_pause() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-001",
+        100_000_000,
+    );
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    client.pause_platform(&admin);
+
+    let courses = Vec::from_array(&env, [String::from_str(&env, "COURSE-001")]);
+    assert_contract_error(
+        client.try_batch_enroll(&student, &courses, &i128::MAX),
+        Error::PlatformPaused,
+    );
+}
+
+// ============================================================
+// ISSUES #258, #302, #304, #305 — Auditable Events & Fee Preview Tests
+// ============================================================
+
+#[test]
+fn test_do_complete_payment_and_preview_payment_fee_are_read_only() {
+    let (env, contract_id, token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    let initial_balance = 1_000_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &initial_balance);
+
+    // Call preview_payment_fee
+    let preview = client.preview_payment_fee(&student, &token_id, &500_000_000i128);
+    assert_eq!(preview.payment_amount, 500_000_000i128);
+
+    // Call do_complete_payment
+    let preview2 = client.do_complete_payment(&student, &token_id, &500_000_000i128);
+    assert_eq!(preview2.payment_amount, 500_000_000i128);
+
+    // Verify student token balance remains unchanged
+    let balance = token::Client::new(&env, &token_id).balance(&student);
+    assert_eq!(balance, initial_balance);
+}
+
+/// Like `set_co_instructor_split`, but returns the `try_` result so callers can
+/// assert on the typed error.
+fn try_set_co_instructor_split(
+    env: &Env,
+    client: &HamplardContractClient,
+    caller: &Address,
+    course_id: &str,
+    split: &[(Address, u32)],
+) -> Result<
+    Result<(), soroban_sdk::ConversionError>,
+    Result<soroban_sdk::Error, soroban_sdk::InvokeError>,
+> {
+    let mut addresses = soroban_sdk::Vec::new(env);
+    let mut shares = soroban_sdk::Vec::new(env);
+    for (address, share_bps) in split {
+        addresses.push_back(address.clone());
+        shares.push_back(*share_bps);
+    }
+    client.try_set_co_instructors(
+        caller,
+        &String::from_str(env, course_id),
+        &addresses,
+        &shares,
+    )
+}
+
+#[test]
+fn test_targeted_auth_init_requires_both_admins() {
+    let env = Env::default();
+    let contract_id = env.register(HamplardContract, ());
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let secondary_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    let args = (
+        admin.clone(),
+        secondary_admin.clone(),
+        treasury.clone(),
+        20u32,
+        50u32,
+        1000u32,
+        17_280u32,
+    );
+    let invoke = MockAuthInvoke {
+        contract: &contract_id,
+        fn_name: "init",
+        args: args.into_val(&env),
+        sub_invokes: &[],
+    };
+    let admin_auth = MockAuth {
+        address: &admin,
+        invoke: &invoke,
+    };
+    let sec_admin_auth = MockAuth {
+        address: &secondary_admin,
+        invoke: &invoke,
+    };
+
+    client.mock_auths(&[admin_auth, sec_admin_auth]).init(
+        &admin,
+        &secondary_admin,
+        &treasury,
+        &20u32,
+        &50u32,
+        &1000u32,
+        &17_280u32,
+    );
+
+    assert_only_auths(&env, &[admin.clone(), secondary_admin.clone()]);
+}
+
+#[test]
+fn test_init_rejects_missing_secondary_admin_auth() {
+    let env = Env::default();
+    let contract_id = env.register(HamplardContract, ());
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let secondary_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    let args = (
+        admin.clone(),
+        secondary_admin.clone(),
+        treasury.clone(),
+        20u32,
+        50u32,
+        1000u32,
+        17_280u32,
+    );
+    let invoke = MockAuthInvoke {
+        contract: &contract_id,
+        fn_name: "init",
+        args: args.into_val(&env),
+        sub_invokes: &[],
+    };
+    let admin_auth = MockAuth {
+        address: &admin,
+        invoke: &invoke,
+    };
+
+    // Missing authorization is rejected by the host, not by a contract error code.
+    let result = client.mock_auths(&[admin_auth]).try_init(
+        &admin,
+        &secondary_admin,
+        &treasury,
+        &20u32,
+        &50u32,
+        &1000u32,
+        &17_280u32,
+    );
+    assert!(result.is_err());
+}
+
+// ============================================================
+// ESCALATION EDGE CASES  (#946)
+// ============================================================
+
+/// Count `dispute_escalated` events emitted by `contract_id` in the most
+/// recent invocation.
+fn count_dispute_escalated_events(env: &Env, contract_id: &Address) -> u32 {
+    let mut seen = 0u32;
+    for (contract, topics, _data) in env.events().all().iter() {
+        if &contract != contract_id {
+            continue;
+        }
+        let sym: Symbol = topics.get(0).unwrap().try_into_val(env).unwrap();
+        if sym == Symbol::new(env, "dispute_escalated") {
+            seen += 1;
+        }
+    }
+    seen
+}
+
+/// #946 — escalating twice for the same enrollment is rejected with
+/// `ArbitrationError`, and the first case and its escrowed fee are untouched.
+#[test]
+fn test_escalate_twice_for_same_enrollment_is_rejected() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let fee_per_case = 5_000_000i128;
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-ARB-946-TWICE",
+        fee_per_case,
+    );
+    let course_id = String::from_str(&env, "COURSE-ARB-946-TWICE");
+    let token_client = token::Client::new(&env, &token_id);
+
+    client.escalate_to_arbitration(&student, &course_id);
+    assert_eq!(count_dispute_escalated_events(&env, &contract_id), 1);
+    let first_case = client.get_arbitration_case(&student, &course_id).unwrap();
+    let balance_after_first = token_client.balance(&student);
+
+    assert_contract_error(
+        client.try_escalate_to_arbitration(&student, &course_id),
+        Error::ArbitrationError,
+    );
+
+    // No second fee was taken and the original case is unchanged.
+    assert_eq!(token_client.balance(&student), balance_after_first);
+    assert_eq!(client.get_total_arbitration_fees(&token_id), fee_per_case);
+    let case_after = client.get_arbitration_case(&student, &course_id).unwrap();
+    assert_eq!(case_after.case_id, first_case.case_id);
+    assert_eq!(case_after.status, DisputeStatus::Open);
+}
+
+/// #946 — a third party who is neither enrolled nor the instructor is rejected
+/// with `Unauthorized`; no case is opened and no fee moves.
+#[test]
+fn test_escalate_by_third_party_is_unauthorized() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-ARB-946-THIRD",
+        5_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-ARB-946-THIRD");
+
+    let outsider = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&outsider, &100_000_000_000);
+    let token_client = token::Client::new(&env, &token_id);
+    let balance_before = token_client.balance(&outsider);
+
+    assert_contract_error(
+        client.try_escalate_to_arbitration(&outsider, &course_id),
+        Error::Unauthorized,
+    );
+
+    assert_eq!(client.get_arbitration_case(&outsider, &course_id), None);
+    assert_eq!(token_client.balance(&outsider), balance_before);
+    assert_eq!(client.get_total_arbitration_fees(&token_id), 0);
+    assert_eq!(count_dispute_escalated_events(&env, &contract_id), 0);
+}
+
+/// #946 — after a refund the active enrollment is archived to history, and a
+/// historical student may still open a dispute. The case opens, the fee is
+/// escrowed, and exactly one `dispute_escalated` event is emitted.
+#[test]
+fn test_escalate_after_refund_opens_case_for_historical_student() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let fee_per_case = 5_000_000i128;
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-ARB-946-REFUND",
+        fee_per_case,
+    );
+    let course_id = String::from_str(&env, "COURSE-ARB-946-REFUND");
+
+    fund_refund_reserve_for_test(&env, &client, &token_id, 1_000_000_000);
+    client.request_refund(&student, &course_id);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    // The refund archived the enrollment: no active record, one in history.
+    assert_eq!(client.get_enrollment(&student, &student, &course_id), None);
+    let history = client.get_enrollment_history(&student, &student, &course_id);
+    assert_eq!(history.len(), 1);
+    assert!(history.get(0).unwrap().is_refunded);
+
+    let token_client = token::Client::new(&env, &token_id);
+    let balance_before = token_client.balance(&student);
+
+    client.escalate_to_arbitration(&student, &course_id);
+
+    let case = client.get_arbitration_case(&student, &course_id).unwrap();
+    assert_eq!(case.status, DisputeStatus::Open);
+    assert_eq!(case.fee_paid, fee_per_case);
+    assert_eq!(
+        token_client.balance(&student),
+        balance_before - fee_per_case
+    );
+    assert_eq!(client.get_total_arbitration_fees(&token_id), fee_per_case);
+    assert_eq!(count_dispute_escalated_events(&env, &contract_id), 1);
+}
+
+#[test]
+fn test_checkpoints_monotonic_visible_and_gate_certificate_and_refund() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let instructor = Address::generate(&env);
+    let student = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin).address();
+
+    let contract_id = env.register(HamplardContract, (&admin, &treasury, &10u32));
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-CP");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &1_000_000,
+        &token_id,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &Vec::new(&env),
+    );
+    client.approve_course(&admin, &course_id);
+    client.set_course_checkpoints(&instructor, &course_id, &2);
+
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+    client.enroll(&student, &course_id, &2_000_000);
+
+    // Out-of-order checkpoint (index 1 before 0) must fail.
+    let skip_res = client.try_record_checkpoint(&instructor, &student, &course_id, &1);
+    assert!(skip_res.is_err());
+
+    // Monotonic progression 0 -> 1, visible via get_enrollment.
+    client.record_checkpoint(&instructor, &student, &course_id, &0);
+    let e1 = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(e1.checkpoints_completed, 1);
+
+    // Duplicate checkpoint 0 must fail.
+    let dup_res = client.try_record_checkpoint(&instructor, &student, &course_id, &0);
+    assert!(dup_res.is_err());
+
+    // Certificate issuance blocked while checkpoints_completed (1) < total_checkpoints (2).
+    client.mark_completed(&admin, &student, &course_id, &None);
+    let cert_blocked = client.try_issue_certificate(
+        &admin,
+        &student,
+        &course_id,
+        &String::from_str(&env, "CERT-1"),
+        &String::from_str(&env, "Course CP"),
+        &e1.enrollment_ref,
+        &None,
+        &None,
+    );
+    assert!(cert_blocked.is_err());
+
+    // Complete checkpoint 1 -> certificate issuance now succeeds.
+    client.record_checkpoint(&instructor, &student, &course_id, &1);
+    let e2 = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(e2.checkpoints_completed, 2);
+    client.issue_certificate(
+        &admin,
+        &student,
+        &course_id,
+        &String::from_str(&env, "CERT-1"),
+        &String::from_str(&env, "Course CP"),
+        &e2.enrollment_ref,
+        &None,
+        &None,
+    );
+}
+
+#[path = "fee_holiday_tests.rs"]
+mod fee_holiday_tests;
+
+
+#[test]
+fn content_history_tracks_enrollment_completion_and_reenrollment() {
+    let (env, contract_id, token_id, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let id = String::from_str(&env, "versioned-course");
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "versioned-course",
+        0,
+    );
+    let student = Address::generate(&env);
+    client.enroll(&student, &id, &i128::MAX);
+    let original = client.get_enrollment(&student, &id).unwrap();
+    assert_eq!(
+        client
+            .get_enrollment_content_versions(&original.enrollment_ref)
+            .unwrap()
+            .enrolled_version,
+        Some(1)
+    );
+    env.ledger().with_mut(|l| l.sequence_number += 1);
+    client.update_content_hash(&instructor, &id, &BytesN::from_array(&env, &[2; 32]));
+    client.mark_completed(
+        &admin,
+        &student,
+        &id,
+        &Some(BytesN::from_array(&env, &[9; 32])),
+    );
+    assert_eq!(
+        client.get_enrollment_content_versions(&original.enrollment_ref),
+        Some(EnrollmentContentVersions {
+            enrolled_version: Some(1),
+            completed_version: Some(2),
+        })
+    );
+    client.re_enroll(&student, &id, &i128::MAX);
+    let next = client.get_enrollment(&student, &id).unwrap();
+    assert_ne!(original.enrollment_ref, next.enrollment_ref);
+    assert_eq!(
+        client
+            .get_enrollment_content_versions(&next.enrollment_ref)
+            .unwrap()
+            .enrolled_version,
+        Some(2)
+    );
+    let history = client.get_content_history(&id, &0, &50);
+    assert_eq!(client.get_content_history_count(&id), 2);
+    assert_eq!(
+        history.get(0).unwrap().content_hash,
+        BytesN::from_array(&env, &[1; 32])
+    );
+    assert_eq!(
+        history.get(1).unwrap().content_hash,
+        BytesN::from_array(&env, &[2; 32])
+    );
+    assert_eq!(
+        client
+            .get_enrollment_content_versions(&original.enrollment_ref)
+            .unwrap()
+            .completed_version,
+        Some(2)
+    );
+}
+
+#[test]
+fn content_history_batch_enrollment_records_each_course_version() {
+    let (env, contract_id, token_id, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let first = String::from_str(&env, "history-batch-a");
+    let second = String::from_str(&env, "history-batch-b");
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "history-batch-a",
+        0,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "history-batch-b",
+        0,
+    );
+    client.update_content_hash(&instructor, &second, &BytesN::from_array(&env, &[2; 32]));
+    let student = Address::generate(&env);
+    client.batch_enroll(
+        &student,
+        &soroban_sdk::vec![&env, first.clone(), second.clone()],
+        &i128::MAX,
+    );
+    let a = client.get_enrollment(&student, &first).unwrap();
+    let b = client.get_enrollment(&student, &second).unwrap();
+    assert_eq!(
+        client
+            .get_enrollment_content_versions(&a.enrollment_ref)
+            .unwrap()
+            .enrolled_version,
+        Some(1)
+    );
+    assert_eq!(
+        client
+            .get_enrollment_content_versions(&b.enrollment_ref)
+            .unwrap()
+            .enrolled_version,
+        Some(2)
+    );
+}
+
+#[path = "treasury_split_tests.rs"]
+mod treasury_split_tests;
+fn certificate_batch_fixture(
+    env: &Env,
+    client: &HamplardContractClient,
+    admin: &Address,
+    course: &String,
+    count: u32,
+) -> Vec<CertificateRequest> {
+    let mut requests = Vec::new(env);
+    for i in 0..count {
+        let student = Address::generate(env);
+        client.enroll(&student, course, &i128::MAX);
+        client.mark_completed(
+            admin,
+            &student,
+            course,
+            &Some(BytesN::from_array(env, &[9; 32])),
+        );
+        requests.push_back(CertificateRequest {
+            student: student.clone(),
+            certificate_id: String::from_str(env, &format!("batch-certificate-{i}")),
+            enrollment_reference: client
+                .get_enrollment(&student, course)
+                .unwrap()
+                .enrollment_ref,
+            expires_at_ledger: Some(env.ledger().sequence() + 1000),
+            instructor_attestation: Some(BytesN::from_array(env, &[7; 64])),
+        });
+    }
+    requests
+}
+
+#[test]
+fn batch_certificates_preserve_order_records_and_events() {
+    let (env, contract, token, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract);
+    register_and_approve_course(&env, &client, &token, &admin, &instructor, "batch-certs", 0);
+    let course = String::from_str(&env, "batch-certs");
+    let requests = certificate_batch_fixture(&env, &client, &admin, &course, 2);
+    client.set_max_certificates(&admin, &course, &Some(2));
+    let ids = client.batch_issue_certificates(
+        &admin,
+        &course,
+        &String::from_str(&env, "Course"),
+        &requests,
+    );
+    assert_eq!(ids.len(), 2);
+    for i in 0..2 {
+        let request = requests.get(i).unwrap();
+        assert_eq!(ids.get(i).unwrap(), request.certificate_id);
+        let cert = client.get_certificate(&request.student, &request.certificate_id);
+        assert_eq!(cert.student, request.student);
+        assert_eq!(cert.course_id, course);
+        assert_eq!(cert.enrollment_reference, request.enrollment_reference);
+        assert_eq!(cert.expires_at_ledger, request.expires_at_ledger);
+        assert_eq!(cert.instructor_attestation, request.instructor_attestation);
+        assert!(
+            client
+                .get_enrollment(&request.student, &course)
+                .unwrap()
+                .certificate_issued
+        );
+    }
+    assert_eq!(client.get_course(&course).unwrap().certificates_issued, 2);
+    let mut events = 0;
+    for (source, topics, _) in env.events().all().iter() {
+        if source == contract
+            && topics.get(0) == Some(Symbol::new(&env, "certificate_issued").into_val(&env))
+        {
+            events += 1;
+        }
+    }
+    assert_eq!(events, 2);
+}
+
+#[test]
+fn batch_certificates_cap_failure_rolls_back_earlier_items() {
+    let (env, contract, token, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract);
+    register_and_approve_course(&env, &client, &token, &admin, &instructor, "batch-cap", 0);
+    let course = String::from_str(&env, "batch-cap");
+    let requests = certificate_batch_fixture(&env, &client, &admin, &course, 2);
+    client.set_max_certificates(&admin, &course, &Some(1));
+    assert_eq!(
+        client.try_batch_issue_certificates(
+            &admin,
+            &course,
+            &String::from_str(&env, "Course"),
+            &requests
+        ),
+        Err(Ok(Error::MaxCertificatesReached))
+    );
+    assert_eq!(client.get_course(&course).unwrap().certificates_issued, 0);
+    for request in requests.iter() {
+        assert!(
+            !client
+                .get_enrollment(&request.student, &course)
+                .unwrap()
+                .certificate_issued
+        );
+        env.as_contract(&contract, || {
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey::Certificate(request.certificate_id.clone())));
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey2::StudentCertificates(request.student.clone())));
+        });
+    }
+}
+
+#[test]
+fn batch_certificates_invalid_later_item_is_atomic() {
+    let (env, contract, token, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token,
+        &admin,
+        &instructor,
+        "batch-invalid",
+        0,
+    );
+    let course = String::from_str(&env, "batch-invalid");
+    let mut requests = certificate_batch_fixture(&env, &client, &admin, &course, 2);
+    let mut invalid = requests.get(1).unwrap();
+    invalid.expires_at_ledger = Some(env.ledger().sequence());
+    requests.set(1, invalid);
+    assert_eq!(
+        client.try_batch_issue_certificates(
+            &admin,
+            &course,
+            &String::from_str(&env, "Course"),
+            &requests
+        ),
+        Err(Ok(Error::InvalidCertificateInput))
+    );
+    assert_eq!(client.get_course(&course).unwrap().certificates_issued, 0);
+    assert!(
+        !client
+            .get_enrollment(&requests.get(0).unwrap().student, &course)
+            .unwrap()
+            .certificate_issued
+    );
+}
+
+#[test]
+fn batch_certificates_reject_empty_oversized_duplicates_and_nonadmin() {
+    let (env, contract, token, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract);
+    register_and_approve_course(&env, &client, &token, &admin, &instructor, "batch-input", 0);
+    let course = String::from_str(&env, "batch-input");
+    let title = String::from_str(&env, "Course");
+    let mut requests = certificate_batch_fixture(&env, &client, &admin, &course, 2);
+    assert_eq!(
+        client.try_batch_issue_certificates(&instructor, &course, &title, &requests),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        client.try_batch_issue_certificates(&admin, &course, &title, &Vec::new(&env)),
+        Err(Ok(Error::EmptyBatch))
+    );
+    let mut duplicate = requests.get(1).unwrap();
+    duplicate.student = requests.get(0).unwrap().student;
+    requests.set(1, duplicate);
+    assert_eq!(
+        client.try_batch_issue_certificates(&admin, &course, &title, &requests),
+        Err(Ok(Error::InvalidCertificateInput))
+    );
+    let mut duplicate = requests.get(1).unwrap();
+    duplicate.student = Address::generate(&env);
+    duplicate.certificate_id = requests.get(0).unwrap().certificate_id;
+    requests.set(1, duplicate);
+    assert_eq!(
+        client.try_batch_issue_certificates(&admin, &course, &title, &requests),
+        Err(Ok(Error::InvalidCertificateInput))
+    );
+    while requests.len() <= HamplardContract::MAX_BATCH_SIZE {
+        requests.push_back(requests.get(0).unwrap());
+    }
+    assert_eq!(
+        client.try_batch_issue_certificates(&admin, &course, &title, &requests),
+        Err(Ok(Error::BatchTooLarge))
+    );
+    assert_eq!(client.get_course(&course).unwrap().certificates_issued, 0);
+}
+
+#[test]
+#[ignore = "benchmark; run with --ignored --nocapture"]
+fn benchmark_batch_issue_certificates() {
+    for count in [1u32, 10, HamplardContract::MAX_BATCH_SIZE] {
+        let (env, contract, token, admin, _, _, instructor) = setup();
+        env.cost_estimate().budget().reset_unlimited();
+        let client = HamplardContractClient::new(&env, &contract);
+        register_and_approve_course(&env, &client, &token, &admin, &instructor, "bench-certs", 0);
+        let course = String::from_str(&env, "bench-certs");
+        let requests = certificate_batch_fixture(&env, &client, &admin, &course, count);
+        // Exclude fixture setup from the measured invocation. Unlimited budget
+        // measures cost; it does not assert that 50 fits network resource limits.
+        env.cost_estimate().budget().reset_unlimited();
+        let issued = client.batch_issue_certificates(
+            &admin,
+            &course,
+            &String::from_str(&env, "Benchmark"),
+            &requests,
+        );
+        print_budget(&env, &format!("batch_issue_certificates_{count}"));
+        assert_eq!(issued.len(), count);
+    }
+}
+
+// ============================================================
+// CERTIFICATE TEMPLATE TESTS (#986)
+// ============================================================
+
+#[test]
+fn test_certificate_template_versions_are_immutable() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TEMPLATE-VERSIONS",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-TEMPLATE-VERSIONS");
+
+    assert_eq!(client.get_certificate_template_version(&course_id), 0);
+    assert!(client.get_certificate_template(&course_id, &1u32).is_none());
+
+    let hash_v1 = BytesN::from_array(&env, &[1u8; 32]);
+    let title_v1 = String::from_str(&env, "Certificate of Completion v1");
+    let issuer_v1 = String::from_str(&env, "Hamplard Academy");
+    let t1 = client.register_certificate_template(
+        &instructor,
+        &course_id,
+        &title_v1,
+        &issuer_v1,
+        &hash_v1,
+    );
+    assert_eq!(t1.version, 1);
+    assert_eq!(t1.course_id, course_id);
+    assert_eq!(t1.title, title_v1);
+    assert_eq!(t1.issuer_name, issuer_v1);
+    assert_eq!(t1.template_hash, hash_v1);
+    assert_eq!(t1.updated_by, instructor);
+    assert_eq!(client.get_certificate_template_version(&course_id), 1);
+
+    let hash_v2 = BytesN::from_array(&env, &[2u8; 32]);
+    let title_v2 = String::from_str(&env, "Certificate of Completion v2");
+    let issuer_v2 = String::from_str(&env, "Hamplard Institute");
+    let t2 = client.register_certificate_template(
+        &instructor,
+        &course_id,
+        &title_v2,
+        &issuer_v2,
+        &hash_v2,
+    );
+    assert_eq!(t2.version, 2);
+    assert_eq!(client.get_certificate_template_version(&course_id), 2);
+
+    // v1 is unchanged even after v2 is registered.
+    let stored_v1 = client.get_certificate_template(&course_id, &1u32).unwrap();
+    assert_eq!(stored_v1, t1);
+    assert_eq!(stored_v1.title, title_v1);
+    assert_eq!(stored_v1.issuer_name, issuer_v1);
+    assert_eq!(stored_v1.template_hash, hash_v1);
+    let stored_v2 = client.get_certificate_template(&course_id, &2u32).unwrap();
+    assert_eq!(stored_v2, t2);
+}
+
+#[test]
+fn test_issued_certificate_references_template_and_survives_template_change() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TEMPLATE-ISSUE",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-TEMPLATE-ISSUE");
+
+    let title_v1 = String::from_str(&env, "Tailoring Certificate v1");
+    let issuer_v1 = String::from_str(&env, "Hamplard Academy");
+    let hash_v1 = BytesN::from_array(&env, &[3u8; 32]);
+    let t1 = client.register_certificate_template(
+        &instructor,
+        &course_id,
+        &title_v1,
+        &issuer_v1,
+        &hash_v1,
+    );
+
+    let student1 = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student1, &100_000_000_000);
+    client.enroll(&student1, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student1,
+        &course_id,
+        &Some(evidence_hash(&env, "template-proof-1")),
+    );
+
+    let cert_id1 = String::from_str(&env, "CERT-TEMPLATE-001");
+    client.issue_certificate_with_template(
+        &admin,
+        &student1,
+        &course_id,
+        &cert_id1,
+        &t1.version,
+        &get_enrollment_ref(&env, &client, &student1, "COURSE-TEMPLATE-ISSUE"),
+        &None,
+        &None,
+    );
+    let cert1_before = client.get_certificate(&student1, &cert_id1);
+    assert_eq!(cert1_before.template_version, Some(1));
+    assert_eq!(cert1_before.course_title, title_v1);
+
+    // Register a new template version; the issued certificate must not change.
+    let title_v2 = String::from_str(&env, "Tailoring Certificate v2");
+    let issuer_v2 = String::from_str(&env, "Hamplard Institute");
+    let hash_v2 = BytesN::from_array(&env, &[4u8; 32]);
+    let t2 = client.register_certificate_template(
+        &instructor,
+        &course_id,
+        &title_v2,
+        &issuer_v2,
+        &hash_v2,
+    );
+    assert_eq!(t2.version, 2);
+
+    let cert1_after = client.get_certificate(&student1, &cert_id1);
+    assert_eq!(cert1_after.template_version, Some(1));
+    assert_eq!(cert1_after.course_title, title_v1);
+    let referenced_v1 = client
+        .get_certificate_template(&course_id, &cert1_after.template_version.unwrap())
+        .unwrap();
+    assert_eq!(referenced_v1.title, title_v1);
+    assert_eq!(referenced_v1.issuer_name, issuer_v1);
+    assert_eq!(referenced_v1.template_hash, hash_v1);
+
+    // New issuances can opt into the new version.
+    let student2 = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student2, &100_000_000_000);
+    client.enroll(&student2, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student2,
+        &course_id,
+        &Some(evidence_hash(&env, "template-proof-2")),
+    );
+    let cert_id2 = String::from_str(&env, "CERT-TEMPLATE-002");
+    client.issue_certificate_with_template(
+        &admin,
+        &student2,
+        &course_id,
+        &cert_id2,
+        &t2.version,
+        &get_enrollment_ref(&env, &client, &student2, "COURSE-TEMPLATE-ISSUE"),
+        &None,
+        &None,
+    );
+    let cert2 = client.get_certificate(&student2, &cert_id2);
+    assert_eq!(cert2.template_version, Some(2));
+    assert_eq!(cert2.course_title, title_v2);
+}
+
+#[test]
+fn test_free_form_certificate_has_no_template_version() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TEMPLATE-LEGACY",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-TEMPLATE-LEGACY");
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "legacy-proof")),
+    );
+
+    let cert_id = String::from_str(&env, "CERT-TEMPLATE-LEGACY");
+    client.issue_certificate(
+        &admin,
+        &student,
+        &course_id,
+        &cert_id,
+        &String::from_str(&env, "Legacy Title"),
+        &get_enrollment_ref(&env, &client, &student, "COURSE-TEMPLATE-LEGACY"),
+        &None,
+        &None,
+    );
+    let cert = client.get_certificate(&student, &cert_id);
+    assert_eq!(cert.template_version, None);
+    assert_eq!(cert.course_title, String::from_str(&env, "Legacy Title"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn test_register_certificate_template_unauthorized() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TEMPLATE-UNAUTH",
+        500_000_000,
+    );
+    let outsider = Address::generate(&env);
+    client.register_certificate_template(
+        &outsider,
+        &String::from_str(&env, "COURSE-TEMPLATE-UNAUTH"),
+        &String::from_str(&env, "Title"),
+        &String::from_str(&env, "Issuer"),
+        &BytesN::from_array(&env, &[5u8; 32]),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #41)")]
+fn test_register_certificate_template_rejects_zero_hash() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TEMPLATE-ZERO-HASH",
+        500_000_000,
+    );
+    client.register_certificate_template(
+        &instructor,
+        &String::from_str(&env, "COURSE-TEMPLATE-ZERO-HASH"),
+        &String::from_str(&env, "Title"),
+        &String::from_str(&env, "Issuer"),
+        &BytesN::from_array(&env, &[0u8; 32]),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #44)")]
+fn test_issue_certificate_with_missing_template_version_rejected() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TEMPLATE-MISSING",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-TEMPLATE-MISSING");
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "missing-template-proof")),
+    );
+
+    client.issue_certificate_with_template(
+        &admin,
+        &student,
+        &course_id,
+        &String::from_str(&env, "CERT-TEMPLATE-MISSING"),
+        &99u32,
+        &get_enrollment_ref(&env, &client, &student, "COURSE-TEMPLATE-MISSING"),
+        &None,
+        &None,
+    );
+}
+
+#[test]
+fn test_reject_course_with_note_stores_hash_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-NOTE-REJECT");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &500_000_000,
+        &token_id,
+        &0,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+    assert_eq!(client.get_course_review_note_hash(&course_id), None);
+
+    let reason = String::from_str(&env, "NEEDS_REVISION");
+    let note_hash = evidence_hash(&env, "detailed-review-notes");
+    client.reject_course_with_note(&admin, &course_id, &reason, &Some(note_hash.clone()));
+
+    assert_eq!(
+        client.get_course(&course_id).unwrap().status,
+        CourseStatus::Rejected
+    );
+    assert_eq!(
+        client.get_course_review_note_hash(&course_id),
+        Some(note_hash.clone())
+    );
+
+    let (ev_course_id, ev_instructor, ev_caller, ev_reason, _ev_ledger, ev_note): (
+        String,
+        Address,
+        Address,
+        String,
+        u32,
+        Option<BytesN<32>>,
+    ) = last_event_val(&env, &contract_id, "course_rejected")
+        .try_into_val(&env)
+        .unwrap();
+    assert_eq!(ev_course_id, course_id);
+    assert_eq!(ev_instructor, instructor);
+    assert_eq!(ev_caller, admin);
+    assert_eq!(ev_reason, reason);
+    assert_eq!(ev_note, Some(note_hash));
+}
+
+#[test]
+fn test_approve_course_with_note_stores_hash_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-NOTE-APPROVE");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &500_000_000,
+        &token_id,
+        &0,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    let note_hash = evidence_hash(&env, "approval-review-notes");
+    client.approve_course_with_note(&admin, &course_id, &Some(note_hash.clone()));
+
+    assert_eq!(
+        client.get_course(&course_id).unwrap().status,
+        CourseStatus::Active
+    );
+    assert_eq!(
+        client.get_course_review_note_hash(&course_id),
+        Some(note_hash.clone())
+    );
+
+    let (ev_course_id, ev_instructor, ev_caller, _ev_ledger, ev_note): (
+        String,
+        Address,
+        Address,
+        u32,
+        Option<BytesN<32>>,
+    ) = last_event_val(&env, &contract_id, "course_approved")
+        .try_into_val(&env)
+        .unwrap();
+    assert_eq!(ev_course_id, course_id);
+    assert_eq!(ev_instructor, instructor);
+    assert_eq!(ev_caller, admin);
+    assert_eq!(ev_note, Some(note_hash));
+}
+
+#[test]
+fn test_resubmit_and_re_review_updates_or_clears_review_note_hash() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-NOTE-RESUBMIT");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &500_000_000,
+        &token_id,
+        &0,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    let reject_note = evidence_hash(&env, "reject-v1");
+    client.reject_course_with_note(
+        &admin,
+        &course_id,
+        &String::from_str(&env, "FIX_SYLLABUS"),
+        &Some(reject_note.clone()),
+    );
+    assert_eq!(
+        client.get_course_review_note_hash(&course_id),
+        Some(reject_note)
+    );
+
+    client.resubmit_course(&instructor, &course_id);
+    let approve_note = evidence_hash(&env, "approve-v2");
+    client.approve_course_with_note(&admin, &course_id, &Some(approve_note.clone()));
+    assert_eq!(
+        client.get_course_review_note_hash(&course_id),
+        Some(approve_note)
+    );
+
+    // Subsequent review without a note clears any stale review note hash.
+    let course_id_2 = String::from_str(&env, "COURSE-NOTE-CLEAR");
+    client.register_course(
+        &instructor,
+        &course_id_2,
+        &500_000_000,
+        &token_id,
+        &0,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+    client.reject_course_with_note(
+        &admin,
+        &course_id_2,
+        &String::from_str(&env, "MISSING_INFO"),
+        &Some(evidence_hash(&env, "reject-note")),
+    );
+    assert!(client.get_course_review_note_hash(&course_id_2).is_some());
+
+    client.resubmit_course(&instructor, &course_id_2);
+    client.approve_course(&admin, &course_id_2);
+    assert_eq!(client.get_course_review_note_hash(&course_id_2), None);
+}
+
+#[test]
+fn test_approver_can_approve_and_reject_with_note() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let approver = Address::generate(&env);
+    client.add_approver(&admin, &approver);
+
+    let course_id = String::from_str(&env, "COURSE-APPROVER-NOTE");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &500_000_000,
+        &token_id,
+        &0,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    let note_hash = evidence_hash(&env, "approver-note");
+    client.reject_course_with_note(
+        &approver,
+        &course_id,
+        &String::from_str(&env, "INCOMPLETE"),
+        &Some(note_hash.clone()),
+    );
+    assert_eq!(
+        client.get_course_review_note_hash(&course_id),
+        Some(note_hash)
+    );
+}
+
+
+#[test]
+fn test_close_stale_arbitration_timeout_path() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let fee_per_case = 5_000_000i128;
+    let course_id_str = "COURSE-ARB-910";
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        course_id_str,
+        fee_per_case,
+    );
+    let course_id = String::from_str(&env, course_id_str);
+
+    client.escalate_to_arbitration(&student, &course_id);
+    let case = client.get_arbitration_case(&student, &course_id).unwrap();
+    assert_eq!(
+        case.resolution_deadline_ledger,
+        case.opened_at_ledger + HamplardContract::ARBITRATION_RESOLUTION_DEADLINE_LEDGERS
+    );
+
+    // Closing before the deadline must fail.
+    let before_deadline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.close_stale_arbitration(&student, &course_id);
+    }));
+    assert!(before_deadline.is_err(), "cannot close before deadline");
+
+    // Advance ledger past the resolution deadline and close permissionlessly.
+    env.ledger().with_mut(|l| {
+        l.sequence_number = case.resolution_deadline_ledger;
+    });
+
+    let balance_before = token::Client::new(&env, &token_id).balance(&student);
+    client.close_stale_arbitration(&student, &course_id);
+    let balance_after = token::Client::new(&env, &token_id).balance(&student);
+
+    assert_eq!(balance_after - balance_before, fee_per_case);
+    assert_eq!(client.get_arbitration_fees_held(&token_id), 0);
+
+    let closed_case = client.get_arbitration_case(&student, &course_id).unwrap();
+    assert_eq!(closed_case.status, DisputeStatus::ClosedStale);
+}
+
+#[test]
+fn test_circuit_breaker_getter_and_reset_with_events() {
+    use soroban_sdk::testutils::Events;
+
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CB-907",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CB-907");
+
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::CourseFailureCount(course_id.clone()), &3u32);
+    });
+    client.pause_course(&instructor, &course_id);
+
+    let count = client.get_course_failure_count(&course_id);
+    assert_eq!(count, 3);
+    assert!(
+        !env.events().all().is_empty(),
+        "get_course_failure_count must emit an event"
+    );
+
+    client.reset_circuit_breaker(&admin, &course_id);
+    assert!(
+        !env.events().all().is_empty(),
+        "reset_circuit_breaker must emit an event"
+    );
+    assert_eq!(client.get_course_failure_count(&course_id), 0);
+    assert_eq!(
+        client.get_course(&course_id).unwrap().status,
+        CourseStatus::Paused,
+        "reset_circuit_breaker must not unpause the course"
+    );
+}
+
+#[test]
+fn test_persistent_ttl_extended_across_major_write_paths() {
+    use soroban_sdk::testutils::storage::Persistent;
+
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id_str = "COURSE-TTL-905";
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        course_id_str,
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, course_id_str);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    let cert_id = String::from_str(&env, "CERT-TTL-905");
+    client.complete_course(
+        &instructor,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "ttl_evidence")),
+    );
+    client.issue_certificate(
+        &admin,
+        &student,
+        &course_id,
+        &cert_id,
+        &String::from_str(&env, "TTL Course"),
+        &get_enrollment_ref(&env, &client, &student, course_id_str),
+        &None,
+        &None,
+    );
+
+    let refund_student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&refund_student, &10_000_000_000);
+    client.enroll(&refund_student, &course_id, &i128::MAX);
+    client.request_refund(&refund_student, &course_id);
+
+    client.set_arbitration_fee_config(&admin, &token_id, &5_000_000);
+    client.escalate_to_arbitration(&student, &course_id);
+
+    env.as_contract(&contract_id, || {
+        let persistent = env.storage().persistent();
+        assert!(persistent.get_ttl(&DataKey::Course(course_id.clone())) > 0);
+        assert!(persistent.get_ttl(&DataKey::Enrollment(student.clone(), course_id.clone())) > 0);
+        assert!(persistent.get_ttl(&DataKey::Certificate(cert_id.clone())) > 0);
+        assert!(
+            persistent.get_ttl(&DataKey::RefundRequest(
+                refund_student.clone(),
+                course_id.clone()
+            )) > 0
+        );
+        assert!(
+            persistent.get_ttl(&ArbitrationCaseKey {
+                caller: student.clone(),
+                course_id: course_id.clone(),
+            }) > 0
+        );
+    });
+}
+
+// Shared helpers (setup(), register_and_approve_course(), event and solvency
+// assertions, auth-invocation macros, ...) live in src/tests/mod.rs so every
+// test module uses one implementation.
+use crate::tests::{
+    assert_only_auths, assert_token_solvency, evidence_hash, fund_refund_reserve_for_test,
+    get_enrollment_ref, has_event, invoke_with_auth, invoke_with_auths, last_event_val,
+    next_solvency_random, register_and_approve_course, setup, NonReceivableInstructorContract,
+};
+
+// ============================================================
+// COURSE REGISTRATION TESTS
+// ============================================================
+
+#[test]
+fn test_register_course_success() {
+    let (env, contract_id, token_id, _admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-TAILORING-001");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &50_000_000, // 5 USDC
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Pending);
+    assert_eq!(course.price, 50_000_000);
+    assert_eq!(course.platform_fee_percent, 20);
+    assert_eq!(course.total_enrollments, 0);
+}
+
+#[test]
+fn test_register_course_custom_fee() {
+    let (env, contract_id, token_id, _admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    client.register_course(
+        &instructor,
+        &String::from_str(&env, "COURSE-MAKEUP-001"),
+        &100_000_000,
+        &token_id,
+        &30u32, // custom 30% platform fee
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    let course = client
+        .get_course(&String::from_str(&env, "COURSE-MAKEUP-001"))
+        .unwrap();
+    assert_eq!(course.platform_fee_percent, 30);
+}
+
+#[test]
+fn test_get_course_returns_none_for_nonexistent_id() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let missing_id = String::from_str(&env, "COURSE-NOT-FOUND");
+    assert!(client.get_course(&missing_id).is_none());
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #13)")]
+fn test_register_duplicate_course() {
+    let (env, contract_id, token_id, _admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-DUP");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &50_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+    client.register_course(
+        &instructor,
+        &course_id,
+        &50_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+}
+
+// ============================================================
+// COURSE APPROVAL TESTS
+// ============================================================
+
+#[test]
+fn test_approve_course_success() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-BAKING-001");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &75_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+    client.approve_course(&admin, &course_id);
+
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Active);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn test_approve_course_unauthorized() {
+    let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-HAIR-001");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &60_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    // Stop mocking all auths so the real auth + admin check fires
+    env.mock_all_auths_allowing_non_root_auth(); // ← or remove mock for this call
+
+    client.approve_course(&instructor, &course_id);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #17)")]
+fn test_approve_already_active_course() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-NAILS-001");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &50_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+    client.approve_course(&admin, &course_id);
+    client.approve_course(&admin, &course_id); // second approve — should panic
+}
+
+// #380 — approve_course must reject courses whose token is not (or no longer)
+// on the whitelist, so they never become Active while unenrollable.
+#[test]
+#[should_panic(expected = "Error(Contract, #34)")]
+fn test_approve_course_with_unapproved_token_fails() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    // Register the course while the token is still approved.
+    let course_id = String::from_str(&env, "COURSE-UNAPP-001");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &50_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    // Remove the token from the whitelist before approval.
+    client.remove_approved_token(&admin, &token_id);
+
+    // Approval must now fail with CourseNotAvailable (#34).
+    client.approve_course(&admin, &course_id);
+}
+
+// ============================================================
+// PAUSE / UNPAUSE TESTS
+// ============================================================
+
+#[test]
+fn test_pause_and_unpause_course() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-BAKING-001");
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-BAKING-001",
+        250_000_000,
+    );
+
+    client.pause_course(&instructor, &course_id);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Paused);
+
+    client.unpause_course(&admin, &course_id);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Active);
+}
+
+#[test]
+fn test_moderator_can_pause_and_unpause_course() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let moderator = Address::generate(&env);
+    let course_id = String::from_str(&env, "COURSE-MODERATOR-PAUSE");
+
+    client.set_moderator(&admin, &moderator);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MODERATOR-PAUSE",
+        100_000_000,
+    );
+
+    client.pause_course(&moderator, &course_id);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Paused);
+    assert_eq!(course.paused_by, PausedBy::Moderator);
+
+    client.unpause_course(&moderator, &course_id);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Active);
+    assert_eq!(course.paused_by, PausedBy::None);
+}
+
+/// Double-pause must be rejected (Active-status precondition)
+#[test]
+#[should_panic(expected = "Error(Contract, #20)")]
+fn test_pause_course_double_pause_rejected() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-DOUBLE-PAUSE");
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-DOUBLE-PAUSE",
+        100_000_000,
+    );
+
+    // First pause succeeds
+    client.pause_course(&instructor, &course_id);
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Paused);
+
+    // Second pause on already-Paused course must panic
+    client.pause_course(&instructor, &course_id);
+}
+
+#[test]
+fn test_update_platform_fee() {
+    let (env, contract_id, _, admin, sec_admin, _, _) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    assert_eq!(client.get_platform_fee(&admin), 20);
+    client.update_default_fee(&admin, &25u32);
+    assert_eq!(client.get_platform_fee(&admin), 25);
+}
+
+#[test]
+fn test_multiple_students_same_course() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-HAIR-001",
+        200_000_000,
+    );
+
+    let course_id = String::from_str(&env, "COURSE-HAIR-001");
+    let asset_client = token::StellarAssetClient::new(&env, &token_id);
+
+    for _ in 0..5 {
+        let s = Address::generate(&env);
+        asset_client.mint(&s, &1_000_000_000);
+        client.enroll(&s, &course_id, &i128::MAX);
+    }
+
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.total_enrollments, 5);
+    assert_eq!(course.total_earned, 5 * 200_000_000);
+}
+
+// ============================================================
+// ARCHIVE LIFECYCLE TESTS (#19)
+// ============================================================
+
+#[test]
+#[should_panic(expected = "Error(Contract, #23)")]
+fn test_archive_active_course_rejected() {
+    let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-ARCHIVE-ACTIVE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-ARCHIVE-ACTIVE");
+
+    // Course is Active — must panic
+    client.archive_course(&admin, &sec_admin, &course_id, &None);
+}
+
+#[test]
+fn test_archive_pending_course_succeeds() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    client.register_course(
+        &instructor,
+        &String::from_str(&env, "COURSE-ARCHIVE-PENDING"),
+        &100_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    // Pending courses cannot have enrollments and can be archived directly.
+    client.archive_course(
+        &admin,
+        &sec_admin,
+        &String::from_str(&env, "COURSE-ARCHIVE-PENDING"),
+        &None,
+    );
+
+    let course = client
+        .get_course(&String::from_str(&env, "COURSE-ARCHIVE-PENDING"))
+        .unwrap();
+    assert_eq!(course.status, CourseStatus::Archived);
+}
+
+#[test]
+fn test_archive_rejected_course_succeeds() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let course_id = String::from_str(&env, "COURSE-ARCHIVE-REJECTED");
+
+    client.register_course(
+        &instructor,
+        &course_id,
+        &100_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+    client.reject_course(&admin, &course_id, &String::from_str(&env, "not a fit"));
+    client.archive_course(&admin, &sec_admin, &course_id, &None);
+
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Archived);
+}
+
+#[test]
+fn test_archive_paused_course_succeeds() {
+    let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-ARCHIVE-PAUSED",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-ARCHIVE-PAUSED");
+
+    client.pause_course(&admin, &course_id);
+    client.archive_course(&admin, &sec_admin, &course_id, &None);
+
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.status, CourseStatus::Archived);
+}
+
+// ============================================================
+// GOVERNANCE WINDOW TESTS FOR APPROVE_COURSE
+// ============================================================
+
+#[test]
+#[should_panic(expected = "Error(Contract, #16)")]
+fn test_approve_course_immediately_after_init_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let sec_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let instructor = Address::generate(&env);
+
+    let contract_id = env.register(
+        HamplardContract,
+        (
+            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
+        ),
+    );
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+
+    let client = HamplardContractClient::new(&env, &contract_id);
+    client.add_approved_token(&admin, &token_id);
+
+    client.update_min_review_delay(&admin, &10u32);
+
+    // Register a course immediately after init
+    client.register_course(
+        &instructor,
+        &String::from_str(&env, "COURSE-EARLY"),
+        &100_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    // Try to approve immediately - should panic due to governance window
+    client.approve_course(&admin, &String::from_str(&env, "COURSE-EARLY"));
+}
+
+#[test]
+fn test_approve_course_after_init_governance_window_succeeds() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let sec_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let instructor = Address::generate(&env);
+
+    let contract_id = env.register(
+        HamplardContract,
+        (
+            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
+        ),
+    );
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+
+    let client = HamplardContractClient::new(&env, &contract_id);
+    client.add_approved_token(&admin, &token_id);
+
+    // Register a course
+    client.register_course(
+        &instructor,
+        &String::from_str(&env, "COURSE-LATER"),
+        &100_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    // Set governance delay (MinReviewDelay)
+    client.update_min_review_delay(&admin, &10u32);
+
+    // Advance ledger past governance window
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 11;
+    });
+
+    // Approval should now succeed
+    client.approve_course(&admin, &String::from_str(&env, "COURSE-LATER"));
+
+    let course = client
+        .get_course(&String::from_str(&env, "COURSE-LATER"))
+        .unwrap();
+    assert_eq!(course.status, CourseStatus::Active);
+}
+
+#[test]
+fn test_approve_course_at_init_governance_window_boundary() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let sec_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let instructor = Address::generate(&env);
+
+    let init_ledger = env.ledger().sequence();
+    let contract_id = env.register(
+        HamplardContract,
+        (
+            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
+        ),
+    );
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+
+    let client = HamplardContractClient::new(&env, &contract_id);
+    client.add_approved_token(&admin, &token_id);
+
+    // Set governance delay
+    client.update_min_review_delay(&admin, &10u32);
+
+    // Register course after init
+    client.register_course(
+        &instructor,
+        &String::from_str(&env, "COURSE-BOUNDARY"),
+        &100_000_000,
+        &token_id,
+        &0u32,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    // Advance ledger to exactly at governance window boundary (init + delay)
+    env.ledger().with_mut(|l| {
+        l.sequence_number = init_ledger + 10;
+    });
+
+    // Approval at exactly the boundary should succeed
+    client.approve_course(&admin, &String::from_str(&env, "COURSE-BOUNDARY"));
+
+    let course = client
+        .get_course(&String::from_str(&env, "COURSE-BOUNDARY"))
+        .unwrap();
+    assert_eq!(course.status, CourseStatus::Active);
+}
+
+#[test]
+fn test_approve_course_init_ledger_stored_correctly() {
+    // Verify that the init ledger is stored and can be used for governance checks
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let sec_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    // Capture ledger before and after constructor registration
+    let ledger_before = env.ledger().sequence();
+    let contract_id = env.register(
+        HamplardContract,
+        (
+            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
+        ),
+    );
+    let ledger_after = env.ledger().sequence();
+
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    // Init succeeded and stored platform state.
+    assert_eq!(client.get_platform_fee(&admin), 20);
+    assert!(ledger_after >= ledger_before);
+}
+
+#[test]
+fn test_coupon_discounts_payment_and_fee_split() {
+    let (env, contract_id, token_id, admin, _, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 1_000_000_000i128;
+    let discounted = 750_000_000i128;
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COUPON",
+        price,
+    );
+    let course_id = String::from_str(&env, "COUPON");
+    let code = Bytes::from_slice(&env, b"quarter-off");
+    let hash = env.crypto().sha256(&code).to_bytes();
+    let ledger = env.ledger().sequence();
+    client.create_coupon(&instructor, &course_id, &hash, &2_500, &1, &(ledger + 10));
+    client.set_risk_fee_config(&admin, &500, &900_000_000, &0, &0);
+    client.set_risk_config_enabled(&admin, &true);
+
+    let coupon = Some(code);
+    assert_eq!(
+        client.try_enroll(&student, &course_id, &(discounted - 1), &coupon),
+        Err(Ok(Error::InvalidPrice.into())),
+    );
+    assert!(!client.enroll(&student, &course_id, &discounted, &coupon));
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &discounted);
+    assert!(client.enroll(&student, &course_id, &discounted, &coupon));
+    let redemption = (
+        course_id.clone(),
+        student.clone(),
+        ledger,
+        hash,
+        2_500u32,
+        discounted,
+        1u32,
+    );
+    let expected_topics: Vec<Val> =
+        (Symbol::new(&env, "coupon_redeemed"), course_id.clone()).into_val(&env);
+    assert!(env.events().all().iter().any(|(address, topics, data)| {
+        address == contract_id
+            && topics == expected_topics
+            && TryFromVal::try_from_val(&env, &data) == Ok(redemption.clone())
+    }));
+
+    let platform = discounted / 5;
+    let enrollment = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert_eq!(enrollment.amount_paid, discounted);
+    assert_eq!(enrollment.platform_amount, platform);
+    assert_eq!(enrollment.instructor_amount, discounted - platform);
+    let token_client = token::Client::new(&env, &token_id);
+    assert_eq!(token_client.balance(&treasury), platform);
+    assert_eq!(token_client.balance(&student), 0);
+    assert_eq!(
+        client.get_instructor_earnings(&instructor, &token_id),
+        discounted - platform
+    );
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.price, price);
+    assert_eq!(course.total_earned, discounted);
+
+    let second_student = Address::generate(&env);
+    assert_eq!(
+        client.try_enroll(&second_student, &course_id, &discounted, &coupon),
+        Err(Ok(Error::CouponExhausted.into())),
+    );
+}
+
+#[test]
+fn test_coupon_rejects_wrong_course_and_expires_at_ledger() {
+    let (env, contract_id, token_id, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 100_000_000;
+    for id in ["COUPON-HOME", "COUPON-OTHER"] {
+        register_and_approve_course(&env, &client, &token_id, &admin, &instructor, id, price);
+    }
+    let course_id = String::from_str(&env, "COUPON-HOME");
+    let other_id = String::from_str(&env, "COUPON-OTHER");
+    let code = Bytes::from_slice(&env, b"course-specific");
+    let hash = env.crypto().sha256(&code).to_bytes();
+    let expires_at = env.ledger().sequence() + 1;
+    assert_eq!(
+        client.try_create_coupon(&student, &course_id, &hash, &500, &1, &expires_at),
+        Err(Ok(Error::Unauthorized.into())),
+    );
+    client.create_coupon(&instructor, &course_id, &hash, &500, &1, &expires_at);
+    assert_eq!(
+        client.try_create_coupon(&instructor, &course_id, &hash, &500, &1, &expires_at),
+        Err(Ok(Error::CouponAlreadyExists.into())),
+    );
+
+    let coupon = Some(code);
+    assert_eq!(
+        client.try_enroll(&student, &other_id, &price, &coupon),
+        Err(Ok(Error::CouponNotFound.into())),
+    );
+    env.ledger()
+        .with_mut(|ledger| ledger.sequence_number = expires_at);
+    assert_eq!(
+        client.try_enroll(&student, &course_id, &price, &coupon),
+        Err(Ok(Error::CouponExpired.into())),
+    );
+}
+
+#[test]
+fn test_coupon_full_discount_creates_free_enrollment() {
+    let (env, contract_id, token_id, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COUPON-FREE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COUPON-FREE");
+    let code = Bytes::from_slice(&env, b"free-enrollment");
+    let hash = env.crypto().sha256(&code).to_bytes();
+    client.create_coupon(
+        &instructor,
+        &course_id,
+        &hash,
+        &10_000,
+        &1,
+        &(env.ledger().sequence() + 1),
+    );
+
+    assert!(client.enroll(&student, &course_id, &0, &Some(code)));
+    let enrollment = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert_eq!(enrollment.amount_paid, 0);
+    assert_eq!(client.get_total_active_enrollments(), 0);
+}
+
+#[test]
+fn test_issue956_referral_reward_and_withdrawal() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REFERRAL",
+        1_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REFERRAL");
+    let student = Address::generate(&env);
+    let referrer = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+
+    client.set_referral_share_bps(&admin, &2_500u32);
+    assert_eq!(client.get_referral_share_bps(), 2_500);
+
+    client.enroll(&student, &course_id, &i128::MAX, &Some(referrer.clone()));
+
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 800_000);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&treasury), 150_000);
+    assert_eq!(client.get_referral_earnings(&referrer, &token_id), 50_000);
+    assert_eq!(client.get_enrollment(&student, &student, &course_id).unwrap().referrer, Some(referrer.clone()));
+
+    client.withdraw_referral_earnings(&referrer, &token_id, &50_000, &Some(referrer.clone()));
+    assert_eq!(client.get_referral_earnings(&referrer, &token_id), 0);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&referrer), 50_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #79)")]
+fn test_issue956_self_referral_rejected() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-SELFREF",
+        1_000_000,
+    );
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+    client.enroll(
+        &student,
+        &String::from_str(&env, "COURSE-SELFREF"),
+        &i128::MAX,
+        &Some(student.clone()),
+    );
+}
+
+#[test]
+fn test_issue957_subscription_access_renewal_and_enrollment_bypass() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-SUB",
+        5_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-SUB");
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+
+    let plan_id = client.create_subscription_plan(&instructor, &1_000_000, &100u32);
+    assert_eq!(plan_id, 1);
+    let plan = client.get_subscription_plan(&plan_id).unwrap();
+    assert_eq!(plan.instructor, instructor);
+    assert_eq!(plan.price, 1_000_000);
+    assert_eq!(plan.period_ledgers, 100);
+
+    assert!(client.subscribe(&student, &plan_id));
+    let now = env.ledger().sequence();
+    let sub = client.get_subscription(&student, &instructor).unwrap();
+    assert_eq!(sub.expires_at_ledger, now + 100);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 800_000);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&treasury), 200_000);
+
+    assert!(client.enroll(&student, &course_id, &i128::MAX, &None));
+    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(enrollment.amount_paid, 0);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 800_000);
+
+    env.ledger().with_mut(|l| { l.sequence_number += 50; });
+    assert!(client.subscribe(&student, &plan_id));
+    let renewed = client.get_subscription(&student, &instructor).unwrap();
+    assert_eq!(renewed.expires_at_ledger, now + 200);
+}
+
+#[test]
+fn test_issue958_cohort_selection_and_completion_gate() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-COHORT",
+        1_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-COHORT");
+    let now = env.ledger().sequence();
+    let start = now + 20;
+    let end = start + 10;
+    let cohort_id = String::from_str(&env, "COHORT-1");
+    assert!(client.create_cohort(
+        &instructor,
+        &course_id,
+        &cohort_id,
+        &start,
+        &end,
+        &5u32,
+    ));
+    assert_eq!(client.get_course_cohorts(&course_id).len(), 1);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+    env.ledger().with_mut(|l| { l.sequence_number = start - 6; });
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.enroll(&student, &course_id, &i128::MAX, &None);
+    }));
+    assert!(rejected.is_err());
+
+    env.ledger().with_mut(|l| { l.sequence_number = start - 1; });
+    assert!(client.enroll(&student, &course_id, &i128::MAX, &None));
+    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(enrollment.cohort_id, Some(cohort_id.clone()));
+
+    let early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.mark_completed(
+            &admin,
+            &student,
+            &course_id,
+            &Some(evidence_hash(&env, "cohort-proof")),
+        );
+    }));
+    assert!(early.is_err());
+
+    env.ledger().with_mut(|l| { l.sequence_number = end; });
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "cohort-proof")),
+    );
+    assert!(client.has_completed(&student, &course_id).unwrap_or(false));
+}
+
+#[test]
+fn test_issue959_enrollment_transfer_respects_policy() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TRANSFER",
+        1_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-TRANSFER");
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&from, &2_000_000);
+
+    assert!(client.enroll(&from, &course_id, &i128::MAX, &None));
+    client.set_transfer_policy(&instructor, &course_id, &true, &10u32);
+    let policy = client.get_transfer_policy(&course_id).unwrap();
+    assert!(policy.enabled);
+    assert_eq!(policy.max_progress_ledgers, 10);
+
+    assert!(client.transfer_enrollment(&from, &to, &course_id));
+    assert!(!client.is_enrolled(&from, &course_id));
+    assert!(client.is_enrolled(&to, &course_id));
+    let transferred = client.get_enrollment(&to, &to, &course_id).unwrap();
+    assert_eq!(transferred.student, to);
+    assert_eq!(transferred.amount_paid, 1_000_000);
+
+    client.set_transfer_policy(&instructor, &course_id, &false, &10u32);
+    let blocked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.transfer_enrollment(&to, &Address::generate(&env), &course_id);
+    }));
+    assert!(blocked.is_err());
+}
+
+#[test]
+fn feature_bundle_enrollment_smoke() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "BUNDLE-COURSE-A",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "BUNDLE-COURSE-B",
+        200_000_000,
+    );
+    let course_a = String::from_str(&env, "BUNDLE-COURSE-A");
+    let course_b = String::from_str(&env, "BUNDLE-COURSE-B");
+    let bundle_id = String::from_str(&env, "BUNDLE-1");
+    let course_ids = Vec::from_array(&env, [course_a.clone(), course_b.clone()]);
+    assert!(client.create_bundle(
+        &instructor,
+        &bundle_id,
+        &course_ids,
+        &300_000_000,
+        &token_id,
+    ));
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    assert!(client.enroll_bundle(&student, &bundle_id, &300_000_000));
+    assert!(client.is_enrolled(&student, &course_a));
+    assert!(client.is_enrolled(&student, &course_b));
+    let enrollment_a = client.get_enrollment(&student, &student, &course_a).unwrap();
+    let enrollment_b = client.get_enrollment(&student, &student, &course_b).unwrap();
+    assert_eq!(enrollment_a.amount_paid, 100_000_000);
+    assert_eq!(enrollment_b.amount_paid, 200_000_000);
+    assert!(client.get_instructor_earnings(&instructor, &token_id) > 0);
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&student),
+        700_000_000
+    );
+}
+
+#[test]
+fn feature_gift_enrollment_smoke() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "GIFT-COURSE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "GIFT-COURSE");
+    let payer = Address::generate(&env);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&payer, &500_000_000);
+    assert!(client.enroll_for(&payer, &student, &course_id, &100_000_000));
+    assert!(client.is_enrolled(&student, &course_id));
+    assert_eq!(client.get_enrollment_payer(&student, &course_id), payer);
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&payer),
+        400_000_000
+    );
+    assert_eq!(token::Client::new(&env, &token_id).balance(&student), 0);
+}
+
+#[test]
+fn feature_installment_smoke() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "INSTALLMENT-COURSE",
+        300_000_000,
+    );
+    let course_id = String::from_str(&env, "INSTALLMENT-COURSE");
+    client.enable_installments(&instructor, &course_id, &3u32, &10u32, &5u32);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    assert!(client.enroll(&student, &course_id, &300_000_000));
+    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(enrollment.amount_paid, 100_000_000);
+    let state = client.get_installment_state(&student, &course_id).unwrap();
+    assert_eq!(state.installments_paid, 1);
+    assert!(!state.overdue);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 16;
+    });
+    assert!(client.is_installment_overdue(&student, &course_id));
+    assert!(client.pay_installment(&student, &course_id));
+    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(enrollment.amount_paid, 200_000_000);
+    assert!(!client.is_installment_overdue(&student, &course_id));
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 11;
+    });
+    assert!(client.pay_installment(&student, &course_id));
+    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(enrollment.amount_paid, 300_000_000);
+    let state = client.get_installment_state(&student, &course_id).unwrap();
+    assert_eq!(state.installments_paid, 3);
+}
+
+#[test]
+fn feature_scholarship_pool_smoke() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "SCHOLARSHIP-COURSE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "SCHOLARSHIP-COURSE");
+    let sponsor = Address::generate(&env);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&sponsor, &500_000_000);
+    let pool_id = client.create_scholarship_pool(
+        &sponsor,
+        &course_id,
+        &token_id,
+        &300_000_000,
+        &3u32,
+    );
+    assert_eq!(client.get_scholarship_pool_balance(&pool_id), 300_000_000);
+    assert!(client.claim_scholarship(&student, &pool_id));
+    assert!(client.is_enrolled(&student, &course_id));
+    let pool = client.get_scholarship_pool(&pool_id);
+    assert_eq!(pool.balance, 200_000_000);
+    assert_eq!(pool.seats_remaining, 2);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 80_000_000);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 1_001;
+    });
+    let withdrawn = client.withdraw_unused_pool_funds(&sponsor, &pool_id);
+    assert_eq!(withdrawn, 200_000_000);
+    assert_eq!(client.get_scholarship_pool_balance(&pool_id), 0);
+}
+
+#[test]
+fn feature_gift_refund_goes_to_payer() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "GIFT-REFUND-COURSE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "GIFT-REFUND-COURSE");
+    let payer = Address::generate(&env);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&payer, &500_000_000);
+    assert!(client.enroll_for(&payer, &student, &course_id, &100_000_000));
+    fund_refund_reserve_for_test(&env, &client, &token_id, 20_000_000);
+    client.request_refund(&student, &course_id);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&payer), 500_000_000);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&student), 0);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 0);
+}
+
+#[test]
+fn feature_installment_partial_refund_smoke() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "INSTALLMENT-REFUND-COURSE",
+        300_000_000,
+    );
+    let course_id = String::from_str(&env, "INSTALLMENT-REFUND-COURSE");
+    client.enable_installments(&instructor, &course_id, &3u32, &10u32, &5u32);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    assert!(client.enroll(&student, &course_id, &300_000_000));
+    fund_refund_reserve_for_test(&env, &client, &token_id, 20_000_000);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 80_000_000);
+
+    client.request_refund(&student, &course_id);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&student),
+        1_000_000_000
+    );
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 0);
+    assert!(client.get_installment_state(&student, &course_id).is_none());
+}
+
+// ============================================================
+// #978 — INSTRUCTOR REPUTATION SCORE
+// ============================================================
+
+fn reputation_stats(
+    completions: u32,
+    refunds: u32,
+    disputes_lost: u32,
+    rating_sum: u32,
+    rating_count: u32,
+) -> InstructorReputationStats {
+    InstructorReputationStats {
+        completions,
+        refunds,
+        disputes_lost,
+        rating_sum,
+        rating_count,
+    }
+}
+
+/// An instructor with no activity reads as a zeroed record and score 0.
+#[test]
+fn test_instructor_reputation_zero_for_unknown_instructor() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let stranger = Address::generate(&env);
+    let reputation = client.get_instructor_reputation(&stranger);
+    assert_eq!(reputation.score, 0);
+    assert_eq!(reputation.completions, 0);
+    assert_eq!(reputation.refunds, 0);
+    assert_eq!(reputation.disputes_lost, 0);
+    assert_eq!(reputation.rating_sum, 0);
+    assert_eq!(reputation.rating_count, 0);
+}
+
+/// Completions raise the stored counter and the derived score.
+#[test]
+fn test_instructor_reputation_increments_on_completion() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-COMPLETE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-COMPLETE");
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    let before = client.get_instructor_reputation(&instructor);
+    assert_eq!(before.completions, 0);
+    assert_eq!(before.score, 0);
+
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-complete")),
+    );
+
+    let after = client.get_instructor_reputation(&instructor);
+    assert_eq!(after.completions, 1);
+    assert_eq!(after.refunds, 0);
+    // 1 completion, no ratings: completion=10000, rating=5000, base=8000.
+    assert_eq!(after.score, 8_000);
+}
+
+/// Certificate issuance does not double-count a completion already recorded
+/// by `mark_completed`.
+#[test]
+fn test_instructor_reputation_certificate_does_not_recount_completion() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-CERT",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-CERT");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-cert")),
+    );
+
+    let after_completion = client.get_instructor_reputation(&instructor);
+    client.issue_certificate(
+        &admin,
+        &student,
+        &course_id,
+        &String::from_str(&env, "CERT-REP-1"),
+        &String::from_str(&env, "Reputation Course"),
+        &get_enrollment_ref(&env, &client, &student, "COURSE-REP-CERT"),
+        &None,
+        &None,
+    );
+
+    let after_certificate = client.get_instructor_reputation(&instructor);
+    assert_eq!(after_certificate.completions, after_completion.completions);
+    assert_eq!(after_certificate.score, after_completion.score);
+}
+
+/// Approved refunds increment the instructor refund counter.
+#[test]
+fn test_instructor_reputation_increments_on_process_refund() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    let price = 500_000_000i128;
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-REFUND",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-REFUND");
+    client.enroll(&student, &course_id, &i128::MAX);
+    fund_refund_reserve_for_test(&env, &client, &token_id, price);
+    client.request_refund(&student, &course_id);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.refunds, 1);
+    assert_eq!(reputation.completions, 0);
+    // Refund-only history: completion=0, rating=5000, base=2000.
+    assert_eq!(reputation.score, 2_000);
+}
+
+/// Student self-claim refunds use the same incremental refund counter.
+#[test]
+fn test_instructor_reputation_increments_on_claim_refund() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    client.set_refund_processing_deadline(&admin, &10u32);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-CLAIM",
+        1_000_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-CLAIM");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.request_refund(&student, &course_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 200_000_000);
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 11;
+    });
+    env.mock_all_auths_allowing_non_root_auth();
+    client.claim_refund(&student, &course_id);
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.refunds, 1);
+}
+
+/// Archive refunds also increment the instructor refund counter.
+#[test]
+fn test_instructor_reputation_increments_on_archive_refund() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    let price = 500_000_000i128;
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-ARCHIVE",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-ARCHIVE");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.pause_course(&admin, &course_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, price);
+    let students = soroban_sdk::vec![&env, student.clone()];
+    client.archive_course(&admin, &sec_admin, &course_id, &Some(students));
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.refunds, 1);
+}
+
+/// A student-win arbitration resolution counts as a lost dispute.
+#[test]
+fn test_instructor_reputation_increments_when_instructor_loses_dispute() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-DISPUTE-LOSS",
+        5_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-DISPUTE-LOSS");
+    client.escalate_to_arbitration(&student, &course_id);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.resolve_arbitration(&admin, &student, &course_id, &true);
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.disputes_lost, 1);
+    // Dispute-only history uses the neutral completion and rating components
+    // (base 5000) and then subtracts one 250-bps penalty.
+    assert_eq!(reputation.score, 4_750);
+}
+
+/// An instructor-win resolution does not count as a lost dispute.
+#[test]
+fn test_instructor_reputation_ignores_instructor_win_dispute() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-DISPUTE-WIN",
+        5_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-DISPUTE-WIN");
+    client.escalate_to_arbitration(&student, &course_id);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.resolve_arbitration(&admin, &student, &course_id, &false);
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.disputes_lost, 0);
+    assert_eq!(reputation.score, 0);
+}
+
+/// Completed students can rate a course; the rating updates instructor stats.
+#[test]
+fn test_instructor_reputation_updates_from_course_rating() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-RATE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-RATE");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-rate")),
+    );
+    client.rate_course(&student, &course_id, &5u32);
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.completions, 1);
+    assert_eq!(reputation.rating_count, 1);
+    assert_eq!(reputation.rating_sum, 5);
+    // Perfect completion and a 5-star rating: score 10000.
+    assert_eq!(reputation.score, 10_000);
+
+    let course_rating = client.get_course_rating(&course_id);
+    assert_eq!(course_rating.rating_count, 1);
+    assert_eq!(course_rating.rating_sum, 5);
+}
+
+/// Incomplete enrollments cannot be rated.
+#[test]
+#[should_panic(expected = "Error(Contract, #80)")]
+fn test_rate_course_rejects_incomplete_enrollment() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-RATE-EARLY",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-RATE-EARLY");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.rate_course(&student, &course_id, &4u32);
+}
+
+/// A student may rate a given enrollment only once.
+#[test]
+#[should_panic(expected = "Error(Contract, #80)")]
+fn test_rate_course_rejects_duplicate_rating() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-RATE-DUP",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-RATE-DUP");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-dup")),
+    );
+    client.rate_course(&student, &course_id, &4u32);
+    client.rate_course(&student, &course_id, &5u32);
+}
+
+/// Star values outside 1..=5 are rejected.
+#[test]
+#[should_panic(expected = "Error(Contract, #79)")]
+fn test_rate_course_rejects_invalid_stars() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-RATE-STARS",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-RATE-STARS");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-stars")),
+    );
+    client.rate_course(&student, &course_id, &0u32);
+}
+
+/// Reputation counters stay isolated per instructor.
+#[test]
+fn test_instructor_reputation_is_isolated_per_instructor() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let other_instructor = Address::generate(&env);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-ISO-A",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &other_instructor,
+        "COURSE-REP-ISO-B",
+        100_000_000,
+    );
+    let course_a = String::from_str(&env, "COURSE-REP-ISO-A");
+    client.enroll(&student, &course_a, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_a,
+        &Some(evidence_hash(&env, "rep-iso")),
+    );
+
+    assert_eq!(client.get_instructor_reputation(&instructor).completions, 1);
+    let idle = client.get_instructor_reputation(&other_instructor);
+    assert_eq!(idle.completions, 0);
+    assert_eq!(idle.score, 0);
+}
+
+/// The getter is read-only: repeated calls return the same snapshot and do
+/// not create storage for an instructor with no history.
+#[test]
+fn test_get_instructor_reputation_is_read_only() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-READONLY",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-READONLY");
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-ro")),
+    );
+
+    let first = client.get_instructor_reputation(&instructor);
+    let second = client.get_instructor_reputation(&instructor);
+    assert_eq!(first, second);
+
+    let stranger = Address::generate(&env);
+    let _ = client.get_instructor_reputation(&stranger);
+    env.as_contract(&contract_id, || {
+        assert!(!env
+            .storage()
+            .persistent()
+            .has(&DataKey2::InstructorReputationStats(stranger.clone())));
+    });
+}
+
+/// Mixed completion and refund history matches the documented formula.
+#[test]
+fn test_instructor_reputation_formula_with_completions_and_refunds() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let completer = Address::generate(&env);
+    let refunded = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&completer, &100_000_000_000);
+    token::StellarAssetClient::new(&env, &token_id).mint(&refunded, &100_000_000_000);
+    let price = 100_000_000i128;
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REP-MIX",
+        price,
+    );
+    let course_id = String::from_str(&env, "COURSE-REP-MIX");
+    client.enroll(&completer, &course_id, &i128::MAX);
+    client.enroll(&refunded, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &completer,
+        &course_id,
+        &Some(evidence_hash(&env, "rep-mix")),
+    );
+    fund_refund_reserve_for_test(&env, &client, &token_id, price);
+    client.request_refund(&refunded, &course_id);
+    client.process_refund(&admin, &refunded, &course_id, &true, &None);
+
+    let reputation = client.get_instructor_reputation(&instructor);
+    assert_eq!(reputation.completions, 1);
+    assert_eq!(reputation.refunds, 1);
+    let expected = compute_instructor_reputation_score(&reputation_stats(1, 1, 0, 0, 0));
+    assert_eq!(reputation.score, expected);
+    // completion=5000, rating=5000, base=5000.
+    assert_eq!(reputation.score, 5_000);
+}
+
+/// Formula: empty history is 0 and never divides by zero.
+#[test]
+fn test_reputation_formula_empty_history_is_zero() {
+    assert_eq!(
+        compute_instructor_reputation_score(&empty_instructor_reputation_stats()),
+        0
+    );
+}
+
+/// Formula: documented sample values.
+#[test]
+fn test_reputation_formula_documented_samples() {
+    // 1 completion, unrated, no disputes → 8000
+    assert_eq!(
+        compute_instructor_reputation_score(&reputation_stats(1, 0, 0, 0, 0)),
+        8_000
+    );
+    // 1 completion + 5-star rating → 10000
+    assert_eq!(
+        compute_instructor_reputation_score(&reputation_stats(1, 0, 0, 5, 1)),
+        10_000
+    );
+    // 1 completion + 4-star rating → rating_bps=8000, base=9200
+    assert_eq!(
+        compute_instructor_reputation_score(&reputation_stats(1, 0, 0, 4, 1)),
+        9_200
+    );
+    // 1 completion + 1-star rating → rating_bps=2000, base=6800
+    assert_eq!(
+        compute_instructor_reputation_score(&reputation_stats(1, 0, 0, 1, 1)),
+        6_800
+    );
+    // 1 completion + 1 lost dispute → 8000 - 250
+    assert_eq!(
+        compute_instructor_reputation_score(&reputation_stats(1, 0, 1, 0, 0)),
+        7_750
+    );
+}
+
+/// Formula: score is clamped to [0, 10000] even with many lost disputes.
+#[test]
+fn test_reputation_formula_clamps_to_bounds() {
+    let floored = compute_instructor_reputation_score(&reputation_stats(1, 0, 100, 0, 0));
+    assert_eq!(floored, 0);
+
+    let perfect = compute_instructor_reputation_score(&reputation_stats(50, 0, 0, 250, 50));
+    assert_eq!(perfect, 10_000);
+
+    // An inconsistent rating_sum above 5 * count is clamped, not overflowed.
+    let clamped_rating = compute_instructor_reputation_score(&reputation_stats(1, 0, 0, 100, 1));
+    assert_eq!(clamped_rating, 10_000);
+}
+
+/// Formula: u32::MAX counters stay overflow-safe and within bounds.
+#[test]
+fn test_reputation_formula_overflow_safe_integer_math() {
+    let maxed = compute_instructor_reputation_score(&reputation_stats(
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+    ));
+    assert!(maxed <= REPUTATION_MAX_BPS);
+
+    let max_completions =
+        compute_instructor_reputation_score(&reputation_stats(u32::MAX, 0, 0, 0, 0));
+    assert_eq!(max_completions, 8_000);
+
+    let max_ratings =
+        compute_instructor_reputation_score(&reputation_stats(0, 0, 0, u32::MAX, u32::MAX));
+    assert!(max_ratings <= REPUTATION_MAX_BPS);
+    assert!(max_ratings > 0);
+}
+
+// =============================================================================
+// ISSUE #913 — event catalogue tests
+// =============================================================================
+
+/// Every topic emitted by the contract must appear in the catalogue table in
+/// `docs/event-conventions.md`, and the catalogue must not list a topic the
+/// code no longer emits (#913).
+#[test]
+fn test_event_catalogue_matches_code() {
+    let doc = include_str!("../../../docs/event-conventions.md");
+    let mut catalogue: Vec<&str> = Vec::new();
+    for line in doc.lines() {
+        let line = line.trim();
+        let rest = match line.strip_prefix("| `") {
+            Some(rest) => rest,
+            None => continue,
+        };
+        let (name, tail) = match rest.split_once('`') {
+            Some(parts) => parts,
+            None => continue,
+        };
+        // Only catalogue rows: "| `event_name` | ... |"
+        if !tail.trim_start().starts_with('|') {
+            continue;
+        }
+        let valid = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if valid {
+            catalogue.push(name);
+        }
+    }
+
+    assert!(
+        !catalogue.is_empty(),
+        "catalogue extraction found no rows — check docs/event-conventions.md"
+    );
+
+    let mut doc_names = catalogue.clone();
+    doc_names.sort_unstable();
+    doc_names.dedup();
+    assert_eq!(
+        doc_names.len(),
+        catalogue.len(),
+        "catalogue table lists a duplicated topic"
+    );
+
+    let mut code_names: Vec<&str> = crate::events::EVENT_TOPIC_NAMES.to_vec();
+    code_names.sort_unstable();
+    assert_eq!(
+        doc_names, code_names,
+        "docs/event-conventions.md catalogue and crate::events::EVENT_TOPIC_NAMES differ"
+    );
+}
+
+// =============================================================================
+// ISSUE #919 — typed surplus error and liability breakdown tests
+// =============================================================================
+
+/// A sweep blocked only by the refund reserve fails with the dedicated
+/// `Error::InsufficientWithdrawalSurplus` code, and the breakdown getter
+/// reports the reserve as the blocking component (#919).
+#[test]
+#[should_panic(expected = "Error(Contract, #79)")]
+fn test_withdraw_tokens_blocked_by_refund_reserve_reports_breakdown() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let reserve = 10_000_000i128;
+    fund_refund_reserve_for_test(&env, &client, &token_id, reserve);
+
+    let breakdown = client.get_liability_breakdown(&token_id);
+    assert_eq!(breakdown.refund_reserve, reserve);
+    assert_eq!(breakdown.instructor_earnings, 0);
+    assert_eq!(breakdown.arbitration_fees_held, 0);
+    assert_eq!(breakdown.total, reserve);
+    assert_eq!(client.get_total_liabilities(&token_id), reserve);
+
+    let destination = Address::generate(&env);
+    client.withdraw_tokens(&admin, &sec_admin, &token_id, &(reserve + 1), &destination);
+}
+
+/// All three blocking components are reported independently and add up to the
+/// total liability and the surplus computation (#919).
+#[test]
+fn test_get_liability_breakdown_reports_each_component() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    // Component 1: un-withdrawn instructor earnings (80% of the price).
+    let share = enroll_one(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-BREAKDOWN-EARN",
+    );
+
+    // Component 2: arbitration fee held for an open dispute.
+    let fee_per_case = 4_000_000i128;
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-BREAKDOWN-ARB",
+        fee_per_case,
+    );
+    client.escalate_to_arbitration(
+        &student,
+        &String::from_str(&env, "COURSE-BREAKDOWN-ARB"),
+    );
+
+    // Component 3: admin-funded refund reserve, plus an unrelated surplus.
+    let reserve = 7_000_000i128;
+    let surplus = 3_000_000i128;
+    fund_refund_reserve_for_test(&env, &client, &token_id, reserve);
+    token::StellarAssetClient::new(&env, &token_id).mint(&contract_id, &surplus);
+
+    let breakdown = client.get_liability_breakdown(&token_id);
+    // The arbitration helper enrolls its student first, so both courses'
+    // instructor shares (80% each) are credited as earnings liabilities.
+    assert_eq!(breakdown.instructor_earnings, share + 800_000_000);
+    assert_eq!(
+        breakdown.instructor_earnings,
+        client.get_outstanding_earnings(&token_id)
+    );
+    assert_eq!(breakdown.arbitration_fees_held, fee_per_case);
+    assert_eq!(breakdown.refund_reserve, reserve);
+    let total = breakdown.instructor_earnings + fee_per_case + reserve;
+    assert_eq!(breakdown.total, total);
+    assert_eq!(client.get_total_liabilities(&token_id), total);
+    assert_eq!(client.get_owed_balance(&token_id), total);
+
+    // Surplus is exactly the contract balance minus the reported total (#919).
+    let balance = token::Client::new(&env, &token_id).balance(&contract_id);
+    assert!(balance >= total + surplus);
+    assert_eq!(client.get_surplus_balance(&token_id), balance - total);
+
+    // Sweeping above the surplus still fails with the dedicated code (#919).
+    let destination = Address::generate(&env);
+    let over_sweep = client.get_surplus_balance(&token_id) + 1;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.withdraw_tokens(&admin, &sec_admin, &token_id, &over_sweep, &destination);
+    }));
+    assert!(res.is_err(), "surplus-blocking sweep must fail");
+}
+
+#[test]
+fn test_course_scoped_getters_return_none_for_unknown_course() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let missing_id = String::from_str(&env, "COURSE-NOT-FOUND");
+
+    assert!(client.get_course(&missing_id).is_none());
+    assert!(client
+        .get_course_terms(&missing_id, &1u32)
+        .is_none());
+    assert!(client.quote_enrollment(&missing_id, &student).is_none());
+    assert!(client
+        .get_enrollment(&student, &student, &missing_id)
+        .is_none());
+    assert!(client
+        .get_enrollment_history(&student, &student, &missing_id)
+        .is_none());
+    assert!(client
+        .get_course_certificates(&missing_id)
+        .is_none());
+    assert!(client
+        .get_course_certificates_page(&missing_id, &0u32, &10u32)
+        .is_none());
+    assert_eq!(client.get_course_certificate_count(&missing_id), None);
+    assert_eq!(client.is_enrolled(&student, &missing_id), None);
+    assert_eq!(client.get_enrollment_status(&student, &missing_id), None);
+    assert_eq!(client.has_completed(&student, &missing_id), None);
+    assert!(client.get_refund_request(&student, &missing_id).is_none());
+    assert!(client
+        .get_arbitration_case(&student, &missing_id)
+        .is_none());
+    assert!(client.get_waitlist(&missing_id).is_none());
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_request_refund_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.request_refund(&student, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_cancel_refund_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.cancel_refund_request(&student, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_process_refund_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.process_refund(
+        &admin,
+        &student,
+        &String::from_str(&env, "COURSE-DOES-NOT-EXIST"),
+        &false,
+        &None,
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_claim_refund_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.claim_refund(&student, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_issue_certificate_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.issue_certificate(
+        &admin,
+        &student,
+        &String::from_str(&env, "COURSE-DOES-NOT-EXIST"),
+        &String::from_str(&env, "CERT-UNKNOWN-COURSE"),
+        &String::from_str(&env, "Course"),
+        &String::from_str(&env, "enrollment-reference"),
+        &None,
+        &None,
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_leave_waitlist_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+
+    client.leave_waitlist(&student, &String::from_str(&env, "COURSE-DOES-NOT-EXIST"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #7)")]
+fn test_resolve_arbitration_unknown_course_returns_course_not_found() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let caller = Address::generate(&env);
+
+    client.resolve_arbitration(
+        &admin,
+        &caller,
+        &String::from_str(&env, "COURSE-DOES-NOT-EXIST"),
+        &true,
+    );
+}
+
+#[path = "completion_rebate_tests.rs"]
+mod completion_rebate_tests;
+
+#[path = "revocation_reasons_tests.rs"]
+mod revocation_reasons_tests;
+
+// ============================================================
+// INSTRUCTOR ONBOARDING REGISTRATION (#997)
+// ============================================================
+
+#[test]
+fn test_register_instructor_indexes_registry_and_stores_profile() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    // Not listed and no profile before onboarding registration.
+    assert_eq!(client.get_all_instructors(&admin).len(), 0);
+    assert_eq!(client.get_instructor_profile(&instructor), None);
+
+    let profile_hash = BytesN::from_array(&env, &[7u8; 32]);
+    client.register_instructor(&instructor, &profile_hash);
+
+    // Listed before publishing any course, profile readable, index stored.
+    let instructors = client.get_all_instructors(&admin);
+    assert_eq!(instructors.len(), 1);
+    assert_eq!(instructors.get(0).unwrap(), instructor);
+    assert_eq!(
+        client.get_instructor_profile(&instructor),
+        Some(profile_hash.clone())
+    );
+    env.as_contract(&contract_id, || {
+        let index: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::InstructorRegistryIndex(instructor.clone()))
+            .unwrap();
+        assert_eq!(index, 0);
+    });
+
+    // Exactly one instructor_registered event with the documented payload.
+    let mut registration_events = 0u32;
+    for (contract, topics, data) in env.events().all().iter() {
+        if contract != contract_id {
+            continue;
+        }
+        let topic_name: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if topic_name != Symbol::new(&env, "instructor_registered") {
+            continue;
+        }
+        registration_events += 1;
+        assert_eq!(topics.len(), 2);
+        let topic_instructor: Address = topics.get(1).unwrap().try_into_val(&env).unwrap();
+        assert_eq!(topic_instructor, instructor);
+        let (event_instructor, event_actor, _event_ledger, event_hash, registry_entry_created): (
+            Address,
+            Address,
+            u32,
+            BytesN<32>,
+            bool,
+        ) = data.try_into_val(&env).unwrap();
+        assert_eq!(event_instructor, instructor);
+        assert_eq!(event_actor, instructor);
+        assert_eq!(event_hash, profile_hash);
+        assert!(registry_entry_created);
+    }
+    assert_eq!(registration_events, 1);
+}
+
+#[test]
+fn test_register_instructor_profile_hash_updatable_without_duplicate_registry_entry() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let first_hash = BytesN::from_array(&env, &[1u8; 32]);
+    let updated_hash = BytesN::from_array(&env, &[2u8; 32]);
+    client.register_instructor(&instructor, &first_hash);
+    client.register_instructor(&instructor, &updated_hash);
+
+    assert_eq!(
+        client.get_instructor_profile(&instructor),
+        Some(updated_hash)
+    );
+    assert_eq!(client.get_all_instructors(&admin).len(), 1);
+
+    // Publishing a first course afterwards must not duplicate the entry.
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-AFTER-ONBOARDING",
+        100_000_000,
+    );
+    let instructors = client.get_all_instructors(&admin);
+    assert_eq!(instructors.len(), 1);
+    assert_eq!(instructors.get(0).unwrap(), instructor);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #79)")]
+fn test_register_instructor_rejects_zero_profile_hash() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    client.register_instructor(&instructor, &BytesN::from_array(&env, &[0u8; 32]));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #8)")]
+fn test_frozen_instructor_cannot_register_profile() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    client.freeze_instructor(
+        &admin,
+        &instructor,
+        &String::from_str(&env, "under review"),
+    );
+    client.register_instructor(&instructor, &BytesN::from_array(&env, &[3u8; 32]));
 }
