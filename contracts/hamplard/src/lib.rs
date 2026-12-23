@@ -785,6 +785,9 @@ pub struct CourseStats {
 // STORAGE KEYS
 // ============================================================
 
+/// Frozen storage-key namespace. Never add, move, or rename variants here:
+/// those changes alter on-chain key encoding and can orphan existing data.
+/// Add new keys to [`DataKey2`] (or a new `DataKey3` when `DataKey2` is full).
 #[contracttype]
 pub enum DataKey {
     /// Course record by course ID
@@ -910,6 +913,8 @@ pub enum DataKey {
 }
 
 /// Overflow keys split out to avoid the #[contracttype] variant-count limit.
+/// `DataKey` is frozen: add new keys here, then to a new `DataKey3` when full.
+/// Never move or rename variants in any storage-key enum.
 #[contracttype]
 pub enum DataKey2 {
     /// Maximum pending courses per instructor limit
@@ -9933,3 +9938,6 @@ mod test;
 
 #[cfg(test)]
 mod course_storage_migration_tests;
+
+#[cfg(test)]
+mod storage_key_encoding_tests;
