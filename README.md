@@ -756,7 +756,48 @@ stellar contract deploy \
 ### Register and approve a test course
 
 ```bash
-# Register
+# Register a course.
+#
+# --instructor    Lead instructor's Stellar address. Must sign the transaction
+#                 (pass --source for the same keypair). The instructor must not
+#                 be frozen and must have room under both the total-course limit
+#                 (MaxCoursesPerInstructor, default 50) and the pending-course
+#                 limit (MaxPendingCoursesPerInstructor).
+#
+# --course_id     Unique, case-sensitive identifier. 1–256 bytes of printable
+#                 ASCII (0x20–0x7E), excluding backtick and tilde. The ID must
+#                 not be in use, and must not have been archived within the last
+#                 ~30 days (172 800 ledgers).
+#
+# --price         Enrollment price in token stroops (7-decimal units). Pass 0
+#                 for a free course. Any non-zero value must be in the range
+#                 100 000 – 1 000 000 000 000 stroops (0.01 – 100 000 USDC).
+#                 500 000 000 = 50 USDC.
+#
+# --token         Approved Stellar Asset Contract address for payments. The
+#                 token must appear on the contract's whitelist and must have
+#                 been admitted with 7-decimal precision.
+#
+# --platform_fee_pct  Whole-percent fee override (0–100). Pass 0 to follow the
+#                 live per-token FeeConfig (or the global DefaultFee). A
+#                 non-zero value must be ≥ the current live rate for the token
+#                 (rounded up from basis points) and acts as a floor at
+#                 enrollment.
+#
+# --max_capacity  Maximum number of lifetime enrollments, or null for
+#                 unlimited. Must be ≥ 1 when provided; 0 is rejected.
+#
+# --content_hash  32-byte (64 hex chars) SHA-256 hash of the off-chain course
+#                 content. Must not be all-zero bytes. Update with
+#                 update_content_hash after any material content change.
+#
+# --categories    JSON array of classification tags. At most 10 tags, each
+#                 up to 64 bytes. An empty array [] is valid.
+#
+# On success the contract emits:
+#   event topics: ("course_registered", "COURSE-TAILORING-001")
+#   event data:   (course_id, instructor, price, token, fee_pct, ledger)
+
 stellar contract invoke \
   --id <CONTRACT_ID> \
   --source instructor-account \
@@ -771,7 +812,7 @@ stellar contract invoke \
   --content_hash <32_BYTE_HEX> \
   --categories '["tailoring"]'
 
-# Approve
+# Approve the course (moves it from Pending → Active).
 stellar contract invoke \
   --id <CONTRACT_ID> \
   --source my-account \

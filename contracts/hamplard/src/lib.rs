@@ -1489,6 +1489,93 @@ impl HamplardContract {
         input.clone()
     }
 
+    /// Register a new course on behalf of an instructor.
+    ///
+    /// The course starts in `Pending` status and must be approved by an admin
+    /// or approver before students can enroll.
+    ///
+    /// # Arguments
+    ///
+    /// - `instructor` — Lead instructor address. Must sign the transaction.
+    ///   The instructor must not be frozen and must not have already reached
+    ///   the per-instructor course limit (`MaxCoursesPerInstructor`, default 50)
+    ///   or the per-instructor pending-course limit
+    ///   (`MaxPendingCoursesPerInstructor`, defaults to `MaxCoursesPerInstructor`).
+    ///
+    /// - `course_id` — Unique, case-sensitive identifier for the course.
+    ///   Must be 1–256 bytes of printable ASCII (0x20–0x7E), excluding `` ` ``
+    ///   and `~`. The ID must not already be in use by an active course, and
+    ///   must not refer to a course archived within the last 172 800 ledgers
+    ///   (~30 days).
+    ///
+    /// - `price` — Enrollment price in token stroops (the smallest unit of the
+    ///   token, as reported by its `decimals()` function). Must be either
+    ///   exactly `0` (free course) or in the range
+    ///   [`MIN_COURSE_PRICE_STROOPS`, `MAX_COURSE_PRICE_STROOPS`]
+    ///   (100 000 – 1 000 000 000 000 stroops). Values outside that range
+    ///   are rejected to catch prices entered in the wrong unit.
+    ///
+    /// - `token` — The Stellar Asset Contract address used for enrollment
+    ///   payments. Must appear on the approved-token whitelist and must have
+    ///   been admitted with the expected 7-decimal precision. The token is
+    ///   checked before any cross-contract call, so an unapproved token
+    ///   contract is never invoked.
+    ///
+    /// - `platform_fee_pct` — Per-course platform-fee override, expressed as
+    ///   a whole percentage (0–100). Pass `0` to follow the live per-token
+    ///   `FeeConfig` (or the global `DefaultFee` when no per-token config
+    ///   exists). A non-zero value is treated as a floor: it must be ≥ the
+    ///   current live rate for the token (in whole percent, rounded up from
+    ///   basis points) and ≤ 100.
+    ///
+    /// - `max_capacity` — Optional enrollment cap. `None` means unlimited.
+    ///   `Some(0)` is rejected because it would make the course permanently
+    ///   unenrollable. Use `Some(n)` where `n ≥ 1` to cap lifetime
+    ///   enrollments. The capacity mode defaults to `Lifetime` and can be
+    ///   changed later with `update_course`.
+    ///
+    /// - `content_hash` — 32-byte SHA-256 (or equivalent) hash of the
+    ///   off-chain course content, stored as an on-chain commitment. All-zero
+    ///   bytes are rejected. Update with `update_content_hash` after any
+    ///   material content change.
+    ///
+    /// - `categories` — Classification tags for the course. At most 10 tags,
+    ///   each up to 64 bytes. An empty slice is valid (no categories).
+    ///
+    /// # Returns
+    ///
+    /// The normalised `course_id` string as stored on-chain.
+    ///
+    /// # Errors
+    ///
+    /// | Error | Code | Condition |
+    /// |---|---|---|
+    /// | `CourseNotAvailable` | 34 | `token` is not on the approved-token whitelist |
+    /// | `InvalidTokenDecimals` | 54 | `token` was approved with unexpected decimal precision |
+    /// | `InstructorFrozen` | 8 | `instructor` is currently frozen |
+    /// | `InvalidCourseInput` | 11 | `course_id` is empty, too long, or contains disallowed characters; `max_capacity` is `Some(0)`; `content_hash` is all-zero; too many categories or a category string is too long |
+    /// | `InvalidPrice` | 12 | `price < 0`, or `price` is non-zero and outside [100 000, 1 000 000 000 000] stroops |
+    /// | `CourseAlreadyRegistered` | 13 | A course with this `course_id` already exists |
+    /// | `CourseIdInCooldown` | 14 | The ID refers to a course archived within the last 172 800 ledgers (~30 days) |
+    /// | `InvalidMaxCoursesLimit` | 51 | The stored `MaxCoursesPerInstructor` is 0 (misconfigured contract state) |
+    /// | `InstructorCourseLimitReached` | 15 | `instructor` already has `MaxCoursesPerInstructor` total courses, or `MaxPendingCoursesPerInstructor` pending courses |
+    /// | `InvalidFeeConfig` | 5 | `platform_fee_pct > 100`, or the non-zero override is below the current live fee rate for `token` |
+    ///
+    /// # Events
+    ///
+    /// Emits a `course_registered` event on success.
+    ///
+    /// - **Topics:** `("course_registered", course_id)`
+    /// - **Data:** `(course_id, instructor, price, token, fee_pct, ledger)`
+    ///
+    /// | Field | Type | Description |
+    /// |---|---|---|
+    /// | `course_id` | `String` | The normalised course identifier |
+    /// | `instructor` | `Address` | Lead instructor address |
+    /// | `price` | `i128` | Enrollment price in token stroops |
+    /// | `token` | `Address` | Payment token SAC address |
+    /// | `fee_pct` | `u32` | Resolved platform-fee percentage stored on the course (the live rate when `platform_fee_pct` was 0, otherwise the supplied override) |
+    /// | `ledger` | `u32` | Ledger sequence at registration time |
     pub fn register_course(
         env: Env,
         instructor: Address,
