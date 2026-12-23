@@ -781,6 +781,32 @@ pub struct CourseStats {
     pub total_earned: i128,
 }
 
+/// One row of a student's dashboard overview (#996), returned by
+/// `get_student_overview`. Every field is derived from the student's
+/// single `Enrollment` record for the course — no `Course` or
+/// `Certificate` record is read to build an entry.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct StudentOverviewEntry {
+    /// The course this enrollment belongs to.
+    pub course_id: String,
+    /// Lifecycle status derived from the enrollment record (refunded and
+    /// completed take precedence over expiry, mirroring
+    /// `get_enrollment_status`).
+    pub status: EnrollmentStatus,
+    /// Completion progress in basis points: `10_000` once the enrollment
+    /// is marked completed, otherwise `0`. Fine-grained lesson progress
+    /// is tracked off-chain, so on-chain progress is intentionally
+    /// binary.
+    pub progress_bps: u32,
+    /// ID of the certificate issued for this enrollment, if any.
+    pub certificate_id: Option<String>,
+    /// Ledger sequence when the student enrolled.
+    pub enrolled_at_ledger: u32,
+    /// Ledger sequence when the enrollment was marked completed, if any.
+    pub completed_at_ledger: Option<u32>,
+}
+
 // ============================================================
 // STORAGE KEYS
 // ============================================================
@@ -981,6 +1007,17 @@ pub enum DataKey2 {
     CourseCount,
     /// Course ID at position `u32` in an instructor's course list (#396).
     InstructorCourseIndex(Address, u32),
+    /// Course ID at position `u32` in a student's enrollment list (#996),
+    /// in first-enrollment order. Append-only: refunds, expiry, and
+    /// re-enrollment never remove or duplicate an entry, so
+    /// `get_student_overview` can page a student's courses without
+    /// scanning the catalog.
+    StudentCourseIndex(Address, u32),
+    /// Number of indexed entries in a student's enrollment list (#996).
+    StudentCourseCount(Address),
+    /// Dedupe marker: present once `course_id` is in the student's
+    /// enrollment index (#996), so re-enrolling never duplicates it.
+    StudentCourseIndexed(Address, String),
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -3738,6 +3775,9 @@ impl HamplardContract {
             &DataKey::Enrollment(student.clone(), course_id.clone()),
             &enrollment,
         );
+        // Index the course under the student for the dashboard overview
+        // (#996); deduped, so repeat paths never add a second entry.
+        Self::index_student_course(env, student, course_id);
 
         // Update course stats without rewriting the static Course entry.
         let mut stats = Self::read_course_stats(&env, &course_id, &course);
@@ -3969,6 +4009,9 @@ impl HamplardContract {
             &DataKey::Enrollment(student.clone(), course_id.clone()),
             &enrollment,
         );
+        // Index the course under the student for the dashboard overview
+        // (#996); deduped, so repeat paths never add a second entry.
+        Self::index_student_course(env, student, course_id);
 
         // Update course stats without rewriting the static Course entry.
         let mut stats = Self::read_course_stats(&env, &course_id, &course);
@@ -4171,6 +4214,9 @@ impl HamplardContract {
         };
 
         Self::persist(&env, &enrollment_key, &new_enrollment);
+        // Already indexed from the first enrollment; this deduped call
+        // (#996) only backfills students enrolled before the index existed.
+        Self::index_student_course(&env, &student, &course_id);
 
         let mut stats = Self::read_course_stats(&env, &course_id, &course);
         stats.total_enrollments = stats
@@ -7704,6 +7750,125 @@ impl HamplardContract {
         EnrollmentStatus::None
     }
 
+    /// Paginated dashboard overview of a student's enrollments (#996).
+    ///
+    /// Returns one `StudentOverviewEntry` per course the student has ever
+    /// enrolled in, in first-enrollment order, so a frontend can render
+    /// the student's courses with a single call per page instead of one
+    /// call per course. Each entry is derived from that enrollment's own
+    /// record alone (status, binary progress, certificate ID, ledgers) —
+    /// no `Course` or `Certificate` record is read. The one exception is
+    /// an archived enrollment (refunded, or removed by
+    /// `expire_enrollment`): its active record is gone, so the entry is
+    /// derived from the latest `EnrollmentHistory` record instead and
+    /// reports `Refunded`/`Expired` accordingly. An indexed course with
+    /// neither record (e.g. TTL-expired storage) reports
+    /// `EnrollmentStatus::None` with zeroed fields.
+    ///
+    /// The index is append-only and only covers enrollments made after
+    /// it was introduced; earlier enrollments are not backfilled.
+    ///
+    /// - `student` — whose enrollments to list
+    /// - `offset`  — zero-based index of the first entry to return
+    /// - `limit`   — page size, clamped to `MAX_PAGE_SIZE` (50)
+    ///
+    /// Returns an empty page when `limit == 0`, the student has no
+    /// indexed enrollments, or `offset` is past the last entry.
+    pub fn get_student_overview(
+        env: Env,
+        student: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<StudentOverviewEntry> {
+        let count_key = DataKey2::StudentCourseCount(student.clone());
+        Self::extend_persistent_ttl_if_exists(&env, &count_key);
+        let total: u32 = env
+            .storage()
+            .persistent()
+            .get(&count_key)
+            .unwrap_or(0);
+
+        let limit = limit.min(Self::MAX_PAGE_SIZE);
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            let index_key = DataKey2::StudentCourseIndex(student.clone(), i);
+            Self::extend_persistent_ttl_if_exists(&env, &index_key);
+            let Some(course_id) = env
+                .storage()
+                .persistent()
+                .get::<DataKey2, String>(&index_key)
+            else {
+                continue;
+            };
+
+            let enrollment_key = DataKey::Enrollment(student.clone(), course_id.clone());
+            Self::extend_persistent_ttl_if_exists(&env, &enrollment_key);
+            // One enrollment-record read per entry; only an archived
+            // enrollment (no active record) falls back to its history.
+            let enrollment = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Enrollment>(&enrollment_key)
+                .or_else(|| {
+                    env.storage()
+                        .persistent()
+                        .get::<DataKey, Vec<Enrollment>>(&DataKey::EnrollmentHistory(
+                            student.clone(),
+                            course_id.clone(),
+                        ))
+                        .and_then(|history| history.last())
+                });
+
+            let entry = match enrollment {
+                Some(enrollment) => {
+                    let expired = match enrollment.enrollment_expiry_ledgers {
+                        Some(expiry_ledgers) => {
+                            env.ledger().sequence()
+                                >= enrollment
+                                    .enrolled_at_ledger
+                                    .saturating_add(expiry_ledgers)
+                        }
+                        None => false,
+                    };
+                    let status = if enrollment.is_refunded {
+                        EnrollmentStatus::Refunded
+                    } else if enrollment.completed {
+                        EnrollmentStatus::Completed
+                    } else if expired {
+                        EnrollmentStatus::Expired
+                    } else {
+                        EnrollmentStatus::Active
+                    };
+                    StudentOverviewEntry {
+                        course_id,
+                        status,
+                        progress_bps: if enrollment.completed && !enrollment.is_refunded {
+                            10_000
+                        } else {
+                            0
+                        },
+                        certificate_id: enrollment.certificate_id,
+                        enrolled_at_ledger: enrollment.enrolled_at_ledger,
+                        completed_at_ledger: enrollment.completed_at_ledger,
+                    }
+                }
+                None => StudentOverviewEntry {
+                    course_id,
+                    status: EnrollmentStatus::None,
+                    progress_bps: 0,
+                    certificate_id: None,
+                    enrolled_at_ledger: 0,
+                    completed_at_ledger: None,
+                },
+            };
+            page.push_back(entry);
+        }
+        page
+    }
+
     /// Check whether a student has completed a course.
     ///
     /// Returns:
@@ -8215,6 +8380,37 @@ impl HamplardContract {
             .persistent()
             .get(&DataKey2::StudentEnrollmentCount(student.clone()))
             .unwrap_or(0)
+    }
+
+    /// Add `course_id` to the student's append-only enrollment index
+    /// (#996) the first time they enroll in it. Later enrollments in the
+    /// same course (re-enroll after completion/expiry, or enroll again
+    /// after a refund) hit the dedupe marker and leave the index — and
+    /// therefore the overview ordering — unchanged.
+    fn index_student_course(env: &Env, student: &Address, course_id: &String) {
+        let marker_key = DataKey2::StudentCourseIndexed(student.clone(), course_id.clone());
+        if env.storage().persistent().has(&marker_key) {
+            return;
+        }
+        let count_key = DataKey2::StudentCourseCount(student.clone());
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&count_key)
+            .unwrap_or(0);
+        Self::persist(
+            env,
+            &DataKey2::StudentCourseIndex(student.clone(), count),
+            course_id,
+        );
+        Self::persist(
+            env,
+            &count_key,
+            &count
+                .checked_add(1)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow)),
+        );
+        Self::persist(env, &marker_key, &true);
     }
 
     fn increment_student_enrollment_count(env: &Env, student: &Address) {
