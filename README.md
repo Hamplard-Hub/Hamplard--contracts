@@ -520,6 +520,7 @@ Returns `true` only if the certificate exists, has not expired, and has no unres
 | `course_archived`             | `course_id`                                 | Course archived                           |
 | `student_enrolled` | `(student, course_id, amount_paid, platform_fee, instructor_amount, ledger, treasury, payouts)` | Student enrolls and pays (single canonical enrollment event) |
 | `course_completed`            | `(course_id, student)`                      | Completion marked by admin                |
+| `certificate_template_registered` | `(course_id, version, caller)`          | Instructor/admin registers a new certificate template version |
 | `certificate_issued`          | `(certificate_id, student, course_id, admin, issued_at_ledger, instructor, expires_at_ledger)` | Certificate issued |
 | `certificate_revoked`         | `certificate_id`                            | Certificate revoked                       |
 | `revocation_challenged`       | `(student, certificate_id, ledger)`          | Certificate holder disputes a revocation  |

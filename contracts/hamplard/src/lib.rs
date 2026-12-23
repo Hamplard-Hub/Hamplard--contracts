@@ -691,6 +691,34 @@ pub struct Certificate {
     /// certificate remains on-chain; this field lets verifiers find the
     /// replacement without an off-chain index.
     pub superseded_by: Option<String>,
+    /// Immutable certificate template version referenced at issuance.
+    /// `None` for certificates issued with free-form title text via
+    /// `issue_certificate` before templates existed.
+    pub template_version: Option<u32>,
+}
+
+/// A versioned, immutable certificate template registered per course.
+///
+/// Each registration creates a new version; earlier versions are never
+/// overwritten, so certificates issued against them keep their original
+/// title, issuer name and hash.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CertificateTemplate {
+    /// Course this template belongs to
+    pub course_id: String,
+    /// Monotonically increasing template version (starts at 1)
+    pub version: u32,
+    /// Certificate title shown on issued certificates
+    pub title: String,
+    /// Name of the issuing instructor or organization
+    pub issuer_name: String,
+    /// 32-byte hash of the off-chain template artwork/rendering
+    pub template_hash: BytesN<32>,
+    /// Instructor or admin that registered this version
+    pub updated_by: Address,
+    /// Ledger sequence when this version was registered
+    pub created_at_ledger: u32,
 }
 
 /// Verification status of an on-chain certificate returned by `get_certificate_status`.
@@ -1056,6 +1084,10 @@ pub enum DataKey2 {
     InstructorFeeHoliday(Address),
     TreasurySplit,
     PendingTreasurySplit,
+    /// Immutable certificate template snapshot keyed by `(course_id, version)`.
+    CertificateTemplate(String, u32),
+    /// Latest registered certificate template version for a course (0/absent = none).
+    CertificateTemplateVersion(String),
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -1242,6 +1274,8 @@ impl HamplardContract {
     const MAX_PREREQUISITE_COURSES: u32 = 10;
     /// Maximum length of a certificate revocation reason (#411)
     const MAX_REVOCATION_REASON_LEN: u32 = 64;
+    /// Maximum length of a certificate template issuer name
+    const MAX_CERTIFICATE_ISSUER_NAME_LEN: u32 = 256;
     /// 100% in basis points: upper bound for any single fee surcharge and for
     /// the platform default fee plus all risk surcharges combined
     const MAX_FEE_BPS: u32 = 10_000;
@@ -5517,6 +5551,108 @@ impl HamplardContract {
         issued
     }
 
+    /// Register a new version of a course's certificate template.
+    ///
+    /// Only the course instructor or an admin may call this. Each call
+    /// appends a new immutable version (1, 2, ...); existing versions are
+    /// never modified, so certificates already issued against them keep
+    /// their original template. The course must not be Archived.
+    ///
+    /// # Arguments
+    /// - `caller`        — instructor or admin address (must sign)
+    /// - `course_id`     — the course the template belongs to
+    /// - `title`         — certificate title (non-empty, bounded)
+    /// - `issuer_name`   — issuing instructor/organization name (non-empty, bounded)
+    /// - `template_hash` — non-zero 32-byte hash of the off-chain template
+    pub fn register_certificate_template(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        title: String,
+        issuer_name: String,
+        template_hash: BytesN<32>,
+    ) -> CertificateTemplate {
+        caller.require_auth();
+
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        let is_admin = Self::is_admin(&env, &caller);
+        let is_instructor = caller == course.instructor;
+        if !is_admin && !is_instructor {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+
+        if title.len() == 0 || title.len() > Self::MAX_COURSE_TITLE_LEN {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
+        }
+        if issuer_name.len() == 0 || issuer_name.len() > Self::MAX_CERTIFICATE_ISSUER_NAME_LEN {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
+        }
+        if template_hash.to_array().iter().all(|&b| b == 0) {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
+        }
+
+        let version_key = DataKey2::CertificateTemplateVersion(course_id.clone());
+        let current_version: u32 = env.storage().persistent().get(&version_key).unwrap_or(0);
+        let version = current_version
+            .checked_add(1)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+
+        let template = CertificateTemplate {
+            course_id: course_id.clone(),
+            version,
+            title,
+            issuer_name,
+            template_hash,
+            updated_by: caller.clone(),
+            created_at_ledger: env.ledger().sequence(),
+        };
+
+        Self::persist(
+            &env,
+            &DataKey2::CertificateTemplate(course_id.clone(), version),
+            &template,
+        );
+        Self::persist(&env, &version_key, &version);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "certificate_template_registered"),
+                course_id.clone(),
+            ),
+            (course_id, version, caller),
+        );
+
+        template
+    }
+
+    /// Get a specific immutable certificate template version for a course.
+    pub fn get_certificate_template(
+        env: Env,
+        course_id: String,
+        version: u32,
+    ) -> Option<CertificateTemplate> {
+        env.storage()
+            .persistent()
+            .get(&DataKey2::CertificateTemplate(course_id, version))
+    }
+
+    /// Get the latest registered certificate template version for a course,
+    /// or `0` when no template has been registered.
+    pub fn get_certificate_template_version(env: Env, course_id: String) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey2::CertificateTemplateVersion(course_id))
+            .unwrap_or(0)
+    }
+
     /// Issue an on-chain certificate to a student who has completed a course.
     /// Certificates are permanent, verifiable proofs of skill attainment.
     ///
@@ -5552,11 +5688,90 @@ impl HamplardContract {
         expires_at_ledger: Option<u32>,
         instructor_attestation: Option<BytesN<64>>,
     ) -> String {
+        Self::issue_certificate_internal(
+            env.clone(),
+            admin,
+            student,
+            course_id,
+            certificate_id,
+            course_title,
+            enrollment_reference,
+            expires_at_ledger,
+            instructor_attestation,
+            None,
+        )
+    }
+
+    /// Issue a certificate using an immutable, versioned per-course template.
+    ///
+    /// `template_version` must have been registered for `course_id` via
+    /// `register_certificate_template`. The certificate snapshots the
+    /// template's title and records `template_version`; later template
+    /// versions never alter this certificate.
+    ///
+    /// # Arguments
+    /// - `admin`                — must match stored admin
+    /// - `student`              — the student receiving the certificate
+    /// - `course_id`            — the course the student completed
+    /// - `certificate_id`       — unique certificate identifier
+    /// - `template_version`     — exact template version to reference
+    /// - `enrollment_reference` — free-form backend enrollment ID (e.g. UUID)
+    /// - `expires_at_ledger`    — optional expiry ledger
+    /// - `instructor_attestation` — optional unverified 64-byte attestation
+    pub fn issue_certificate_with_template(
+        env: Env,
+        admin: Address,
+        student: Address,
+        course_id: String,
+        certificate_id: String,
+        template_version: u32,
+        enrollment_reference: String,
+        expires_at_ledger: Option<u32>,
+        instructor_attestation: Option<BytesN<64>>,
+    ) -> String {
+        Self::issue_certificate_internal(
+            env.clone(),
+            admin,
+            student,
+            course_id,
+            certificate_id,
+            String::from_str(&env, ""),
+            enrollment_reference,
+            expires_at_ledger,
+            instructor_attestation,
+            Some(template_version),
+        )
+    }
+
+    fn issue_certificate_internal(
+        env: Env,
+        admin: Address,
+        student: Address,
+        course_id: String,
+        certificate_id: String,
+        course_title: String,
+        enrollment_reference: String,
+        expires_at_ledger: Option<u32>,
+        instructor_attestation: Option<BytesN<64>>,
+        template_version: Option<u32>,
+    ) -> String {
         admin.require_auth();
         Self::require_admin(&env, &admin, "issue_certificate");
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let (course_title, template_version) = match template_version {
+            Some(version) => {
+                let template: CertificateTemplate = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey2::CertificateTemplate(course_id.clone(), version))
+                    .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CertificateError));
+                (template.title, Some(template.version))
+            }
+            None => (course_title, None),
+        };
 
         if certificate_id.len() == 0 {
             soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
@@ -5678,6 +5893,7 @@ impl HamplardContract {
             instructor_attestation,
             revocation_deadline: None,
             superseded_by: None,
+            template_version,
         };
 
         Self::persist(
