@@ -304,8 +304,8 @@ The only initialization path: initializes the contract atomically at deployment 
 | Function | Signer | Description |
 |---|---|---|
 | `register_course(instructor, course_id, price, token, platform_fee_pct, max_capacity, content_hash, categories)` | Instructor | Register a course — starts as Pending |
-| `approve_course(caller, course_id)` | Admin or Approver | Move Pending → Active; high-value courses need two distinct approvals |
-| `reject_course(caller, course_id, reason)` | Admin or Approver | Move Pending → Rejected |
+| `approve_course(caller, course_id)` / `approve_course_with_note(caller, course_id, review_note_hash)` | Admin or Approver | Move Pending → Active; high-value courses need two distinct approvals |
+| `reject_course(caller, course_id, reason)` / `reject_course_with_note(caller, course_id, reason, review_note_hash)` | Admin or Approver | Move Pending → Rejected |
 | `pause_course(caller, course_id)` / `unpause_course(caller, course_id)` | Lead instructor, Admin, or Moderator | Move Active ↔ Paused |
 | `update_course(caller, course_id, new_price, new_max_capacity, new_capacity_mode)` | Lead instructor or Admin | Update price/capacity/mode and increment the course version. Emits `course_updated` with `(course_id, new_version, caller, old_price, new_price, old_max_capacity, new_max_capacity)`. |
 | `set_co_instructors(caller, course_id, addresses, shares_bps)` | Lead instructor or Admin | Configure co-instructors before the first enrollment |
@@ -372,6 +372,7 @@ The only initialization path: initializes the contract atomically at deployment 
 | Function | Returns |
 |---|---|
 | `get_course(course_id)` | Full `Course` struct |
+| `get_course_review_note_hash(course_id)` | `Option<BytesN<32>>` — latest approver/admin review note hash |
 | `get_enrollment(caller, student, course_id)` | `Enrollment` (permissionless; `caller` is retained for client compatibility and ignored) |
 | `get_enrollment_history(caller, student, course_id)` | Archived `Enrollment` records (permissionless; `caller` is retained for client compatibility and ignored) |
 | `quote_enrollment(course_id, student)` | `(price, platform_fee, instructor_share)` using the current enrollment fee calculation |

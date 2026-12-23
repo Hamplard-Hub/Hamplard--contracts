@@ -26794,3 +26794,190 @@ fn test_issue_certificate_with_missing_template_version_rejected() {
         &None,
     );
 }
+
+#[test]
+fn test_reject_course_with_note_stores_hash_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-NOTE-REJECT");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &500_000_000,
+        &token_id,
+        &0,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+    assert_eq!(client.get_course_review_note_hash(&course_id), None);
+
+    let reason = String::from_str(&env, "NEEDS_REVISION");
+    let note_hash = evidence_hash(&env, "detailed-review-notes");
+    client.reject_course_with_note(&admin, &course_id, &reason, &Some(note_hash.clone()));
+
+    assert_eq!(
+        client.get_course(&course_id).unwrap().status,
+        CourseStatus::Rejected
+    );
+    assert_eq!(
+        client.get_course_review_note_hash(&course_id),
+        Some(note_hash.clone())
+    );
+
+    let (ev_course_id, ev_instructor, ev_caller, ev_reason, _ev_ledger, ev_note): (
+        String,
+        Address,
+        Address,
+        String,
+        u32,
+        Option<BytesN<32>>,
+    ) = last_event_val(&env, &contract_id, "course_rejected")
+        .try_into_val(&env)
+        .unwrap();
+    assert_eq!(ev_course_id, course_id);
+    assert_eq!(ev_instructor, instructor);
+    assert_eq!(ev_caller, admin);
+    assert_eq!(ev_reason, reason);
+    assert_eq!(ev_note, Some(note_hash));
+}
+
+#[test]
+fn test_approve_course_with_note_stores_hash_and_emits_event() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-NOTE-APPROVE");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &500_000_000,
+        &token_id,
+        &0,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    let note_hash = evidence_hash(&env, "approval-review-notes");
+    client.approve_course_with_note(&admin, &course_id, &Some(note_hash.clone()));
+
+    assert_eq!(
+        client.get_course(&course_id).unwrap().status,
+        CourseStatus::Active
+    );
+    assert_eq!(
+        client.get_course_review_note_hash(&course_id),
+        Some(note_hash.clone())
+    );
+
+    let (ev_course_id, ev_instructor, ev_caller, _ev_ledger, ev_note): (
+        String,
+        Address,
+        Address,
+        u32,
+        Option<BytesN<32>>,
+    ) = last_event_val(&env, &contract_id, "course_approved")
+        .try_into_val(&env)
+        .unwrap();
+    assert_eq!(ev_course_id, course_id);
+    assert_eq!(ev_instructor, instructor);
+    assert_eq!(ev_caller, admin);
+    assert_eq!(ev_note, Some(note_hash));
+}
+
+#[test]
+fn test_resubmit_and_re_review_updates_or_clears_review_note_hash() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-NOTE-RESUBMIT");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &500_000_000,
+        &token_id,
+        &0,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    let reject_note = evidence_hash(&env, "reject-v1");
+    client.reject_course_with_note(
+        &admin,
+        &course_id,
+        &String::from_str(&env, "FIX_SYLLABUS"),
+        &Some(reject_note.clone()),
+    );
+    assert_eq!(
+        client.get_course_review_note_hash(&course_id),
+        Some(reject_note)
+    );
+
+    client.resubmit_course(&instructor, &course_id);
+    let approve_note = evidence_hash(&env, "approve-v2");
+    client.approve_course_with_note(&admin, &course_id, &Some(approve_note.clone()));
+    assert_eq!(
+        client.get_course_review_note_hash(&course_id),
+        Some(approve_note)
+    );
+
+    // Subsequent review without a note clears any stale review note hash.
+    let course_id_2 = String::from_str(&env, "COURSE-NOTE-CLEAR");
+    client.register_course(
+        &instructor,
+        &course_id_2,
+        &500_000_000,
+        &token_id,
+        &0,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+    client.reject_course_with_note(
+        &admin,
+        &course_id_2,
+        &String::from_str(&env, "MISSING_INFO"),
+        &Some(evidence_hash(&env, "reject-note")),
+    );
+    assert!(client.get_course_review_note_hash(&course_id_2).is_some());
+
+    client.resubmit_course(&instructor, &course_id_2);
+    client.approve_course(&admin, &course_id_2);
+    assert_eq!(client.get_course_review_note_hash(&course_id_2), None);
+}
+
+#[test]
+fn test_approver_can_approve_and_reject_with_note() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let approver = Address::generate(&env);
+    client.add_approver(&admin, &approver);
+
+    let course_id = String::from_str(&env, "COURSE-APPROVER-NOTE");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &500_000_000,
+        &token_id,
+        &0,
+        &None,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    let note_hash = evidence_hash(&env, "approver-note");
+    client.reject_course_with_note(
+        &approver,
+        &course_id,
+        &String::from_str(&env, "INCOMPLETE"),
+        &Some(note_hash.clone()),
+    );
+    assert_eq!(
+        client.get_course_review_note_hash(&course_id),
+        Some(note_hash)
+    );
+}
