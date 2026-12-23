@@ -1298,7 +1298,21 @@ impl HamplardContract {
         );
     }
 
-    /// Revoke the configured moderator. The admin retains moderation privileges.
+    /// Revoke the configured moderator; the admin retains moderation privileges.
+    ///
+    /// # Arguments
+    /// - `admin` — registered admin address; it must authorize this call.
+    ///
+    /// # Authorization
+    /// Requires an active (unexpired) admin role.
+    ///
+    /// # Errors
+    /// - `Unauthorized` (2) if `admin` is not the registered admin.
+    /// - `AdminExpired` (3) if the admin role has expired.
+    ///
+    /// # Events
+    /// Emits `moderator_revoked` with the admin and former moderator, if one was set.
+    /// No event is emitted when no moderator is configured.
     pub fn revoke_moderator(env: Env, admin: Address) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "revoke_moderator");
@@ -1873,6 +1887,25 @@ impl HamplardContract {
             .get(&DataKey2::HighValueCourseThreshold)
     }
 
+    /// Reject a pending course and release its instructor's total and pending course slots.
+    ///
+    /// # Arguments
+    /// - `caller` — registered admin or approved approver; it must authorize this call.
+    /// - `course_id` — identifier of the pending course to reject.
+    /// - `reason` — reason recorded in the rejection event.
+    ///
+    /// # Authorization
+    /// Requires an admin or approved approver. An admin must have an unexpired role.
+    ///
+    /// # Errors
+    /// - `Unauthorized` (2) if `caller` is neither an admin nor an approver.
+    /// - `AdminExpired` (3) if the admin role has expired.
+    /// - `CourseNotFound` (7) if the course does not exist.
+    /// - `CourseNotPending` (17) if the course is not pending review.
+    /// - `CounterUnderflow` (19) if an instructor course counter cannot be decremented.
+    ///
+    /// # Events
+    /// Emits `course_rejected` with the course, instructor, caller, reason, and ledger.
     pub fn reject_course(env: Env, caller: Address, course_id: String, reason: String) {
         caller.require_auth();
         Self::require_admin_or_approver(&env, &caller, "reject_course");
@@ -2078,7 +2111,26 @@ impl HamplardContract {
         );
     }
 
-    /// Instructor, admin, or moderator unpauses a Paused course, restoring it to Active.
+    /// Restore a paused course to Active.
+    ///
+    /// # Arguments
+    /// - `caller` — course instructor, admin, or moderator; it must authorize this call.
+    /// - `course_id` — identifier of the paused course to resume.
+    ///
+    /// # Authorization
+    /// Requires the instructor, an active admin, or a moderator. Only an admin or
+    /// moderator may undo a pause made by an admin or moderator. A frozen instructor
+    /// cannot resume their own course.
+    ///
+    /// # Errors
+    /// - `Unauthorized` (2) if `caller` lacks permission to resume the course.
+    /// - `AdminExpired` (3) if the admin role has expired.
+    /// - `InstructorFrozen` (8) if a frozen instructor attempts to resume it.
+    /// - `CourseNotFound` (7) if the course does not exist.
+    /// - `CourseNotPaused` (21) if the course is not paused.
+    ///
+    /// # Events
+    /// Emits `course_unpaused` with the course, Active status, caller, and ledger.
     pub fn unpause_course(env: Env, caller: Address, course_id: String) {
         caller.require_auth();
 
@@ -5441,6 +5493,21 @@ impl HamplardContract {
     // ADMIN MANAGEMENT
     // ----------------------------------------------------------
 
+    /// Pause platform operations that are guarded by the platform pause state.
+    ///
+    /// # Arguments
+    /// - `admin` — registered admin address; it must authorize this call.
+    ///
+    /// # Authorization
+    /// Requires an active (unexpired) admin role.
+    ///
+    /// # Errors
+    /// - `Unauthorized` (2) if `admin` is not the registered admin.
+    /// - `AdminExpired` (3) if the admin role has expired.
+    /// - `PlatformPaused` (30) if the platform is already paused.
+    ///
+    /// # Events
+    /// Emits `platform_paused` with the admin and current ledger.
     pub fn pause_platform(env: Env, admin: Address) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "pause_platform");
@@ -5465,6 +5532,21 @@ impl HamplardContract {
         );
     }
 
+    /// Resume platform operations after a platform pause.
+    ///
+    /// # Arguments
+    /// - `admin` — registered admin address; it must authorize this call.
+    ///
+    /// # Authorization
+    /// Requires an active (unexpired) admin role.
+    ///
+    /// # Errors
+    /// - `Unauthorized` (2) if `admin` is not the registered admin.
+    /// - `AdminExpired` (3) if the admin role has expired.
+    /// - `PlatformPaused` (30) if the platform is not currently paused.
+    ///
+    /// # Events
+    /// Emits `platform_unpaused` with the admin and current ledger.
     pub fn unpause_platform(env: Env, admin: Address) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "unpause_platform");
@@ -6123,7 +6205,23 @@ impl HamplardContract {
         );
     }
 
-    /// Admin updates the maximum number of courses an instructor can register.
+    /// Set the maximum number of courses an instructor may register.
+    ///
+    /// # Arguments
+    /// - `admin` — registered admin address; it must authorize this call.
+    /// - `new_max` — new nonzero per-instructor course limit.
+    ///
+    /// # Authorization
+    /// Requires an active (unexpired) admin role.
+    ///
+    /// # Errors
+    /// - `Unauthorized` (2) if `admin` is not the registered admin.
+    /// - `AdminExpired` (3) if the admin role has expired.
+    /// - `InvalidMaxCoursesLimit` (51) if `new_max` is zero.
+    /// - `InvalidCourseInput` (11) if `new_max` equals the current limit.
+    ///
+    /// # Events
+    /// Emits `max_courses_limit_updated` with the admin, old limit, and new limit.
     pub fn update_max_courses_limit(env: Env, admin: Address, new_max: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "update_max_courses_limit");
@@ -6270,7 +6368,22 @@ impl HamplardContract {
         );
     }
 
-    /// Admin unfreezes/unblocks a specific instructor address.
+    /// Unfreeze an instructor and resume their courses paused by the freeze.
+    ///
+    /// # Arguments
+    /// - `admin` — registered admin address; it must authorize this call.
+    /// - `instructor` — address of the instructor to unfreeze.
+    ///
+    /// # Authorization
+    /// Requires an active (unexpired) admin role.
+    ///
+    /// # Errors
+    /// - `Unauthorized` (2) if `admin` is not the registered admin.
+    /// - `AdminExpired` (3) if the admin role has expired.
+    /// - `InstructorState` (9) if the instructor is not frozen.
+    ///
+    /// # Events
+    /// Emits `course_unpaused` for each restored course, then `instructor_unfrozen`.
     pub fn unfreeze_instructor(env: Env, admin: Address, instructor: Address) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "unfreeze_instructor");
@@ -6350,7 +6463,22 @@ impl HamplardContract {
         );
     }
 
-    /// Admin removes an approver address, revoking their approval authority.
+    /// Remove an approver and revoke their course approval authority.
+    ///
+    /// # Arguments
+    /// - `admin` — registered admin address; it must authorize this call.
+    /// - `approver` — address of the approver to remove.
+    ///
+    /// # Authorization
+    /// Requires an active (unexpired) admin role.
+    ///
+    /// # Errors
+    /// - `Unauthorized` (2) if `admin` is not the registered admin.
+    /// - `AdminExpired` (3) if the admin role has expired.
+    /// - `ApproverState` (46) if `approver` is not currently an approver.
+    ///
+    /// # Events
+    /// Emits `approver_removed` with the removed approver and admin.
     pub fn remove_approver(env: Env, admin: Address, approver: Address) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "remove_approver");
@@ -6435,7 +6563,22 @@ impl HamplardContract {
         );
     }
 
-    /// Admin unblocks a previously blocked student address.
+    /// Unblock a student so they may enroll in courses again.
+    ///
+    /// # Arguments
+    /// - `admin` — registered admin address; it must authorize this call.
+    /// - `student` — address of the student to unblock.
+    ///
+    /// # Authorization
+    /// Requires an active (unexpired) admin role.
+    ///
+    /// # Errors
+    /// - `Unauthorized` (2) if `admin` is not the registered admin.
+    /// - `AdminExpired` (3) if the admin role has expired.
+    /// - `StudentBlocked` (31) if the student is not currently blocked.
+    ///
+    /// # Events
+    /// Emits `student_unblocked` with the student, admin, and current ledger.
     pub fn unblock_student(env: Env, admin: Address, student: Address) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "unblock_student");
@@ -6793,7 +6936,22 @@ impl HamplardContract {
             .unwrap_or(0)
     }
 
-    /// Update the refund window (in ledger sequences)
+    /// Set the refund window, measured in ledger sequences.
+    ///
+    /// # Arguments
+    /// - `admin` — registered admin address; it must authorize this call.
+    /// - `window` — maximum refund window in ledger sequences.
+    ///
+    /// # Authorization
+    /// Requires an active (unexpired) admin role.
+    ///
+    /// # Errors
+    /// - `Unauthorized` (2) if `admin` is not the registered admin.
+    /// - `AdminExpired` (3) if the admin role has expired.
+    /// - `InvalidRefundWindow` (53) if `window` exceeds the maximum refund window.
+    ///
+    /// # Events
+    /// Emits `refund_window_updated` with the admin, old window, and new window.
     pub fn update_refund_window(env: Env, admin: Address, window: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "update_refund_window");
@@ -7610,7 +7768,22 @@ impl HamplardContract {
         );
     }
 
-    /// Cancel a pending upgrade proposal. Requires both admin signatures.
+    /// Cancel the pending contract upgrade proposal.
+    ///
+    /// # Arguments
+    /// - `admin1` — one of the two distinct registered admins; must authorize this call.
+    /// - `admin2` — the other registered admin; must authorize this call.
+    ///
+    /// # Authorization
+    /// Requires signatures from both registered admins and an unexpired admin role.
+    ///
+    /// # Errors
+    /// - `Unauthorized` (2) if the addresses are identical or are not the two admins.
+    /// - `AdminExpired` (3) if the admin role has expired.
+    /// - `UpgradeError` (49) if no upgrade proposal is pending.
+    ///
+    /// # Events
+    /// Emits `upgrade_cancelled` with the proposed Wasm hash, both admins, and ledger.
     pub fn cancel_upgrade(env: Env, admin1: Address, admin2: Address) {
         admin1.require_auth();
         admin2.require_auth();
