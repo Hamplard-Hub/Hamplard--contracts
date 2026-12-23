@@ -37,3 +37,51 @@ jobs:
       - name: Build contract
         run: stellar contract build
         working-directory: contracts/hamplard
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.88.0
+          target: wasm32v1-none
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run test suite
+        run: cargo test
+
+      - name: Fail if test run modified test snapshots
+        run: |
+          if [ -n "$(git status --porcelain -- contracts/hamplard/test_snapshots)" ]; then
+            echo "::error::cargo test modified files in contracts/hamplard/test_snapshots/"
+            echo "Snapshots are not committed; regenerate them locally with 'make snapshots' (UPDATE_SNAPSHOTS=1 cargo test)"
+            echo "and commit snapshot changes separately from logic changes."
+            git status --porcelain -- contracts/hamplard/test_snapshots
+            exit 1
+          fi
+
+      - name: Fail if test run left any other untracked changes
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::cargo test left the working tree dirty:"
+            git status --porcelain
+            exit 1
+          fi
