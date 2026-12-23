@@ -5,6 +5,7 @@
 ### Fixed
 
 - Pause-blocked state-changing entry points now reject calls while the platform is paused; unpausing remains available.
+- **#888** — All string `panic!("...")` calls in the course lookup path (and across the full contract) have been replaced with `panic_with_error!(&env, Error::...)`. Every failure now surfaces as a typed `Error(Contract, #N)` code instead of a generic `WasmVm` / `InvalidAction` host error. Tests updated from `expected = "..."` to `expected = "Error(Contract, #N)"`. `Error::CourseNotFound` (#7) covers all course-not-found paths; other failures reuse existing codes or use the closest matching variant.
 
 ### Storage layout change
 

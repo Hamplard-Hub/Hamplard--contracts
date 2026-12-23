@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      
+      - name: Install Stellar CLI
+        run: |
+          cargo install --locked stellar-cli --features opt
+      
+      - name: Format check
+        run: cargo fmt --all -- --check
+        working-directory: contracts/hamplard
+      
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+        working-directory: contracts/hamplard
+      
+      - name: Run tests
+        run: cargo test
+        working-directory: contracts/hamplard
+      
+      - name: Build contract
+        run: stellar contract build
+        working-directory: contracts/hamplard
