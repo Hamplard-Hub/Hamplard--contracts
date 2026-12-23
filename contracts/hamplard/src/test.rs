@@ -14932,6 +14932,99 @@ fn test_bulk_revoke_skips_already_revoked_certificates() {
             Some(String::from_str(&env, "BULK_COURSE_REVOCATION"))
         );
     }
+
+    assert!(has_event(&env, &contract_id, "course_certificates_revoked"));
+    let (event_admin, event_course_id, event_count, event_ledger): (Address, String, u32, u32) =
+        last_event_val(&env, &contract_id, "course_certificates_revoked")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_admin, admin);
+    assert_eq!(event_course_id, course_id);
+    assert_eq!(event_count, 2);
+    assert_eq!(event_ledger, env.ledger().sequence());
+}
+
+#[test]
+fn test_bulk_revoke_clamps_limit_above_max_page_size() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-BULK-MAX-PAGE",
+        100_000_000,
+    );
+
+    let course_id = String::from_str(&env, "COURSE-BULK-MAX-PAGE");
+    let certificate_count = HamplardContract::MAX_PAGE_SIZE + 1;
+    for index in 0..certificate_count {
+        let student = Address::generate(&env);
+        let certificate_id = std::format!("CERT-BULK-MAX-PAGE-{}", index);
+        enroll_and_certify(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &student,
+            "COURSE-BULK-MAX-PAGE",
+            &certificate_id,
+        );
+    }
+
+    assert_eq!(
+        client.bulk_revoke_course_certificates(
+            &admin,
+            &course_id,
+            &0u32,
+            &(HamplardContract::MAX_PAGE_SIZE + 1),
+        ),
+        (
+            HamplardContract::MAX_PAGE_SIZE,
+            HamplardContract::MAX_PAGE_SIZE
+        )
+    );
+
+    let certificate_ids = client.get_course_certificates(&course_id);
+    assert_eq!(certificate_ids.len(), certificate_count);
+    assert!(
+        client
+            .get_certificate(&admin, &certificate_ids.get(0).unwrap())
+            .revoked
+    );
+    assert!(
+        client
+            .get_certificate(
+                &admin,
+                &certificate_ids
+                    .get(HamplardContract::MAX_PAGE_SIZE - 1)
+                    .unwrap(),
+            )
+            .revoked
+    );
+    assert!(
+        !client
+            .get_certificate(
+                &admin,
+                &certificate_ids
+                    .get(HamplardContract::MAX_PAGE_SIZE)
+                    .unwrap()
+            )
+            .revoked
+    );
+
+    assert!(has_event(&env, &contract_id, "course_certificates_revoked"));
+    let (event_admin, event_course_id, event_count, event_ledger): (Address, String, u32, u32) =
+        last_event_val(&env, &contract_id, "course_certificates_revoked")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(event_admin, admin);
+    assert_eq!(event_course_id, course_id);
+    assert_eq!(event_count, HamplardContract::MAX_PAGE_SIZE);
+    assert_eq!(event_ledger, env.ledger().sequence());
 }
 
 #[test]
@@ -15086,7 +15179,6 @@ fn test_bulk_revoke_unknown_course_rejected() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #44)")]
 fn test_bulk_revoke_course_without_certificates_rejected() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -15101,12 +15193,24 @@ fn test_bulk_revoke_course_without_certificates_rejected() {
         100_000_000,
     );
 
-    client.bulk_revoke_course_certificates(
+    let result = client.try_bulk_revoke_course_certificates(
         &admin,
         &String::from_str(&env, "COURSE-BULK-EMPTY"),
         &0u32,
         &50u32,
     );
+    let Err(Ok(error)) = result else {
+        panic!("expected a contract error for a course without certificates");
+    };
+    assert_eq!(
+        soroban_sdk::InvokeError::from(error),
+        soroban_sdk::InvokeError::Contract(Error::CertificateError as u32)
+    );
+    assert!(!has_event(
+        &env,
+        &contract_id,
+        "course_certificates_revoked"
+    ));
 }
 
 #[test]
