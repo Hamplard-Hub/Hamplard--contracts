@@ -6731,6 +6731,13 @@ impl HamplardContract {
     }
 
     /// Get the minimum review delay (in ledger sequences)
+    /// Return the minimum review delay (in ledger sequences) required before a
+    /// review can be submitted.
+    ///
+    /// - **Arguments:** none
+    /// - **Auth:** Anyone (read-only query; no authorization required)
+    /// - **Errors:** None (returns `0` if unset)
+    /// - **Events:** None
     pub fn get_min_review_delay(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -6772,6 +6779,13 @@ impl HamplardContract {
     }
 
     /// Get the default minimum enrollment duration (in ledger sequences)
+    /// Return the default minimum enrollment duration (in ledger sequences)
+    /// required between `enroll()` and `mark_completed()` for newly registered courses.
+    ///
+    /// - **Arguments:** none
+    /// - **Auth:** Anyone (read-only query; no authorization required)
+    /// - **Errors:** None (returns `0` if unset)
+    /// - **Events:** None
     pub fn get_min_completion_ledgers(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -6805,6 +6819,13 @@ impl HamplardContract {
     }
 
     /// Get the refund window (in ledger sequences)
+    /// Return the configured refund window (in ledger sequences) during which
+    /// students may request a refund after enrollment.
+    ///
+    /// - **Arguments:** none
+    /// - **Auth:** Anyone (read-only query; no authorization required)
+    /// - **Errors:** None (returns `DEFAULT_REFUND_WINDOW_LEDGERS` if unset)
+    /// - **Events:** None
     pub fn get_refund_window(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -6875,6 +6896,13 @@ impl HamplardContract {
     }
 
     /// Get the revocation challenge period (in ledger sequences)
+    /// Return the challenge period (in ledger sequences) during which a
+    /// certificate revocation may be contested.
+    ///
+    /// - **Arguments:** none
+    /// - **Auth:** Anyone (read-only query; no authorization required)
+    /// - **Errors:** None (returns `DEFAULT_REVOCATION_CHALLENGE_PERIOD` if unset)
+    /// - **Events:** None
     pub fn get_revocation_challenge_period(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -7305,6 +7333,13 @@ impl HamplardContract {
     }
 
     /// Get the contract-held refund reserve available for `token`.
+    /// Return the total token amount currently reserved for pending refunds
+    /// for `token`.
+    ///
+    /// - **Arguments:** `token` — address of the payment token
+    /// - **Auth:** Anyone (read-only query; no authorization required)
+    /// - **Errors:** None (returns `0` if unset)
+    /// - **Events:** None
     pub fn get_refund_reserve(env: Env, token: Address) -> i128 {
         env.storage()
             .persistent()
@@ -7396,6 +7431,12 @@ impl HamplardContract {
     }
 
     /// Get a refund request record by student and course ID
+    /// Return the refund request record for `(student, course_id)`, if any.
+    ///
+    /// - **Arguments:** `student` — student address; `course_id` — course identifier
+    /// - **Auth:** Anyone (read-only query; no authorization required)
+    /// - **Errors:** None (returns `None` if no request exists)
+    /// - **Events:** None
     pub fn get_refund_request(
         env: Env,
         student: Address,
@@ -7407,6 +7448,11 @@ impl HamplardContract {
     }
 
     /// Get the number of courses an instructor has registered.
+    ///
+    /// - **Arguments:** `instructor` — instructor address
+    /// - **Auth:** Anyone (read-only query; no authorization required)
+    /// - **Errors:** None (returns `0` if none registered)
+    /// - **Events:** None
     pub fn get_instructor_course_count(env: Env, instructor: Address) -> u32 {
         Self::read_instructor_course_count(&env, &instructor)
     }
@@ -7659,6 +7705,13 @@ impl HamplardContract {
     }
 
     /// Get the currently configured upgrade time-lock, in ledger sequences.
+    /// Return the timelock delay (in ledger sequences) required before a
+    /// scheduled contract upgrade can be executed.
+    ///
+    /// - **Arguments:** none
+    /// - **Auth:** Anyone (read-only query; no authorization required)
+    /// - **Errors:** None (returns `DEFAULT_UPGRADE_TIMELOCK_LEDGERS` if unset)
+    /// - **Events:** None
     pub fn get_upgrade_timelock(env: Env) -> u32 {
         env.storage()
             .instance()
