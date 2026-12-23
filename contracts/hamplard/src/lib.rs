@@ -171,6 +171,11 @@ pub enum Error {
     InvalidModerationReason = 76,
     TokenNotApproved = 77,
     TreasuryUpdatePending = 78,
+    /// withdraw_tokens() was asked for more than the surplus balance — the
+    /// contract-held token balance minus tracked liabilities. The blocking
+    /// components (un-withdrawn instructor earnings, arbitration fees held,
+    /// refund reserve) are returned by get_liability_breakdown(token) (#919).
+    InsufficientWithdrawalSurplus = 79,
 }
 
 impl From<Error> for soroban_sdk::Error {
@@ -178,16 +183,7 @@ impl From<Error> for soroban_sdk::Error {
         soroban_sdk::Error::from_contract_error(e as u32)
     }
 }
-mod types;
-mod storage;
 mod events;
-mod errors;
-mod fees;
-mod enrollment;
-mod certificate;
-mod admin;
-
-pub use types::*;
 // Embed version and source metadata into the deployed Wasm so operators can
 // identify which build is live after an upgrade.
 soroban_sdk::contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
@@ -228,6 +224,20 @@ pub struct ArbitrationFeeConfig {
     /// Minimum fee required to escalate a dispute to arbitration,
     /// denominated in the settlement token's stroops.
     pub fee_per_case: i128,
+}
+
+/// Per-token breakdown of the liabilities that block `withdraw_tokens` (#919).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiabilityBreakdown {
+    /// Un-withdrawn instructor earnings owed for this token.
+    pub instructor_earnings: i128,
+    /// Arbitration fees held for open dispute cases in this token.
+    pub arbitration_fees_held: i128,
+    /// Refund reserve backing the platform-fee share of refunds in this token.
+    pub refund_reserve: i128,
+    /// Sum of the three components above.
+    pub total: i128,
 }
 
 /// Composite storage key for an arbitration case (caller + course_id).
@@ -1330,7 +1340,7 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "moderator_set"), admin.clone()),
-            moderator,
+            (admin, moderator, env.ledger().sequence()),
         );
     }
 
@@ -1349,8 +1359,8 @@ impl HamplardContract {
         {
             env.storage().instance().remove(&DataKey::Moderator);
             env.events().publish(
-                (Symbol::new(&env, "moderator_revoked"), admin),
-                moderator,
+                (Symbol::new(&env, "moderator_revoked"), admin.clone()),
+                (admin, moderator, env.ledger().sequence()),
             );
         }
     }
@@ -4407,15 +4417,20 @@ impl HamplardContract {
             .unwrap_or(0)
     }
 
-    /// Internal helper: returns instructor earnings, open arbitration fees
-    /// and refund-reserve balances owed for a token.
-    pub(crate) fn get_total_liabilities_internal(env: &Env, token: &Address) -> i128 {
-        let earnings: i128 = env
+    /// Internal helper: per-component liability breakdown for a token (#919).
+    ///
+    /// Every component that can block an emergency `withdraw_tokens` sweep is
+    /// reported separately so callers can see which liability holds funds.
+    pub(crate) fn liability_breakdown_internal(
+        env: &Env,
+        token: &Address,
+    ) -> LiabilityBreakdown {
+        let instructor_earnings: i128 = env
             .storage()
             .instance()
             .get(&DataKey2::TotalInstructorEarnings(token.clone()))
             .unwrap_or(0);
-        let arb_fees: i128 = env
+        let arbitration_fees_held: i128 = env
             .storage()
             .persistent()
             .get(&DataKey2::ArbitrationFeesHeld(token.clone()))
@@ -4425,16 +4440,40 @@ impl HamplardContract {
             .persistent()
             .get(&DataKey2::RefundReserve(token.clone()))
             .unwrap_or(0);
-        earnings
-            .checked_add(arb_fees)
-            .and_then(|total| total.checked_add(refund_reserve))
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow))
+        let total = instructor_earnings
+            .checked_add(arbitration_fees_held)
+            .and_then(|sum| sum.checked_add(refund_reserve))
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        LiabilityBreakdown {
+            instructor_earnings,
+            arbitration_fees_held,
+            refund_reserve,
+            total,
+        }
+    }
+
+    /// Internal helper: returns instructor earnings, open arbitration fees
+    /// and refund-reserve balances owed for a token.
+    pub(crate) fn get_total_liabilities_internal(env: &Env, token: &Address) -> i128 {
+        Self::liability_breakdown_internal(env, token).total
     }
 
     /// Get total tracked liabilities for instructor earnings, open arbitration
     /// fees and the refund reserve for a token.
     pub fn get_total_liabilities(env: Env, token: Address) -> i128 {
         Self::get_total_liabilities_internal(&env, &token)
+    }
+
+    /// Get the per-component liability breakdown for a token (#919).
+    ///
+    /// `withdraw_tokens` fails with `Error::InsufficientWithdrawalSurplus`
+    /// whenever the requested amount exceeds the surplus (balance minus
+    /// liabilities). This getter names each blocking component — instructor
+    /// earnings, arbitration fees held and the refund reserve — plus their
+    /// total, so admins no longer have to guess which liability blocked the
+    /// sweep.
+    pub fn get_liability_breakdown(env: Env, token: Address) -> LiabilityBreakdown {
+        Self::liability_breakdown_internal(&env, &token)
     }
 
     /// Alias for get_total_liabilities: returns total owed balance for a token
@@ -4450,11 +4489,16 @@ impl HamplardContract {
             .unwrap_or(0)
     }
 
-    /// Get total arbitration fees held for a token
+    /// Get total arbitration fees held for a token.
+    ///
+    /// Reads the same `ArbitrationFeesHeld` counter that the liability
+    /// breakdown uses, so this getter and `get_liability_breakdown` can never
+    /// disagree. The older `TotalArbitrationFees` instance counter is kept
+    /// written for storage-layout compatibility but is no longer read.
     pub fn get_total_arbitration_fees(env: Env, token: Address) -> i128 {
         env.storage()
-            .instance()
-            .get(&DataKey2::TotalArbitrationFees(token))
+            .persistent()
+            .get(&DataKey2::ArbitrationFeesHeld(token))
             .unwrap_or(0)
     }
 
@@ -4612,7 +4656,7 @@ impl HamplardContract {
     /// fails because the active enrollment no longer exists.
     ///
     /// If students are on the course waitlist, the next eligible student is
-    /// dequeued and notified via a `waitlist_ready` event so they can
+    /// dequeued and notified via a `waitlist_promoted` event so they can
     /// self-enroll (matching the waitlist notification model used by refunds).
     ///
     /// Refunds are explicitly out of scope: this function only releases the
@@ -5410,6 +5454,12 @@ impl HamplardContract {
     ///
     /// Rejects `amount <= 0` with a clear message before attempting the
     /// token transfer, consistent with `withdraw_earnings()`. (#236)
+    ///
+    /// Rejects amounts above the surplus (balance minus tracked liabilities)
+    /// with the dedicated `Error::InsufficientWithdrawalSurplus` code so
+    /// clients can distinguish a liability-blocked sweep from a malformed
+    /// amount. `get_liability_breakdown(token)` reports which components
+    /// hold the funds back. (#919)
     pub fn withdraw_tokens(
         env: Env,
         admin1: Address,
@@ -5440,7 +5490,9 @@ impl HamplardContract {
 
         let available_surplus = contract_balance.saturating_sub(total_liabilities);
         if amount > available_surplus {
-            soroban_sdk::panic_with_error!(&env, Error::InvalidWithdrawal);
+            // #919 — dedicated code: the amount itself is valid, but tracked
+            // liabilities (see get_liability_breakdown) reserve these funds.
+            soroban_sdk::panic_with_error!(&env, Error::InsufficientWithdrawalSurplus);
         }
 
         token_client.transfer(&env.current_contract_address(), &destination, &amount);
@@ -5658,7 +5710,7 @@ impl HamplardContract {
         if let Some(moderator) = previous_moderator {
             env.events().publish(
                 (Symbol::new(&env, "moderator_revoked"), new_admin.clone()),
-                moderator,
+                (new_admin, moderator, env.ledger().sequence()),
             );
         }
     }
@@ -5850,12 +5902,13 @@ impl HamplardContract {
 
         let ledger_sequence = env.ledger().sequence();
         env.events().publish(
-            (Symbol::new(&env, "FeeUpdated"), admin.clone()),
-            (current_fee, new_fee_pct, admin.clone(), ledger_sequence),
-        );
-        env.events().publish(
             (Symbol::new(&env, "default_fee_updated"), admin.clone()),
-            (current_fee, new_fee_pct, admin, ledger_sequence),
+            (
+                admin,
+                ledger_sequence,
+                current_fee,
+                new_fee_pct,
+            ),
         );
     }
 
@@ -9084,7 +9137,7 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "fee_config_removed"), admin.clone()),
-            token,
+            (admin, token, env.ledger().sequence()),
         );
     }
 
@@ -9172,7 +9225,7 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "risk_config_toggled"), admin.clone()),
-            enabled,
+            (admin, enabled, env.ledger().sequence()),
         );
     }
 
@@ -9488,8 +9541,13 @@ impl HamplardContract {
         if let Some(breakdown) = breakdown {
             // Publish RiskFeeApplied event when a risk surcharge was applied.
             if breakdown.risk_surcharge_bps > 0 {
-                env.events()
-                    .publish((Symbol::new(env, "risk_fee_applied"),), breakdown);
+                env.events().publish(
+                    (
+                        Symbol::new(env, "risk_fee_applied"),
+                        token.clone(),
+                    ),
+                    breakdown,
+                );
             }
         }
 
@@ -9755,7 +9813,7 @@ impl HamplardContract {
     /// Student joins the waitlist for a course that has reached capacity.
     /// When a spot opens up (via refund or enrollment expiry), the first
     /// eligible waitlisted student is dequeued and notified via a
-    /// `waitlist_ready` event so they can self-enroll.
+    /// `waitlist_promoted` event so they can self-enroll.
     ///
     /// # Arguments
     /// - `student`   — student's address (must sign)
@@ -9891,7 +9949,7 @@ impl HamplardContract {
     }
 
     /// Internal helper to notify the first eligible waitlisted student
-    /// (`waitlist_ready` event) when capacity opens via a refund or enrollment
+    /// (`waitlist_promoted` event) when capacity opens via a refund or enrollment
     /// expiry so they can self-enroll.
     fn promote_from_waitlist(env: &Env, course_id: &String) {
         let waitlist_key = DataKey::CourseWaitlist(course_id.clone());
@@ -9942,7 +10000,7 @@ impl HamplardContract {
                 // and Paused courses (which archive_course requires).
                 if let Some(next_student) = promoted {
                     env.events().publish(
-                        (Symbol::new(env, "waitlist_ready"), course_id.clone()),
+                        (Symbol::new(env, "waitlist_promoted"), course_id.clone()),
                         (next_student, course_id.clone()),
                     );
                 }

@@ -7386,7 +7386,7 @@ fn test_events_emitted_for_admin_operations() {
     // update_default_fee
     let ledger_before_fee = env.ledger().sequence();
     client.update_default_fee(&admin, &25u32);
-    let (old_fee, new_fee, event_admin, event_ledger): (u32, u32, Address, u32) =
+    let (event_admin, event_ledger, old_fee, new_fee): (Address, u32, u32, u32) =
         last_event_val(&env, &contract_id, "default_fee_updated")
             .try_into_val(&env)
             .unwrap();
@@ -8985,7 +8985,7 @@ fn test_expire_enrollment_promotes_next_waitlisted_student() {
     client.expire_enrollment(&enrolled, &course_id);
 
     let (ready_student, ready_course_id): (Address, String) =
-        last_event_val(&env, &contract_id, "waitlist_ready")
+        last_event_val(&env, &contract_id, "waitlist_promoted")
             .try_into_val(&env)
             .unwrap();
     assert_eq!(ready_student, first);
@@ -9029,7 +9029,7 @@ fn test_expire_enrollment_skips_blocked_waitlisted_student_and_clears_when_empty
     client.expire_enrollment(&enrolled, &course_id);
 
     let (ready_student, ready_course_id): (Address, String) =
-        last_event_val(&env, &contract_id, "waitlist_ready")
+        last_event_val(&env, &contract_id, "waitlist_promoted")
             .try_into_val(&env)
             .unwrap();
     assert_eq!(ready_student, eligible);
@@ -9068,13 +9068,13 @@ fn test_expire_enrollment_all_blocked_waitlist_clears_without_promotion() {
     client.expire_enrollment(&enrolled, &course_id);
 
     assert!(client.get_waitlist(&course_id).is_none());
-    let has_waitlist_ready = env.events().all().iter().any(|(_, topics, _)| {
+    let has_waitlist_promoted = env.events().all().iter().any(|(_, topics, _)| {
         topics
             .get(0)
             .and_then(|t| Symbol::try_from_val(&env, &t).ok())
-            == Some(Symbol::new(&env, "waitlist_ready"))
+            == Some(Symbol::new(&env, "waitlist_promoted"))
     });
-    assert!(!has_waitlist_ready);
+    assert!(!has_waitlist_promoted);
 }
 
 #[test]
@@ -16846,6 +16846,11 @@ fn test_withdraw_tokens_preserves_arbitration_fees() {
     let held = client.get_arbitration_fees_held(&token_id);
     assert_eq!(held, fee_per_case);
 
+    // #919 — breakdown exposes the arbitration component holding funds back.
+    let breakdown = client.get_liability_breakdown(&token_id);
+    assert_eq!(breakdown.arbitration_fees_held, held);
+    assert_eq!(breakdown.total, client.get_total_liabilities(&token_id));
+
     let destination = Address::generate(&env);
     let over_sweep = client.try_withdraw_tokens(
         &admin,
@@ -16885,6 +16890,12 @@ fn test_withdraw_tokens_preserves_refund_reserve() {
 
     assert_eq!(client.get_total_liabilities(&token_id), reserve);
     assert_eq!(client.get_surplus_balance(&token_id), surplus);
+
+    // #919 — breakdown exposes the refund-reserve component blocking sweeps.
+    let breakdown = client.get_liability_breakdown(&token_id);
+    assert_eq!(breakdown.refund_reserve, reserve);
+    assert_eq!(breakdown.arbitration_fees_held, 0);
+    assert_eq!(breakdown.total, client.get_total_liabilities(&token_id));
 
     let destination = Address::generate(&env);
     assert!(client
@@ -17579,7 +17590,7 @@ fn test_risk_defaults_and_overflow_match_fee_deduction() {
 // =============================================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #40)")]
+#[should_panic(expected = "Error(Contract, #79)")]
 fn test_withdraw_tokens_cannot_drain_unwithdrawn_instructor_earnings() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -17611,6 +17622,13 @@ fn test_withdraw_tokens_cannot_drain_unwithdrawn_instructor_earnings() {
     assert_eq!(client.get_owed_balance(&token_id), 800_000_000);
     assert_eq!(client.get_outstanding_earnings(&token_id), 800_000_000);
     assert_eq!(client.get_surplus_balance(&token_id), 0);
+
+    // #919 — the breakdown getter names the component blocking the sweep.
+    let breakdown = client.get_liability_breakdown(&token_id);
+    assert_eq!(breakdown.instructor_earnings, 800_000_000);
+    assert_eq!(breakdown.arbitration_fees_held, 0);
+    assert_eq!(breakdown.refund_reserve, 0);
+    assert_eq!(breakdown.total, client.get_total_liabilities(&token_id));
 
     let destination = Address::generate(&env);
     // Even withdrawing 1 stroop must fail because available surplus is 0
@@ -17765,7 +17783,7 @@ fn test_withdraw_earnings_decrements_liability_total_once() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #40)")]
+#[should_panic(expected = "Error(Contract, #79)")]
 fn test_withdraw_tokens_cannot_drain_arbitration_fee_liabilities() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -17788,6 +17806,16 @@ fn test_withdraw_tokens_cannot_drain_arbitration_fee_liabilities() {
     // Total liabilities include both instructor earnings from enrollment and arbitration fee
     let arb_fee = client.get_total_arbitration_fees(&token_id);
     assert_eq!(arb_fee, fee_per_case);
+
+    // #919 — arbitration fees must be reported as their own component.
+    let breakdown = client.get_liability_breakdown(&token_id);
+    assert_eq!(breakdown.arbitration_fees_held, fee_per_case);
+    assert_eq!(
+        breakdown.instructor_earnings,
+        client.get_outstanding_earnings(&token_id)
+    );
+    assert_eq!(breakdown.refund_reserve, 0);
+    assert_eq!(breakdown.total, client.get_total_liabilities(&token_id));
 
     let surplus = client.get_surplus_balance(&token_id);
     assert_eq!(surplus, 0);
@@ -17833,47 +17861,202 @@ fn test_withdraw_tokens_accounting_lifecycle_with_refunds_and_arbitration() {
     assert_eq!(token::Client::new(&env, &token_id).balance(&contract_id), 0);
 }
 
+// =============================================================================
+// ISSUE #913 — event catalogue tests
+// =============================================================================
+
+/// Every topic emitted by the contract must appear in the catalogue table in
+/// `docs/event-conventions.md`, and the catalogue must not list a topic the
+/// code no longer emits (#913).
+#[test]
+fn test_event_catalogue_matches_code() {
+    let doc = include_str!("../../../docs/event-conventions.md");
+    let mut catalogue: Vec<&str> = Vec::new();
+    for line in doc.lines() {
+        let line = line.trim();
+        let rest = match line.strip_prefix("| `") {
+            Some(rest) => rest,
+            None => continue,
+        };
+        let (name, tail) = match rest.split_once('`') {
+            Some(parts) => parts,
+            None => continue,
+        };
+        // Only catalogue rows: "| `event_name` | ... |"
+        if !tail.trim_start().starts_with('|') {
+            continue;
+        }
+        let valid = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if valid {
+            catalogue.push(name);
+        }
+    }
+
+    assert!(
+        !catalogue.is_empty(),
+        "catalogue extraction found no rows — check docs/event-conventions.md"
+    );
+
+    let mut doc_names = catalogue.clone();
+    doc_names.sort_unstable();
+    doc_names.dedup();
+    assert_eq!(
+        doc_names.len(),
+        catalogue.len(),
+        "catalogue table lists a duplicated topic"
+    );
+
+    let mut code_names: Vec<&str> = crate::events::EVENT_TOPIC_NAMES.to_vec();
+    code_names.sort_unstable();
+    assert_eq!(
+        doc_names, code_names,
+        "docs/event-conventions.md catalogue and crate::events::EVENT_TOPIC_NAMES differ"
+    );
+}
+
+// =============================================================================
+// ISSUE #919 — typed surplus error and liability breakdown tests
+// =============================================================================
+
+/// A sweep blocked only by the refund reserve fails with the dedicated
+/// `Error::InsufficientWithdrawalSurplus` code, and the breakdown getter
+/// reports the reserve as the blocking component (#919).
+#[test]
+#[should_panic(expected = "Error(Contract, #79)")]
+fn test_withdraw_tokens_blocked_by_refund_reserve_reports_breakdown() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let reserve = 10_000_000i128;
+    fund_refund_reserve_for_test(&env, &client, &token_id, reserve);
+
+    let breakdown = client.get_liability_breakdown(&token_id);
+    assert_eq!(breakdown.refund_reserve, reserve);
+    assert_eq!(breakdown.instructor_earnings, 0);
+    assert_eq!(breakdown.arbitration_fees_held, 0);
+    assert_eq!(breakdown.total, reserve);
+    assert_eq!(client.get_total_liabilities(&token_id), reserve);
+
+    let destination = Address::generate(&env);
+    client.withdraw_tokens(&admin, &sec_admin, &token_id, &(reserve + 1), &destination);
+}
+
+/// All three blocking components are reported independently and add up to the
+/// total liability and the surplus computation (#919).
+#[test]
+fn test_get_liability_breakdown_reports_each_component() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    // Component 1: un-withdrawn instructor earnings (80% of the price).
+    let share = enroll_one(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-BREAKDOWN-EARN",
+    );
+
+    // Component 2: arbitration fee held for an open dispute.
+    let fee_per_case = 4_000_000i128;
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-BREAKDOWN-ARB",
+        fee_per_case,
+    );
+    client.escalate_to_arbitration(
+        &student,
+        &String::from_str(&env, "COURSE-BREAKDOWN-ARB"),
+    );
+
+    // Component 3: admin-funded refund reserve, plus an unrelated surplus.
+    let reserve = 7_000_000i128;
+    let surplus = 3_000_000i128;
+    fund_refund_reserve_for_test(&env, &client, &token_id, reserve);
+    token::StellarAssetClient::new(&env, &token_id).mint(&contract_id, &surplus);
+
+    let breakdown = client.get_liability_breakdown(&token_id);
+    // The arbitration helper enrolls its student first, so both courses'
+    // instructor shares (80% each) are credited as earnings liabilities.
+    assert_eq!(breakdown.instructor_earnings, share + 800_000_000);
+    assert_eq!(
+        breakdown.instructor_earnings,
+        client.get_outstanding_earnings(&token_id)
+    );
+    assert_eq!(breakdown.arbitration_fees_held, fee_per_case);
+    assert_eq!(breakdown.refund_reserve, reserve);
+    let total = breakdown.instructor_earnings + fee_per_case + reserve;
+    assert_eq!(breakdown.total, total);
+    assert_eq!(client.get_total_liabilities(&token_id), total);
+    assert_eq!(client.get_owed_balance(&token_id), total);
+
+    // Surplus is exactly the contract balance minus the reported total (#919).
+    let balance = token::Client::new(&env, &token_id).balance(&contract_id);
+    assert!(balance >= total + surplus);
+    assert_eq!(client.get_surplus_balance(&token_id), balance - total);
+
+    // Sweeping above the surplus still fails with the dedicated code (#919).
+    let destination = Address::generate(&env);
+    let over_sweep = client.get_surplus_balance(&token_id) + 1;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.withdraw_tokens(&admin, &sec_admin, &token_id, &over_sweep, &destination);
+    }));
+    assert!(res.is_err(), "surplus-blocking sweep must fail");
+}
+
 // ============================================================
 // ISSUE #303 — update_default_fee Soroban event auditability
 // ============================================================
 
+/// `update_default_fee` emits exactly one canonical `default_fee_updated`
+/// event carrying the actor, ledger and old/new fee — and no legacy duplicate
+/// topic (#913).
 #[test]
-fn test_update_default_fee_emits_event_with_old_and_new_fee_and_ledger() {
+fn test_update_default_fee_emits_fee_updated_event() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    // Initial platform fee is 20%
-    assert_eq!(client.get_platform_fee(&admin), 20u32);
-
     let ledger_before = env.ledger().sequence();
-    client.update_default_fee(&admin, &35u32);
+    client.update_default_fee(&admin, &15u32);
 
-    assert!(has_event(&env, &contract_id, "default_fee_updated"));
-    let (old_fee, new_fee, event_admin, event_ledger): (u32, u32, Address, u32) =
-        last_event_val(&env, &contract_id, "default_fee_updated")
-            .try_into_val(&env)
-            .unwrap();
+    let events = env.events().all();
+    let mut found_fee_updated = 0u32;
 
-    assert_eq!(old_fee, 20u32);
-    assert_eq!(new_fee, 35u32);
-    assert_eq!(event_admin, admin);
-    assert_eq!(event_ledger, ledger_before);
-    assert_eq!(client.get_platform_fee(&admin), 35u32);
+    for (contract, topics, data) in events.iter() {
+        if contract != contract_id {
+            continue;
+        }
+        let topic0 = topics.get(0).unwrap();
+        let sym: Symbol = topic0.try_into_val(&env).unwrap();
 
-    // Subsequent fee change from 35% to 10%
-    let ledger_second = env.ledger().sequence();
-    client.update_default_fee(&admin, &10u32);
+        if sym == Symbol::new(&env, "FeeUpdated") {
+            panic!("legacy FeeUpdated topic must no longer be emitted");
+        }
 
-    let (old_fee2, new_fee2, event_admin2, event_ledger2): (u32, u32, Address, u32) =
-        last_event_val(&env, &contract_id, "default_fee_updated")
-            .try_into_val(&env)
-            .unwrap();
+        if sym == Symbol::new(&env, "default_fee_updated") {
+            found_fee_updated += 1;
+            // Canonical payload: (admin, ledger_seq, old_fee, new_fee)
+            let (event_admin, event_ledger, old_fee, new_fee): (Address, u32, u32, u32) =
+                data.try_into_val(&env).unwrap();
+            assert_eq!(event_admin, admin);
+            assert_eq!(event_ledger, ledger_before);
+            assert_eq!(old_fee, 20u32);
+            assert_eq!(new_fee, 15u32);
+        }
+    }
 
-    assert_eq!(old_fee2, 35u32);
-    assert_eq!(new_fee2, 10u32);
-    assert_eq!(event_admin2, admin);
-    assert_eq!(event_ledger2, ledger_second);
-    assert_eq!(client.get_platform_fee(&admin), 10u32);
+    assert_eq!(
+        found_fee_updated, 1,
+        "exactly one default_fee_updated event must be emitted by update_default_fee"
+    );
 }
 
 // ============================================================
@@ -17900,42 +18083,6 @@ fn test_do_complete_payment_and_preview_payment_fee_are_read_only() {
     // Verify student token balance remains unchanged
     let balance = token::Client::new(&env, &token_id).balance(&student);
     assert_eq!(balance, initial_balance);
-}
-
-#[test]
-fn test_update_default_fee_emits_fee_updated_event() {
-    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    let ledger_before = env.ledger().sequence();
-    client.update_default_fee(&admin, &15u32);
-
-    let events = env.events().all();
-    let mut found_fee_updated = false;
-
-    for (contract, topics, data) in events.iter() {
-        if contract != contract_id {
-            continue;
-        }
-        let topic0 = topics.get(0).unwrap();
-        let sym: Symbol = topic0.try_into_val(&env).unwrap();
-
-        if sym == Symbol::new(&env, "FeeUpdated") {
-            found_fee_updated = true;
-            // Payload: (old_fee, new_fee, admin, ledger)
-            let (old_fee, new_fee, event_admin, event_ledger): (u32, u32, Address, u32) =
-                data.try_into_val(&env).unwrap();
-            assert_eq!(old_fee, 20u32);
-            assert_eq!(new_fee, 15u32);
-            assert_eq!(event_admin, admin);
-            assert_eq!(event_ledger, ledger_before);
-        }
-    }
-
-    assert!(
-        found_fee_updated,
-        "FeeUpdated event must be emitted by update_default_fee"
-    );
 }
 
 #[test]

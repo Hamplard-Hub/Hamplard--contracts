@@ -348,7 +348,7 @@ Initialises the contract atomically at deployment time. The admin must sign.
 | `accept_admin(new_admin, new_secondary_admin)` | Both new admins | Accept the proposed admin pair |
 | `update_treasury(admin1, admin2, new_treasury)` | Both admins | Schedule a treasury update; rejected while another is pending (`cancel_treasury_update` first) |
 | `set_admin_expiry(admin1, admin2, expires_at)` | Both admins | Set or clear the admin-role expiry ledger (17,280–1,000,000 ledgers ahead) |
-| `withdraw_tokens(admin1, admin2, token, amount, destination)` | Both admins | Emergency token sweep |
+| `withdraw_tokens(admin1, admin2, token, amount, destination)` | Both admins | Emergency token sweep of the surplus above tracked liabilities; rejects `amount <= 0` with `InvalidWithdrawal` and liability-blocked amounts with `InsufficientWithdrawalSurplus` (#919) |
 | `pause_platform(admin)` / `unpause_platform(admin)` | Admin | Halt or restore enrollments |
 | `update_default_fee`, `update_max_courses_limit`, `update_refund_window` | Admin | Global parameters |
 | `block_student` / `unblock_student`, `freeze_instructor` / `unfreeze_instructor` | Admin | Moderation controls |
@@ -373,6 +373,11 @@ Initialises the contract atomically at deployment time. The admin must sign.
 | `get_approved_tokens(admin)` | `Vec<Address>` — current approved-token list (permissionless; `admin` is retained for client compatibility and ignored) |
 | `get_all_instructors(admin)` | `Vec<Address>` — registered instructor list (permissionless; `admin` is retained for client compatibility and ignored) |
 | `get_instructor_earnings(instructor, token)` | `i128` — withdrawable balance |
+| `get_total_liabilities(token)` / `get_owed_balance(token)` | `i128` — total tracked liabilities for a token |
+| `get_liability_breakdown(token)` | `LiabilityBreakdown` — per-component liabilities: `instructor_earnings`, `arbitration_fees_held`, `refund_reserve`, `total` (#919) |
+| `get_outstanding_earnings(token)` | `i128` — un-withdrawn instructor earnings for a token |
+| `get_total_arbitration_fees(token)` / `get_arbitration_fees_held(token)` | `i128` — arbitration fees held for open cases in a token |
+| `get_surplus_balance(token)` | `i128` — contract token balance minus tracked liabilities |
 
 > The full, generated interface includes many more configuration and query
 > entrypoints. See the `#[contractimpl]` block in `lib.rs` for the exhaustive
@@ -501,22 +506,28 @@ Returns `true` only if the certificate exists, has not expired, and has no unres
 | Event name                    | Payload                                     | When                                      |
 | ----------------------------- | ------------------------------------------- | ----------------------------------------- |
 | `course_registered`           | `(course_id, instructor, price, token, fee_pct, ledger)` | Instructor registers a course |
-| `course_approved`             | `course_id`                                 | Admin approves a course                   |
-| `course_paused`               | `course_id`                                 | Course paused                             |
-| `course_unpaused`             | `course_id`                                 | Course unpaused                           |
-| `course_archived`             | `course_id`                                 | Course archived                           |
+| `course_approved`             | `(course_id, instructor, caller, ledger)`   | Admin approves a course                   |
+| `course_paused`               | `(course_id, actor, ledger)`                | Course paused (also emitted per active course when an instructor is frozen) |
+| `course_unpaused`             | `(course_id, actor, ledger)`                | Course unpaused                           |
+| `course_archived`             | `(course_id, admin1, admin2, refunds_issued, total_refunded)` | Course archived |
 | `student_enrolled` | `(student, course_id, amount_paid, platform_fee, instructor_amount, ledger, treasury, payouts)` | Student enrolls and pays (single canonical enrollment event) |
-| `course_completed`            | `(course_id, student)`                      | Completion marked by admin                |
+| `course_completed`            | `(course_id, student, admin, evidence_hash, completion_ledger)` | Completion marked by admin |
 | `certificate_issued`          | `(certificate_id, student, course_id, admin, issued_at_ledger, instructor, expires_at_ledger)` | Certificate issued |
-| `certificate_revoked`         | `certificate_id`                            | Certificate revoked                       |
+| `certificate_revoked`         | `(admin, certificate_id, student, course_id, reason, ledger, deadline)` | Certificate revoked |
 | `revocation_challenged`       | `(student, certificate_id, ledger)`          | Certificate holder disputes a revocation  |
 | `revocation_challenge_resolved` | `(admin, uphold_revocation, ledger)`        | Admin resolves a certificate dispute      |
 | `course_certificates_revoked` | `(admin, course_id, revoked_count, ledger)` | All certificates of a course bulk-revoked |
 | `admin_transferred`           | `(previous_admin, new_admin, previous_secondary_admin, new_secondary_admin, ledger)` | Admin pair rotated |
-| `moderator_revoked`           | `previous_moderator`                        | Admin revokes or rotates the moderator    |
+| `moderator_revoked`           | `(actor, moderator, ledger)`                | Admin revokes or rotates the moderator    |
 | `max_pending_limit_updated` | `(admin, old_max, new_max, ledger)` | Admin changes the pending-course limit |
 | `refund_processed`            | `(student, course_id, approved, admin, refund_amount, platform_amount, instructor_amount, ledger)` | Refund request approved or rejected by admin |
 | `token_removed_from_whitelist` | `(admin, token, ledger)` | Token removed; its fee overrides are cleared, and existing courses using it cannot be enrolled in until it is approved again |
+| `default_fee_updated` | `(admin, ledger, old_fee, new_fee)` | Admin changes the platform default fee; the legacy duplicate `FeeUpdated` topic is no longer emitted (#913) |
+| `moderator_set` | `(admin, moderator, ledger)` | Admin sets the moderator |
+| `fee_config_removed` | `(admin, token, ledger)` | Admin clears a per-token fee override |
+| `risk_config_toggled` | `(admin, enabled, ledger)` | Admin toggles risk-surcharge pricing |
+| `risk_fee_applied` | `RiskFeeApplied` struct; topics are `(topic, token)` | A risk surcharge was charged at enrollment |
+| `waitlist_promoted` | `(student, course_id)` | A waitlisted student is promoted to self-enroll (renamed from `waitlist_ready`, #913) |
 
 ### `student_enrolled` is the single enrollment event
 
@@ -532,7 +543,13 @@ two fields were appended. `platform_fee_transferred`,
 emitted during enrollment. Read the platform fee and `treasury` from
 `student_enrolled`, and per-recipient amounts from `payouts`. Decoders that
 expect a 6-field tuple must be updated to 8 fields.
-See `contracts/hamplard/src/lib.rs` for the complete event list, including waitlist, freeze, blocklist, approver, and configuration events.
+The complete catalogue — every emitted topic with its exact topics tuple and
+data tuple — lives in [`docs/event-conventions.md`](docs/event-conventions.md),
+along with the naming and payload conventions and the checks that keep the
+code and the catalogue in sync (`make check-events` in
+`contracts/hamplard` and the `test_event_catalogue_matches_code` test). The
+machine-readable topic list is
+`contracts/hamplard/src/events.rs::EVENT_TOPIC_NAMES`.
 
 The `token_removed_from_whitelist` event identifies the removed token. To find
 existing courses affected by removal, indexers and admins can page through
@@ -592,7 +609,7 @@ Clients should match on `N`; the numeric values are part of the public interface
 | 37 | `TransferAmountMismatch` | Token transfer delivered an unexpected amount |
 | 38 | `EnrollmentNotFound` | No enrollment exists for the student/course pair |
 | 39 | `EnrollmentStateError` | Completion or enrollment-state transition is invalid |
-| 40 | `InvalidWithdrawal` | Withdrawal amount, destination, or balance is invalid |
+| 40 | `InvalidWithdrawal` | Withdrawal amount or destination is invalid (e.g. `amount <= 0`) |
 | 41 | `InvalidCertificateInput` | Malformed certificate field |
 | 42 | `CertificateAlreadyIssued` | Certificate already exists or was already issued |
 | 43 | `MaxCertificatesReached` | Course certificate cap reached |
@@ -603,6 +620,35 @@ Clients should match on `N`; the numeric values are part of the public interface
 | 48 | `WaitlistError` | Waitlist operation is invalid |
 | 49 | `UpgradeError` | Upgrade proposal, timelock, or execution state is invalid |
 | 50 | `InconsistentState` | Internal invariant or reserved-balance check failed |
+| 51 | `InvalidMaxCoursesLimit` | Course-limit parameter is out of range |
+| 52 | `InvalidCapBelowActiveEnrollments` | New platform enrollment cap is below the live count |
+| 53 | `InvalidRefundWindow` | Refund-window parameter is out of range |
+| 54 | `InvalidTokenDecimals` | Approved token does not report 7 decimals |
+| 55 | `InvalidModeratorAddress` | Moderator address is invalid |
+| 56 | `TreasuryUpdateNotFound` | No pending treasury update to finalize or cancel |
+| 57 | `CoInstructorLimitExceeded` | Course would exceed the co-instructor limit |
+| 58 | `CoInstructorShareTooLarge` | A co-instructor share exceeds the allowance |
+| 59 | `CoInstructorSharesExceedTotal` | Co-instructor shares sum above the instructor portion |
+| 60 | `InvalidCoInstructorAddress` | Co-instructor address is invalid |
+| 61 | `DuplicateCoInstructor` | Co-instructor list contains duplicates |
+| 62 | `CoInstructorInvitationNotFound` | No pending co-instructor invitation to accept |
+| 63 | `InsufficientBalance` | Caller balance is insufficient for the transfer |
+| 64 | `EnrollmentExpiryError` | Enrollment-expiry value or state is invalid |
+| 65 | `InvalidRefundDeadline` | Refund processing deadline is invalid |
+| 66 | `RefundRequestAlreadyExists` | A refund request already exists for the enrollment |
+| 67 | `RefundWindowClosed` | The refund window is closed |
+| 68 | `RefundWindowExpired` | The refund window has expired |
+| 69 | `RefundRequestNotFound` | No refund request exists for the enrollment |
+| 70 | `RefundRequestNotPending` | Refund request is not in the pending state |
+| 71 | `RefundDeadlineNotElapsed` | Refund processing deadline has not elapsed |
+| 72 | `RefundAmountExceedsPaid` | Refund exceeds the recorded payment |
+| 73 | `InvalidRefundReserve` | Refund-reserve input is invalid |
+| 74 | `NoPlatformFeesToSweep` | Sweep of accumulated platform fees found nothing to sweep |
+| 75 | `InsufficientRefundReserve` | Refund reserve cannot cover the platform share |
+| 76 | `InvalidModerationReason` | Moderation reason is missing or too long |
+| 77 | `TokenNotApproved` | Token is not on the approved-token list |
+| 78 | `TreasuryUpdatePending` | Another treasury update is already pending |
+| 79 | `InsufficientWithdrawalSurplus` | `withdraw_tokens` amount exceeds the surplus above tracked liabilities; call `get_liability_breakdown(token)` to see the blocking components (#919) |
 
 ---
 
@@ -620,6 +666,7 @@ hamplard-contract/
         ├── Makefile                   ← Build / deploy shortcuts
         └── src/
             ├── lib.rs                 ← Full contract logic
+            ├── events.rs               ← Event topic catalogue list (#913)
             └── test.rs                ← unit and integration tests
 ```
 
@@ -766,7 +813,7 @@ stellar contract invoke \
 - **Scoped approvers**: Admins can delegate course moderation via `add_approver` / `remove_approver`. Approvers may approve and reject courses, but have no access to treasury, fee, or admin-transfer functions — and unlike the admin role, approver authority does not expire.
 - **Instructor freezes**: `freeze_instructor` blocks an instructor and automatically pauses all of their Active courses; `unfreeze_instructor` reverses it. Frozen instructors cannot operate while the platform keeps student funds safe.
 - **Student blocklist**: `block_student` bans an address from enrolling in any course or self-approving a refund; `unblock_student` lifts the ban.
-- **Emergency withdrawal accounting**: `withdraw_tokens` can sweep only token balance above tracked instructor earnings, open arbitration fees, and refund reserves.
+- **Emergency withdrawal accounting**: `withdraw_tokens` can sweep only token balance above tracked instructor earnings, open arbitration fees, and refund reserves. A blocked sweep returns `InsufficientWithdrawalSurplus` (79), and `get_liability_breakdown(token)` reports each blocking component separately (#919).
 - **No double enrollment**: The contract checks for an existing enrollment record before processing payment. A student cannot be charged twice for the same course.
 - **Price protection**: `enroll()`, `batch_enroll()` and `re_enroll()` require a `max_price` and revert if the course's current price exceeds it, so a price change between a student's quote and execution cannot charge them more than they approved.
 - **Atomic payment split**: Both the platform and instructor transfers happen in the same transaction. There is no intermediate escrow that could be exploited.

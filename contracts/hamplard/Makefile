@@ -5,7 +5,7 @@ CONTRACT_NAME = hamplard
 WASM_PATH     = target/wasm32v1-none/release/$(CONTRACT_NAME).wasm
 WASM_OPT      = target/wasm32v1-none/release/$(CONTRACT_NAME).optimized.wasm
 
-.PHONY: test build optimize deploy-testnet deploy-and-init-testnet clean fmt fmt-check check lint snapshots
+.PHONY: test build optimize deploy-testnet deploy-and-init-testnet clean fmt fmt-check check lint check-events snapshots
 
 test:
 	cargo test
@@ -39,6 +39,11 @@ fmt-check:
 
 check:
 	cargo check
+
+# Verify that the publish call sites, EVENT_TOPIC_NAMES and
+# docs/event-conventions.md list exactly the same event topics (#913).
+check-events:
+	python3 ./scripts/check_event_catalogue.py
 
 lint:
 	cargo clippy --all-targets -- -D warnings
