@@ -23760,3 +23760,296 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
         assert_eq!(failures, 0);
     });
 }
+
+// ============================================================
+// CERTIFICATE TEMPLATE TESTS (#986)
+// ============================================================
+
+#[test]
+fn test_certificate_template_versions_are_immutable() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TEMPLATE-VERSIONS",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-TEMPLATE-VERSIONS");
+
+    assert_eq!(client.get_certificate_template_version(&course_id), 0);
+    assert!(client.get_certificate_template(&course_id, &1u32).is_none());
+
+    let hash_v1 = BytesN::from_array(&env, &[1u8; 32]);
+    let title_v1 = String::from_str(&env, "Certificate of Completion v1");
+    let issuer_v1 = String::from_str(&env, "Hamplard Academy");
+    let t1 = client.register_certificate_template(
+        &instructor,
+        &course_id,
+        &title_v1,
+        &issuer_v1,
+        &hash_v1,
+    );
+    assert_eq!(t1.version, 1);
+    assert_eq!(t1.course_id, course_id);
+    assert_eq!(t1.title, title_v1);
+    assert_eq!(t1.issuer_name, issuer_v1);
+    assert_eq!(t1.template_hash, hash_v1);
+    assert_eq!(t1.updated_by, instructor);
+    assert_eq!(client.get_certificate_template_version(&course_id), 1);
+
+    let hash_v2 = BytesN::from_array(&env, &[2u8; 32]);
+    let title_v2 = String::from_str(&env, "Certificate of Completion v2");
+    let issuer_v2 = String::from_str(&env, "Hamplard Institute");
+    let t2 = client.register_certificate_template(
+        &instructor,
+        &course_id,
+        &title_v2,
+        &issuer_v2,
+        &hash_v2,
+    );
+    assert_eq!(t2.version, 2);
+    assert_eq!(client.get_certificate_template_version(&course_id), 2);
+
+    // v1 is unchanged even after v2 is registered.
+    let stored_v1 = client.get_certificate_template(&course_id, &1u32).unwrap();
+    assert_eq!(stored_v1, t1);
+    assert_eq!(stored_v1.title, title_v1);
+    assert_eq!(stored_v1.issuer_name, issuer_v1);
+    assert_eq!(stored_v1.template_hash, hash_v1);
+    let stored_v2 = client.get_certificate_template(&course_id, &2u32).unwrap();
+    assert_eq!(stored_v2, t2);
+}
+
+#[test]
+fn test_issued_certificate_references_template_and_survives_template_change() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TEMPLATE-ISSUE",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-TEMPLATE-ISSUE");
+
+    let title_v1 = String::from_str(&env, "Tailoring Certificate v1");
+    let issuer_v1 = String::from_str(&env, "Hamplard Academy");
+    let hash_v1 = BytesN::from_array(&env, &[3u8; 32]);
+    let t1 = client.register_certificate_template(
+        &instructor,
+        &course_id,
+        &title_v1,
+        &issuer_v1,
+        &hash_v1,
+    );
+
+    let student1 = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student1, &100_000_000_000);
+    client.enroll(&student1, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student1,
+        &course_id,
+        &Some(evidence_hash(&env, "template-proof-1")),
+    );
+
+    let cert_id1 = String::from_str(&env, "CERT-TEMPLATE-001");
+    client.issue_certificate_with_template(
+        &admin,
+        &student1,
+        &course_id,
+        &cert_id1,
+        &t1.version,
+        &get_enrollment_ref(&env, &client, &student1, "COURSE-TEMPLATE-ISSUE"),
+        &None,
+        &None,
+    );
+    let cert1_before = client.get_certificate(&student1, &cert_id1);
+    assert_eq!(cert1_before.template_version, Some(1));
+    assert_eq!(cert1_before.course_title, title_v1);
+
+    // Register a new template version; the issued certificate must not change.
+    let title_v2 = String::from_str(&env, "Tailoring Certificate v2");
+    let issuer_v2 = String::from_str(&env, "Hamplard Institute");
+    let hash_v2 = BytesN::from_array(&env, &[4u8; 32]);
+    let t2 = client.register_certificate_template(
+        &instructor,
+        &course_id,
+        &title_v2,
+        &issuer_v2,
+        &hash_v2,
+    );
+    assert_eq!(t2.version, 2);
+
+    let cert1_after = client.get_certificate(&student1, &cert_id1);
+    assert_eq!(cert1_after.template_version, Some(1));
+    assert_eq!(cert1_after.course_title, title_v1);
+    let referenced_v1 = client
+        .get_certificate_template(&course_id, &cert1_after.template_version.unwrap())
+        .unwrap();
+    assert_eq!(referenced_v1.title, title_v1);
+    assert_eq!(referenced_v1.issuer_name, issuer_v1);
+    assert_eq!(referenced_v1.template_hash, hash_v1);
+
+    // New issuances can opt into the new version.
+    let student2 = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student2, &100_000_000_000);
+    client.enroll(&student2, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student2,
+        &course_id,
+        &Some(evidence_hash(&env, "template-proof-2")),
+    );
+    let cert_id2 = String::from_str(&env, "CERT-TEMPLATE-002");
+    client.issue_certificate_with_template(
+        &admin,
+        &student2,
+        &course_id,
+        &cert_id2,
+        &t2.version,
+        &get_enrollment_ref(&env, &client, &student2, "COURSE-TEMPLATE-ISSUE"),
+        &None,
+        &None,
+    );
+    let cert2 = client.get_certificate(&student2, &cert_id2);
+    assert_eq!(cert2.template_version, Some(2));
+    assert_eq!(cert2.course_title, title_v2);
+}
+
+#[test]
+fn test_free_form_certificate_has_no_template_version() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TEMPLATE-LEGACY",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-TEMPLATE-LEGACY");
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "legacy-proof")),
+    );
+
+    let cert_id = String::from_str(&env, "CERT-TEMPLATE-LEGACY");
+    client.issue_certificate(
+        &admin,
+        &student,
+        &course_id,
+        &cert_id,
+        &String::from_str(&env, "Legacy Title"),
+        &get_enrollment_ref(&env, &client, &student, "COURSE-TEMPLATE-LEGACY"),
+        &None,
+        &None,
+    );
+    let cert = client.get_certificate(&student, &cert_id);
+    assert_eq!(cert.template_version, None);
+    assert_eq!(cert.course_title, String::from_str(&env, "Legacy Title"));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn test_register_certificate_template_unauthorized() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TEMPLATE-UNAUTH",
+        500_000_000,
+    );
+    let outsider = Address::generate(&env);
+    client.register_certificate_template(
+        &outsider,
+        &String::from_str(&env, "COURSE-TEMPLATE-UNAUTH"),
+        &String::from_str(&env, "Title"),
+        &String::from_str(&env, "Issuer"),
+        &BytesN::from_array(&env, &[5u8; 32]),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #41)")]
+fn test_register_certificate_template_rejects_zero_hash() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TEMPLATE-ZERO-HASH",
+        500_000_000,
+    );
+    client.register_certificate_template(
+        &instructor,
+        &String::from_str(&env, "COURSE-TEMPLATE-ZERO-HASH"),
+        &String::from_str(&env, "Title"),
+        &String::from_str(&env, "Issuer"),
+        &BytesN::from_array(&env, &[0u8; 32]),
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #44)")]
+fn test_issue_certificate_with_missing_template_version_rejected() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TEMPLATE-MISSING",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-TEMPLATE-MISSING");
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "missing-template-proof")),
+    );
+
+    client.issue_certificate_with_template(
+        &admin,
+        &student,
+        &course_id,
+        &String::from_str(&env, "CERT-TEMPLATE-MISSING"),
+        &99u32,
+        &get_enrollment_ref(&env, &client, &student, "COURSE-TEMPLATE-MISSING"),
+        &None,
+        &None,
+    );
+}
