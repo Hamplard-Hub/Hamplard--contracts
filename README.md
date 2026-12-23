@@ -277,6 +277,17 @@ Freezing an instructor automatically pauses their Active courses. Unfreezing res
 
 ## Contract Functions
 
+See the [complete contract API reference](docs/api.md) for every public declaration, signature, and documented authorization and errors. This section is a quick overview.
+
+The reference is generated from the contract source. Run these commands from the repository root (Python 3.9+; no Rust build required):
+
+```bash
+python3 scripts/generate-api-docs.py         # regenerate docs/api.md
+python3 scripts/generate-api-docs.py --check # check the committed reference
+```
+
+When you add or change a public entry point, update its Rustdoc and regenerate the reference in the same PR.
+
 ### `__constructor`
 
 ```rust
@@ -285,7 +296,7 @@ __constructor(admin, secondary_admin, treasury, default_fee_pct,
               revocation_challenge_period)
 ```
 
-Initialises the contract atomically at deployment time. The admin must sign.
+The only initialization path: initializes the contract atomically at deployment time. The admin and secondary admin must sign. There is no post-deployment `init` entrypoint.
 
 ### Course management
 
@@ -298,6 +309,7 @@ Initialises the contract atomically at deployment time. The admin must sign.
 | `update_course(caller, course_id, new_price, new_max_capacity, new_capacity_mode)` | Lead instructor or Admin | Update price/capacity/mode and increment the course version. Emits `course_updated` with `(course_id, new_version, caller, old_price, new_price, old_max_capacity, new_max_capacity)`. |
 | `set_co_instructors(caller, course_id, addresses, shares_bps)` | Lead instructor or Admin | Configure co-instructors before the first enrollment |
 | `set_enrollment_start_ledger` / `set_enrollment_expiry` / `set_course_expiry` | Lead instructor or Admin | Configure enrollment windows |
+| `set_course_min_completion_ledgers(caller, course_id, min_completion_ledgers)` | Lead instructor or Admin | Set per-course minimum completion duration (`0..=MAX_MIN_COMPLETION_LEDGERS`) or `None` to reset to platform default |
 | `set_prerequisite_courses` / `set_max_certificates` / `update_content_hash` | Lead instructor or Admin | Configure prerequisites, certificate cap, and content commitment |
 | `archive_course(admin1, admin2, course_id, students_to_refund)` | Both admins | Permanently archive; optionally refund students |
 
@@ -677,6 +689,24 @@ and a final `test result: ok.` summary (300+ tests).
 
 ---
 
+## Dependency Checks
+
+`deny.toml` at the repo root configures [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny),
+which checks dependencies for security advisories, yanked crates, disallowed
+licenses, duplicate versions and unknown sources. CI runs the same target on
+every pull request, on pushes to `main`, and weekly.
+
+```bash
+# +stable because building cargo-deny needs a newer Rust than this repo pins
+cargo +stable install --locked cargo-deny@0.22.3
+make -C contracts/hamplard deny
+```
+
+If it reports something, update the crate with `cargo update -p <crate>`. Only
+when no compatible fix exists, add an entry with a `reason` to `deny.toml`.
+
+---
+
 ## Building
 
 The Makefile lives in `contracts/hamplard`:
@@ -728,7 +758,48 @@ stellar contract deploy \
 ### Register and approve a test course
 
 ```bash
-# Register
+# Register a course.
+#
+# --instructor    Lead instructor's Stellar address. Must sign the transaction
+#                 (pass --source for the same keypair). The instructor must not
+#                 be frozen and must have room under both the total-course limit
+#                 (MaxCoursesPerInstructor, default 50) and the pending-course
+#                 limit (MaxPendingCoursesPerInstructor).
+#
+# --course_id     Unique, case-sensitive identifier. 1–256 bytes of printable
+#                 ASCII (0x20–0x7E), excluding backtick and tilde. The ID must
+#                 not be in use, and must not have been archived within the last
+#                 ~30 days (172 800 ledgers).
+#
+# --price         Enrollment price in token stroops (7-decimal units). Pass 0
+#                 for a free course. Any non-zero value must be in the range
+#                 100 000 – 1 000 000 000 000 stroops (0.01 – 100 000 USDC).
+#                 500 000 000 = 50 USDC.
+#
+# --token         Approved Stellar Asset Contract address for payments. The
+#                 token must appear on the contract's whitelist and must have
+#                 been admitted with 7-decimal precision.
+#
+# --platform_fee_pct  Whole-percent fee override (0–100). Pass 0 to follow the
+#                 live per-token FeeConfig (or the global DefaultFee). A
+#                 non-zero value must be ≥ the current live rate for the token
+#                 (rounded up from basis points) and acts as a floor at
+#                 enrollment.
+#
+# --max_capacity  Maximum number of lifetime enrollments, or null for
+#                 unlimited. Must be ≥ 1 when provided; 0 is rejected.
+#
+# --content_hash  32-byte (64 hex chars) SHA-256 hash of the off-chain course
+#                 content. Must not be all-zero bytes. Update with
+#                 update_content_hash after any material content change.
+#
+# --categories    JSON array of classification tags. At most 10 tags, each
+#                 up to 64 bytes. An empty array [] is valid.
+#
+# On success the contract emits:
+#   event topics: ("course_registered", "COURSE-TAILORING-001")
+#   event data:   (course_id, instructor, price, token, fee_pct, ledger)
+
 stellar contract invoke \
   --id <CONTRACT_ID> \
   --source instructor-account \
@@ -743,7 +814,7 @@ stellar contract invoke \
   --content_hash <32_BYTE_HEX> \
   --categories '["tailoring"]'
 
-# Approve
+# Approve the course (moves it from Pending → Active).
 stellar contract invoke \
   --id <CONTRACT_ID> \
   --source my-account \
