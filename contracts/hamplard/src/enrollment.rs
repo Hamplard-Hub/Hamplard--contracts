@@ -1243,6 +1243,9 @@ impl HamplardContract {
                     return EnrollmentStatus::Expired;
                 }
             }
+            if Self::refresh_installment_overdue(&env, &student, &course_id) {
+                return EnrollmentStatus::Suspended;
+            }
             return EnrollmentStatus::Active;
         }
 

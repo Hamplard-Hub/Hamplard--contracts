@@ -28068,3 +28068,221 @@ fn test_issue959_enrollment_transfer_respects_policy() {
     }));
     assert!(blocked.is_err());
 }
+
+#[test]
+fn feature_bundle_enrollment_smoke() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "BUNDLE-COURSE-A",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "BUNDLE-COURSE-B",
+        200_000_000,
+    );
+    let course_a = String::from_str(&env, "BUNDLE-COURSE-A");
+    let course_b = String::from_str(&env, "BUNDLE-COURSE-B");
+    let bundle_id = String::from_str(&env, "BUNDLE-1");
+    let course_ids = Vec::from_array(&env, [course_a.clone(), course_b.clone()]);
+    assert!(client.create_bundle(
+        &instructor,
+        &bundle_id,
+        &course_ids,
+        &300_000_000,
+        &token_id,
+    ));
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    assert!(client.enroll_bundle(&student, &bundle_id, &300_000_000));
+    assert!(client.is_enrolled(&student, &course_a));
+    assert!(client.is_enrolled(&student, &course_b));
+    let enrollment_a = client.get_enrollment(&student, &student, &course_a).unwrap();
+    let enrollment_b = client.get_enrollment(&student, &student, &course_b).unwrap();
+    assert_eq!(enrollment_a.amount_paid, 100_000_000);
+    assert_eq!(enrollment_b.amount_paid, 200_000_000);
+    assert!(client.get_instructor_earnings(&instructor, &token_id) > 0);
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&student),
+        700_000_000
+    );
+}
+
+#[test]
+fn feature_gift_enrollment_smoke() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "GIFT-COURSE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "GIFT-COURSE");
+    let payer = Address::generate(&env);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&payer, &500_000_000);
+    assert!(client.enroll_for(&payer, &student, &course_id, &100_000_000));
+    assert!(client.is_enrolled(&student, &course_id));
+    assert_eq!(client.get_enrollment_payer(&student, &course_id), payer);
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&payer),
+        400_000_000
+    );
+    assert_eq!(token::Client::new(&env, &token_id).balance(&student), 0);
+}
+
+#[test]
+fn feature_installment_smoke() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "INSTALLMENT-COURSE",
+        300_000_000,
+    );
+    let course_id = String::from_str(&env, "INSTALLMENT-COURSE");
+    client.enable_installments(&instructor, &course_id, &3u32, &10u32, &5u32);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    assert!(client.enroll(&student, &course_id, &300_000_000));
+    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(enrollment.amount_paid, 100_000_000);
+    let state = client.get_installment_state(&student, &course_id).unwrap();
+    assert_eq!(state.installments_paid, 1);
+    assert!(!state.overdue);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 16;
+    });
+    assert!(client.is_installment_overdue(&student, &course_id));
+    assert!(client.pay_installment(&student, &course_id));
+    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(enrollment.amount_paid, 200_000_000);
+    assert!(!client.is_installment_overdue(&student, &course_id));
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 11;
+    });
+    assert!(client.pay_installment(&student, &course_id));
+    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(enrollment.amount_paid, 300_000_000);
+    let state = client.get_installment_state(&student, &course_id).unwrap();
+    assert_eq!(state.installments_paid, 3);
+}
+
+#[test]
+fn feature_scholarship_pool_smoke() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "SCHOLARSHIP-COURSE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "SCHOLARSHIP-COURSE");
+    let sponsor = Address::generate(&env);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&sponsor, &500_000_000);
+    let pool_id = client.create_scholarship_pool(
+        &sponsor,
+        &course_id,
+        &token_id,
+        &300_000_000,
+        &3u32,
+    );
+    assert_eq!(client.get_scholarship_pool_balance(&pool_id), 300_000_000);
+    assert!(client.claim_scholarship(&student, &pool_id));
+    assert!(client.is_enrolled(&student, &course_id));
+    let pool = client.get_scholarship_pool(&pool_id);
+    assert_eq!(pool.balance, 200_000_000);
+    assert_eq!(pool.seats_remaining, 2);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 80_000_000);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 1_001;
+    });
+    let withdrawn = client.withdraw_unused_pool_funds(&sponsor, &pool_id);
+    assert_eq!(withdrawn, 200_000_000);
+    assert_eq!(client.get_scholarship_pool_balance(&pool_id), 0);
+}
+
+#[test]
+fn feature_gift_refund_goes_to_payer() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "GIFT-REFUND-COURSE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "GIFT-REFUND-COURSE");
+    let payer = Address::generate(&env);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&payer, &500_000_000);
+    assert!(client.enroll_for(&payer, &student, &course_id, &100_000_000));
+    fund_refund_reserve_for_test(&env, &client, &token_id, 20_000_000);
+    client.request_refund(&student, &course_id);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&payer), 500_000_000);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&student), 0);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 0);
+}
+
+#[test]
+fn feature_installment_partial_refund_smoke() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "INSTALLMENT-REFUND-COURSE",
+        300_000_000,
+    );
+    let course_id = String::from_str(&env, "INSTALLMENT-REFUND-COURSE");
+    client.enable_installments(&instructor, &course_id, &3u32, &10u32, &5u32);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+    assert!(client.enroll(&student, &course_id, &300_000_000));
+    fund_refund_reserve_for_test(&env, &client, &token_id, 20_000_000);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 80_000_000);
+
+    client.request_refund(&student, &course_id);
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+    assert_eq!(
+        token::Client::new(&env, &token_id).balance(&student),
+        1_000_000_000
+    );
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 0);
+    assert!(client.get_installment_state(&student, &course_id).is_none());
+}
