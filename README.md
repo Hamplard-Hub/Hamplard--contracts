@@ -802,3 +802,17 @@ stellar contract invoke \
 MIT
 
 > **Note:** The events table above is the source of truth for off-chain indexers. When adding or changing an event in `contracts/hamplard/src/lib.rs`, update this table in the same PR.
+
+### Batch certificate issuance
+
+`batch_issue_certificates(admin, course_id, course_title, requests)` issues certificates for one course in a single atomic invocation. Each `CertificateRequest` supplies `student`, unique `certificate_id`, `enrollment_reference`, optional `expires_at_ledger`, and optional `instructor_attestation`. The returned IDs follow request order. As with `issue_certificate`, the issuer must be an authorized, unexpired admin; being the instructor alone does not grant issuance authority. Attestations have the same opaque, unverified semantics as single issuance.
+
+Batches must contain 1 through `MAX_BATCH_SIZE` (50) requests. Duplicate students or certificate IDs return `InvalidCertificateInput`. Each request runs the existing issuance rules, including completion, blocked/refunded students, archived courses, certificate uniqueness, revoked-certificate replacement, and the live-certificate cap. A failure in any item rolls back **all** batch storage changes and issuance events. A successful batch emits the existing `certificate_issued` event for every item and updates the existing course/student indexes and counters.
+
+Run the resource benchmark after the contract builds:
+
+```sh
+cargo test -p hamplard benchmark_batch_issue_certificates -- --ignored --nocapture
+```
+
+The benchmark measures CPU instructions and memory for batches of 1, 10, and 50 completed students, excluding fixture setup. It uses an unlimited measurement budget and does not claim that every maximum-size batch fits production transaction limits. Simulate the actual batch and split it into smaller transactions when necessary. No benchmark numbers are available for this change because the current upstream source has unrelated unclosed delimiters; resolve those build errors before running the benchmark and regression tests.

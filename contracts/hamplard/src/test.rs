@@ -23760,3 +23760,215 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
         assert_eq!(failures, 0);
     });
 }
+fn certificate_batch_fixture(
+    env: &Env,
+    client: &HamplardContractClient,
+    admin: &Address,
+    course: &String,
+    count: u32,
+) -> Vec<CertificateRequest> {
+    let mut requests = Vec::new(env);
+    for i in 0..count {
+        let student = Address::generate(env);
+        client.enroll(&student, course, &i128::MAX);
+        client.mark_completed(
+            admin,
+            &student,
+            course,
+            &Some(BytesN::from_array(env, &[9; 32])),
+        );
+        requests.push_back(CertificateRequest {
+            student: student.clone(),
+            certificate_id: String::from_str(env, &format!("batch-certificate-{i}")),
+            enrollment_reference: client
+                .get_enrollment(&student, course)
+                .unwrap()
+                .enrollment_ref,
+            expires_at_ledger: Some(env.ledger().sequence() + 1000),
+            instructor_attestation: Some(BytesN::from_array(env, &[7; 64])),
+        });
+    }
+    requests
+}
+
+#[test]
+fn batch_certificates_preserve_order_records_and_events() {
+    let (env, contract, token, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract);
+    register_and_approve_course(&env, &client, &token, &admin, &instructor, "batch-certs", 0);
+    let course = String::from_str(&env, "batch-certs");
+    let requests = certificate_batch_fixture(&env, &client, &admin, &course, 2);
+    client.set_max_certificates(&admin, &course, &Some(2));
+    let ids = client.batch_issue_certificates(
+        &admin,
+        &course,
+        &String::from_str(&env, "Course"),
+        &requests,
+    );
+    assert_eq!(ids.len(), 2);
+    for i in 0..2 {
+        let request = requests.get(i).unwrap();
+        assert_eq!(ids.get(i).unwrap(), request.certificate_id);
+        let cert = client.get_certificate(&request.student, &request.certificate_id);
+        assert_eq!(cert.student, request.student);
+        assert_eq!(cert.course_id, course);
+        assert_eq!(cert.enrollment_reference, request.enrollment_reference);
+        assert_eq!(cert.expires_at_ledger, request.expires_at_ledger);
+        assert_eq!(cert.instructor_attestation, request.instructor_attestation);
+        assert!(
+            client
+                .get_enrollment(&request.student, &course)
+                .unwrap()
+                .certificate_issued
+        );
+    }
+    assert_eq!(client.get_course(&course).unwrap().certificates_issued, 2);
+    let mut events = 0;
+    for (source, topics, _) in env.events().all().iter() {
+        if source == contract
+            && topics.get(0) == Some(Symbol::new(&env, "certificate_issued").into_val(&env))
+        {
+            events += 1;
+        }
+    }
+    assert_eq!(events, 2);
+}
+
+#[test]
+fn batch_certificates_cap_failure_rolls_back_earlier_items() {
+    let (env, contract, token, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract);
+    register_and_approve_course(&env, &client, &token, &admin, &instructor, "batch-cap", 0);
+    let course = String::from_str(&env, "batch-cap");
+    let requests = certificate_batch_fixture(&env, &client, &admin, &course, 2);
+    client.set_max_certificates(&admin, &course, &Some(1));
+    assert_eq!(
+        client.try_batch_issue_certificates(
+            &admin,
+            &course,
+            &String::from_str(&env, "Course"),
+            &requests
+        ),
+        Err(Ok(Error::MaxCertificatesReached))
+    );
+    assert_eq!(client.get_course(&course).unwrap().certificates_issued, 0);
+    for request in requests.iter() {
+        assert!(
+            !client
+                .get_enrollment(&request.student, &course)
+                .unwrap()
+                .certificate_issued
+        );
+        env.as_contract(&contract, || {
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey::Certificate(request.certificate_id.clone())));
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey2::StudentCertificates(request.student.clone())));
+        });
+    }
+}
+
+#[test]
+fn batch_certificates_invalid_later_item_is_atomic() {
+    let (env, contract, token, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token,
+        &admin,
+        &instructor,
+        "batch-invalid",
+        0,
+    );
+    let course = String::from_str(&env, "batch-invalid");
+    let mut requests = certificate_batch_fixture(&env, &client, &admin, &course, 2);
+    let mut invalid = requests.get(1).unwrap();
+    invalid.expires_at_ledger = Some(env.ledger().sequence());
+    requests.set(1, invalid);
+    assert_eq!(
+        client.try_batch_issue_certificates(
+            &admin,
+            &course,
+            &String::from_str(&env, "Course"),
+            &requests
+        ),
+        Err(Ok(Error::InvalidCertificateInput))
+    );
+    assert_eq!(client.get_course(&course).unwrap().certificates_issued, 0);
+    assert!(
+        !client
+            .get_enrollment(&requests.get(0).unwrap().student, &course)
+            .unwrap()
+            .certificate_issued
+    );
+}
+
+#[test]
+fn batch_certificates_reject_empty_oversized_duplicates_and_nonadmin() {
+    let (env, contract, token, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract);
+    register_and_approve_course(&env, &client, &token, &admin, &instructor, "batch-input", 0);
+    let course = String::from_str(&env, "batch-input");
+    let title = String::from_str(&env, "Course");
+    let mut requests = certificate_batch_fixture(&env, &client, &admin, &course, 2);
+    assert_eq!(
+        client.try_batch_issue_certificates(&instructor, &course, &title, &requests),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        client.try_batch_issue_certificates(&admin, &course, &title, &Vec::new(&env)),
+        Err(Ok(Error::EmptyBatch))
+    );
+    let mut duplicate = requests.get(1).unwrap();
+    duplicate.student = requests.get(0).unwrap().student;
+    requests.set(1, duplicate);
+    assert_eq!(
+        client.try_batch_issue_certificates(&admin, &course, &title, &requests),
+        Err(Ok(Error::InvalidCertificateInput))
+    );
+    let mut duplicate = requests.get(1).unwrap();
+    duplicate.student = Address::generate(&env);
+    duplicate.certificate_id = requests.get(0).unwrap().certificate_id;
+    requests.set(1, duplicate);
+    assert_eq!(
+        client.try_batch_issue_certificates(&admin, &course, &title, &requests),
+        Err(Ok(Error::InvalidCertificateInput))
+    );
+    while requests.len() <= HamplardContract::MAX_BATCH_SIZE {
+        requests.push_back(requests.get(0).unwrap());
+    }
+    assert_eq!(
+        client.try_batch_issue_certificates(&admin, &course, &title, &requests),
+        Err(Ok(Error::BatchTooLarge))
+    );
+    assert_eq!(client.get_course(&course).unwrap().certificates_issued, 0);
+}
+
+#[test]
+#[ignore = "benchmark; run with --ignored --nocapture"]
+fn benchmark_batch_issue_certificates() {
+    for count in [1u32, 10, HamplardContract::MAX_BATCH_SIZE] {
+        let (env, contract, token, admin, _, _, instructor) = setup();
+        env.cost_estimate().budget().reset_unlimited();
+        let client = HamplardContractClient::new(&env, &contract);
+        register_and_approve_course(&env, &client, &token, &admin, &instructor, "bench-certs", 0);
+        let course = String::from_str(&env, "bench-certs");
+        let requests = certificate_batch_fixture(&env, &client, &admin, &course, count);
+        // Exclude fixture setup from the measured invocation. Unlimited budget
+        // measures cost; it does not assert that 50 fits network resource limits.
+        env.cost_estimate().budget().reset_unlimited();
+        let issued = client.batch_issue_certificates(
+            &admin,
+            &course,
+            &String::from_str(&env, "Benchmark"),
+            &requests,
+        );
+        print_budget(&env, &format!("batch_issue_certificates_{count}"));
+        assert_eq!(issued.len(), count);
+    }
+}

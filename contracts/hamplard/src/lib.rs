@@ -590,6 +590,17 @@ pub struct CourseTerms {
     pub capacity_mode: CapacityMode,
 }
 
+/// Per-student data for atomic certificate issuance to one course cohort.
+#[contracttype]
+#[derive(Clone)]
+pub struct CertificateRequest {
+    pub student: Address,
+    pub certificate_id: String,
+    pub enrollment_reference: String,
+    pub expires_at_ledger: Option<u32>,
+    pub instructor_attestation: Option<BytesN<64>>,
+}
+
 /// An on-chain certificate of completion
 /// Acts as a lightweight NFT — a verifiable proof of skill attainment.
 #[contracttype]
@@ -4689,6 +4700,56 @@ impl HamplardContract {
         );
 
         Self::promote_from_waitlist(&env, &course_id);
+    }
+
+    /// Issue up to MAX_BATCH_SIZE certificates atomically for one course.
+    /// The same admin authorization and per-item rules as issue_certificate apply.
+    /// Any invalid item rolls back every certificate, index, counter and event.
+    /// Duplicate students or IDs are rejected as InvalidCertificateInput.
+    /// Returns certificate IDs in request order; emits the existing per-item events.
+    pub fn batch_issue_certificates(
+        env: Env,
+        admin: Address,
+        course_id: String,
+        course_title: String,
+        requests: Vec<CertificateRequest>,
+    ) -> Vec<String> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "batch_issue_certificates");
+        if requests.is_empty() {
+            soroban_sdk::panic_with_error!(&env, Error::EmptyBatch);
+        }
+        if requests.len() > Self::MAX_BATCH_SIZE {
+            soroban_sdk::panic_with_error!(&env, Error::BatchTooLarge);
+        }
+        let mut students = Map::<Address, bool>::new(&env);
+        let mut identifiers = Map::<String, bool>::new(&env);
+        for request in requests.iter() {
+            if students.contains_key(request.student.clone())
+                || identifiers.contains_key(request.certificate_id.clone())
+            {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
+            }
+            students.set(request.student, true);
+            identifiers.set(request.certificate_id, true);
+        }
+        let mut issued = Vec::new(&env);
+        for request in requests.iter() {
+            // Reuse the single-item path, including its live certificate cap,
+            // revocation/reissue semantics, indexes and event payload.
+            issued.push_back(Self::issue_certificate(
+                env.clone(),
+                admin.clone(),
+                request.student,
+                course_id.clone(),
+                request.certificate_id,
+                course_title.clone(),
+                request.enrollment_reference,
+                request.expires_at_ledger,
+                request.instructor_attestation,
+            ));
+        }
+        issued
     }
 
     /// Issue an on-chain certificate to a student who has completed a course.
