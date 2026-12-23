@@ -137,6 +137,7 @@ pub enum Error {
     ArbitrationError = 47,
     WaitlistError = 48,
     UpgradeError = 49,
+    /// Persisted contract state is corrupted or uses an unsupported storage layout.
     InconsistentState = 50,
     InvalidMaxCoursesLimit = 51,
     /// set_platform_enrollment_cap() received a cap below the current
