@@ -3142,6 +3142,10 @@ impl HamplardContract {
         if threshold <= 0 {
             soroban_sdk::panic_with_error!(env, Error::InvalidFeeConfig);
         }
+        let old_threshold: Option<i128> = env
+            .storage()
+            .instance()
+            .get(&DataKey2::HighValueCourseThreshold);
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -3151,7 +3155,13 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "high_value_threshold_set"), admin.clone()),
-            (admin, threshold, env.ledger().sequence()),
+            (admin.clone(), threshold, env.ledger().sequence()),
+        );
+        let ledger_seq = env.ledger().sequence();
+        let key = Symbol::new(&env, "high_value_course_threshold");
+        env.events().publish(
+            (Symbol::new(&env, "config_updated"), key.clone()),
+            (key, admin, ledger_seq, old_threshold, threshold),
         );
     }
 
@@ -5714,6 +5724,28 @@ impl HamplardContract {
         true
     }
 
+    /// Like `enroll_internal`, but skips the `validate_enrollment()` guard.
+    ///
+    /// This is used by `batch_enroll()` after it has already validated every
+    /// course in the batch up front, avoiding the duplicate validation cost
+    /// that previously doubled the read/CPU work per course.
+    ///
+    /// # Safety
+    ///
+    /// Callers must ensure `validate_enrollment()` was already called for
+    /// this `(student, course_id)` pair in the same transaction. Direct
+    /// external callers must use `enroll_internal()` instead.
+    fn enroll_internal_validated(
+        env: &Env,
+        student: &Address,
+        course_id: &String,
+        max_price: i128,
+    ) -> i128 {
+        let mut course = Self::get_course_internal(env, course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        // #361 — See enroll_internal().
+        Self::assert_price_within_limit(env, course.price, max_price);
     /// Return the installment state for a student's enrollment.
     pub fn get_installment_state(
         env: Env,
@@ -11613,6 +11645,23 @@ impl HamplardContract {
             );
         }
         env.events().publish(
+            (
+                Symbol::new(&env, "max_pending_limit_updated"),
+                admin.clone(),
+            ),
+            (admin.clone(), old_max, new_max, env.ledger().sequence()),
+        );
+        let ledger_seq = env.ledger().sequence();
+        let key = Symbol::new(&env, "max_pending_limit");
+        env.events().publish(
+            (Symbol::new(&env, "config_updated"), key.clone()),
+            (
+                key,
+                admin,
+                ledger_seq,
+                i128::from(old_max),
+                i128::from(new_max),
+            ),
             (Symbol::new(&env, "platform_fees_swept"), token.clone()),
             (treasury, token, treasury_amount, env.ledger().sequence()),
         );
@@ -12220,6 +12269,20 @@ impl HamplardContract {
         enrollment.checkpoints_completed += 1;
         Self::persist(&env, &key, &enrollment);
         env.events().publish(
+            (Symbol::new(&env, "min_review_delay_updated"), admin.clone()),
+            (admin.clone(), old_delay, delay),
+        );
+        let ledger_seq = env.ledger().sequence();
+        let key = Symbol::new(&env, "min_review_delay");
+        env.events().publish(
+            (Symbol::new(&env, "config_updated"), key.clone()),
+            (
+                key,
+                admin,
+                ledger_seq,
+                i128::from(old_delay),
+                i128::from(delay),
+            ),
             (Symbol::new(&env, "checkpoint_recorded"), course_id),
             (student, checkpoint_index, enrollment.checkpoints_completed),
         );
@@ -12263,6 +12326,29 @@ impl HamplardContract {
             }
         }
 
+        env.storage()
+            .instance()
+            .set(&DataKey2::DefaultMinCompletionLedgers, &ledgers);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "min_completion_ledgers_updated"),
+                admin.clone(),
+            ),
+            (admin.clone(), old_ledgers, ledgers),
+        );
+        let ledger_seq = env.ledger().sequence();
+        let key = Symbol::new(&env, "min_completion_ledgers");
+        env.events().publish(
+            (Symbol::new(&env, "config_updated"), key.clone()),
+            (
+                key,
+                admin,
+                ledger_seq,
+                i128::from(old_ledgers),
+                i128::from(ledgers),
+            ),
+        );
         let history: Vec<Enrollment> = env
             .storage()
             .persistent()
@@ -12366,6 +12452,37 @@ impl HamplardContract {
                 );
             }
         }
+        let old_ledgers: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::RefundProcessingDeadline)
+            .unwrap_or(Self::DEFAULT_REFUND_PROCESSING_DEADLINE);
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+        env.storage()
+            .instance()
+            .set(&DataKey::RefundProcessingDeadline, &ledgers);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "refund_processing_deadline_set"),
+                admin.clone(),
+            ),
+            (admin.clone(), ledgers),
+        );
+        let ledger_seq = env.ledger().sequence();
+        let key = Symbol::new(&env, "refund_processing_deadline");
+        env.events().publish(
+            (Symbol::new(&env, "config_updated"), key.clone()),
+            (
+                key,
+                admin,
+                ledger_seq,
+                i128::from(old_ledgers),
+                i128::from(ledgers),
+            ),
+        );
         page
     }
 

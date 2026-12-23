@@ -7165,6 +7165,64 @@ fn last_event_val(env: &Env, contract_id: &Address, name: &str) -> Val {
 }
 
 #[test]
+fn test_config_updated_event_emitted_for_admin_setters() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    client.set_high_value_course_threshold(&admin, &5_000_000_000i128);
+    let (key, event_admin, _ledger, old, new): (Symbol, Address, u32, Option<i128>, i128) =
+        last_event_val(&env, &contract_id, "config_updated")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(key, Symbol::new(&env, "high_value_course_threshold"));
+    assert_eq!(event_admin, admin);
+    assert_eq!(old, None);
+    assert_eq!(new, 5_000_000_000);
+
+    let old_pending_limit = client.get_max_pending_limit();
+    client.update_max_pending_limit(&admin, &7u32);
+    let (key, event_admin, _ledger, old, new): (Symbol, Address, u32, i128, i128) =
+        last_event_val(&env, &contract_id, "config_updated")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(key, Symbol::new(&env, "max_pending_limit"));
+    assert_eq!(event_admin, admin);
+    assert_eq!(old, i128::from(old_pending_limit));
+    assert_eq!(new, 7);
+
+    client.update_min_review_delay(&admin, &10u32);
+    let (key, event_admin, _ledger, old, new): (Symbol, Address, u32, i128, i128) =
+        last_event_val(&env, &contract_id, "config_updated")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(key, Symbol::new(&env, "min_review_delay"));
+    assert_eq!(event_admin, admin);
+    assert_eq!(old, 0);
+    assert_eq!(new, 10);
+
+    client.update_min_completion_ledgers(&admin, &20u32);
+    let (key, event_admin, _ledger, old, new): (Symbol, Address, u32, i128, i128) =
+        last_event_val(&env, &contract_id, "config_updated")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(key, Symbol::new(&env, "min_completion_ledgers"));
+    assert_eq!(event_admin, admin);
+    assert_eq!(old, 0);
+    assert_eq!(new, 20);
+
+    let old_deadline = client.get_refund_processing_deadline();
+    client.set_refund_processing_deadline(&admin, &100u32);
+    let (key, event_admin, _ledger, old, new): (Symbol, Address, u32, i128, i128) =
+        last_event_val(&env, &contract_id, "config_updated")
+            .try_into_val(&env)
+            .unwrap();
+    assert_eq!(key, Symbol::new(&env, "refund_processing_deadline"));
+    assert_eq!(event_admin, admin);
+    assert_eq!(old, i128::from(old_deadline));
+    assert_eq!(new, 100);
+}
+
+#[test]
 fn test_events_emitted_for_admin_operations() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
