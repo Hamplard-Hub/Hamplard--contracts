@@ -387,6 +387,27 @@ impl HamplardContract {
                 total_enrollments: course.total_enrollments,
                 active_enrollments: course.active_enrollments,
                 total_earned: course.total_earned,
+                total_completions: 0,
+                total_refunds: course.refund_count,
+                gross_revenue: course
+                    .total_earned
+                    .checked_add(course.total_refunded)
+                    .unwrap_or(course.total_earned),
+                total_refunded: course.total_refunded,
+                net_revenue: course.total_earned,
+                revenue_by_token: {
+                    let mut revenue = Vec::new(env);
+                    revenue.push_back(CourseRevenue {
+                        token: course.token.clone(),
+                        gross: course
+                            .total_earned
+                            .checked_add(course.total_refunded)
+                            .unwrap_or(course.total_earned),
+                        refunded: course.total_refunded,
+                        net: course.total_earned,
+                    });
+                    revenue
+                },
             })
     }
 
