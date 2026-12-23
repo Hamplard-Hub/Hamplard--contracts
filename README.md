@@ -386,8 +386,14 @@ The only initialization path: initializes the contract atomically at deployment 
 | `extend_certificate_ttl(certificate_id)` | `()` — permissionlessly extends a certificate's persistent storage TTL |
 | `get_platform_fee()` | `u32` — current default fee percentage (permissionless) |
 | `get_approved_tokens()` | `Vec<Address>` — current approved-token list (permissionless) |
-| `get_all_instructors()` | `Vec<Address>` — registered instructor list (permissionless) |
+| `get_all_instructors(offset, limit)` | `Vec<Address>` — page of registered instructors (permissionless; `limit` is clamped to 50) |
 | `get_instructor_earnings(instructor, token)` | `i128` — withdrawable balance |
+
+The first instructor-registry query or registration after upgrading migrates
+the legacy `InstructorRegistry` vector into indexed persistent entries and
+removes the legacy key. Later registrations update only the new instructor's
+index, membership, and count entries. Read the registry in pages by advancing
+`offset`; each page is capped at 50 instructors.
 
 > The full, generated interface includes many more configuration and query
 > entrypoints. See the `#[contractimpl]` block in `lib.rs` for the exhaustive
