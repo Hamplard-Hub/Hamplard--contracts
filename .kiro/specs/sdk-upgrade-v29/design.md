@@ -262,7 +262,7 @@ The three patched CVEs (`GHSA-96xm-fv9w-pf3f`, `GHSA-4chv-4c6w-w254`, `CVE-2026-
 **Validates: Requirements 2.2**
 
 ### Property 4: Interface compatibility
-Every public function callable before the upgrade (`init`, `register_course`, `enroll`, `approve_course`, etc.) remains callable with the same argument and return types after the upgrade.
+Every public function callable before the upgrade (`register_course`, `enroll`, `approve_course`, etc.) remains callable with the same argument and return types after the upgrade. Initialization is performed only by `__constructor` at deployment; there is no callable `init` entrypoint.
 
 **Validates: Requirements 3.1, 3.2**
 
