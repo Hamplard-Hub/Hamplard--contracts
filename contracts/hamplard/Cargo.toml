@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 description = "Hamplard — On-chain course enrollment, payments, and certificate issuance on Stellar Soroban"
 authors = ["Hamplard Team"]
+license = "MIT"
 repository = "https://github.com/Hamplard-Hub/Hamplard--contracts"
 
 [lib]
@@ -17,3 +18,7 @@ soroban-sdk = { workspace = true }
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
 proptest = "=1.5.0"
+
+[[bench]]
+name = "batch_enroll"
+harness = false
