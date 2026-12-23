@@ -214,6 +214,14 @@ pub struct FeeConfig {
     pub fee_bps: u32,
 }
 
+/// Revenue threshold and platform fee for an instructor fee tier.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstructorFeeTier {
+    pub minimum_lifetime_revenue: i128,
+    pub fee_bps: u32,
+}
+
 /// Configuration for arbitration fee per case.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -958,6 +966,7 @@ pub enum DataKey2 {
     /// These funds are reserved for pending arbitration cases and are not
     /// available for instructor withdrawals or emergency sweeps.
     ArbitrationFeesHeld(Address),
+    InstructorFeeTiers,
     /// Bounded admin-supplied reason for freezing an instructor.
     InstructorBlockReason(Address),
     /// Bounded admin-supplied reason for blocking a student.
@@ -3534,9 +3543,33 @@ impl HamplardContract {
             student.clone(),
             is_new_customer,
             is_btc_eth,
+            Some(&course.instructor),
         );
 
         (course.price, platform_fee, instructor_share)
+    }
+
+    /// Quote the enrollment split together with the tier selected for the instructor.
+    pub fn quote_enrollment_with_tier(
+        env: Env,
+        course_id: String,
+        student: Address,
+    ) -> (i128, i128, i128, Option<InstructorFeeTier>) {
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        let (is_new_customer, is_btc_eth) =
+            Self::resolve_risk_flags(&env, &student, &course.token);
+        let tier = Self::instructor_fee_tier(&env, &course.instructor, &course.token);
+        let (instructor_share, platform_fee, _) = Self::calculate_enrollment_split(
+            &env,
+            &course.token,
+            course.price,
+            Self::course_fee_override_bps(&env, &course_id),
+            is_new_customer,
+            is_btc_eth,
+            Some(&course.instructor),
+        );
+        (course.price, platform_fee, instructor_share, tier)
     }
 
     /// Student enrolls in a course and pays the fee.
@@ -4069,6 +4102,7 @@ impl HamplardContract {
             student.clone(),
             false,
             false,
+            Some(&course.instructor),
         );
 
         // Fetch treasury, applying any pending treasury update if effective
@@ -4267,6 +4301,7 @@ impl HamplardContract {
             student.clone(),
             is_new_customer,
             is_btc_eth,
+            Some(&course.instructor),
         );
 
         if course.price == 0 {
@@ -9970,6 +10005,68 @@ refactor/867-move-fees-to-fees-rs
     // FEE & RISK MANAGEMENT
     // ============================================================
 
+    /// Admin configures revenue tiers. Thresholds must strictly increase and
+    /// fee rates must be non-increasing as lifetime revenue grows.
+    pub fn set_instructor_fee_tiers(
+        env: Env,
+        admin: Address,
+        tiers: Vec<InstructorFeeTier>,
+    ) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "set_instructor_fee_tiers");
+        if tiers.len() > 16 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
+        }
+        let mut previous_threshold = -1i128;
+        let mut previous_fee = 10001u32;
+        for tier in tiers.iter() {
+            if tier.minimum_lifetime_revenue < 0
+                || tier.minimum_lifetime_revenue <= previous_threshold
+                || tier.fee_bps > 10000
+                || tier.fee_bps > previous_fee
+            {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
+            }
+            previous_threshold = tier.minimum_lifetime_revenue;
+            previous_fee = tier.fee_bps;
+        }
+        env.storage().instance().set(&DataKey2::InstructorFeeTiers, &tiers);
+        env.events().publish(
+            (Symbol::new(&env, "instructor_fee_tiers_updated"), admin),
+            tiers,
+        );
+    }
+
+    /// Return the tier applicable to an instructor's lifetime revenue in `token`.
+    pub fn get_instructor_fee_tier(
+        env: Env,
+        instructor: Address,
+        token: Address,
+    ) -> Option<InstructorFeeTier> {
+        Self::instructor_fee_tier(&env, &instructor, &token)
+    }
+
+    fn instructor_fee_tier(
+        env: &Env,
+        instructor: &Address,
+        token: &Address,
+    ) -> Option<InstructorFeeTier> {
+        let revenue: i128 = env.storage().persistent()
+            .get(&DataKey::InstructorLifetimeEarnings(instructor.clone(), token.clone()))
+            .unwrap_or(0);
+        let tiers: Vec<InstructorFeeTier> = env.storage().instance()
+            .get(&DataKey2::InstructorFeeTiers).unwrap_or(Vec::new(env));
+        let mut selected = None;
+        for tier in tiers.iter() {
+            if revenue >= tier.minimum_lifetime_revenue {
+                selected = Some(tier);
+            } else {
+                break;
+            }
+        }
+        selected
+    }
+
     /// Admin sets or updates the per-token fee configuration.
     /// `fee_bps` (0-10000): e.g. 2000 = 20%, 500 = 5%, 0 = free.
     pub fn set_fee_config(env: Env, admin: Address, token: Address, fee_bps: u32) {
@@ -10273,6 +10370,7 @@ refactor/867-move-fees-to-fees-rs
             student,
             is_new_customer,
             is_btc_eth,
+            None,
         )
     }
 
@@ -10338,8 +10436,13 @@ refactor/867-move-fees-to-fees-rs
         student: Address,
         is_new_customer: bool,
         is_btc_eth: bool,
+        instructor: Option<&Address>,
     ) -> RiskFeeApplied {
-        let base_fee_bps = Self::get_fee_config(env.clone(), token.clone()).fee_bps;
+        let configured_fee_bps = Self::get_fee_config(env.clone(), token.clone()).fee_bps;
+        let base_fee_bps = instructor
+            .and_then(|instructor| Self::instructor_fee_tier(env, instructor, token))
+            .map(|tier| tier.fee_bps)
+            .unwrap_or(configured_fee_bps);
 
         if payment_amount <= 0 {
             return RiskFeeApplied {
@@ -10413,6 +10516,7 @@ refactor/867-move-fees-to-fees-rs
         student: Address,
         is_new_customer: bool,
         is_btc_eth: bool,
+        instructor: Option<&Address>,
     ) -> (i128, i128) {
         let (net_amount, platform_fee, breakdown) = Self::calculate_enrollment_split(
             env,
@@ -10423,6 +10527,7 @@ refactor/867-move-fees-to-fees-rs
             student,
             is_new_customer,
             is_btc_eth,
+            instructor,
         );
 
         if let Some(breakdown) = breakdown {
@@ -10445,6 +10550,7 @@ refactor/867-move-fees-to-fees-rs
         student: Address,
         is_new_customer: bool,
         is_btc_eth: bool,
+        instructor: Option<&Address>,
     ) -> (i128, i128, Option<RiskFeeApplied>) {
         if amount <= 0 {
             return (0, 0, None);
@@ -10459,6 +10565,7 @@ refactor/867-move-fees-to-fees-rs
             student,
             is_new_customer,
             is_btc_eth,
+            instructor,
         );
         let platform_fee = breakdown.platform_fee;
         let net_amount = amount - platform_fee;
