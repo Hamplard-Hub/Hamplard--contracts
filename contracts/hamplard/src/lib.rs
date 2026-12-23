@@ -178,16 +178,6 @@ impl From<Error> for soroban_sdk::Error {
         soroban_sdk::Error::from_contract_error(e as u32)
     }
 }
-mod types;
-mod storage;
-mod events;
-mod errors;
-mod fees;
-mod enrollment;
-mod certificate;
-mod admin;
-
-pub use types::*;
 // Embed version and source metadata into the deployed Wasm so operators can
 // identify which build is live after an upgrade.
 soroban_sdk::contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
@@ -772,6 +762,19 @@ pub enum EnrollmentStatus {
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
+pub struct CourseRevenue {
+    /// Token in which this course's enrollment payments were collected.
+    pub token: Address,
+    /// Cumulative enrollment revenue before refunds, in token stroops.
+    pub gross: i128,
+    /// Cumulative amount refunded to students, in token stroops.
+    pub refunded: i128,
+    /// Gross revenue less refunds, in token stroops.
+    pub net: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CourseStats {
     /// Total number of non-refunded enrollments.
     pub total_enrollments: u32,
@@ -779,6 +782,18 @@ pub struct CourseStats {
     pub active_enrollments: u32,
     /// Total USDC earned across all enrollments, net of refunds (in stroops).
     pub total_earned: i128,
+    /// Total number of enrollments marked completed.
+    pub total_completions: u32,
+    /// Total number of refunded enrollments.
+    pub total_refunds: u32,
+    /// Cumulative gross revenue across all enrollment attempts, in stroops.
+    pub gross_revenue: i128,
+    /// Cumulative refunds across all enrollment attempts, in stroops.
+    pub total_refunded: i128,
+    /// Gross revenue less refunds, in stroops.
+    pub net_revenue: i128,
+    /// Revenue breakdown keyed by token.
+    pub revenue_by_token: Vec<CourseRevenue>,
 }
 
 // ============================================================
@@ -2380,9 +2395,33 @@ impl HamplardContract {
                         if stats.total_enrollments > 0 {
                             stats.total_enrollments -= 1;
                         }
+                        stats.total_earned = stats
+                            .total_earned
+                            .checked_sub(breakdown.refund_amount)
+                            .unwrap_or_else(|| {
+                                soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow)
+                            });
+                        stats.total_refunds = stats.total_refunds.checked_add(1).unwrap_or_else(|| {
+                            soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                        });
+                        stats.total_refunded = stats
+                            .total_refunded
+                            .checked_add(breakdown.refund_amount)
+                            .unwrap_or_else(|| {
+                                soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                            });
+                        stats.net_revenue = stats.total_earned;
+                        Self::record_course_revenue(
+                            &env,
+                            &mut stats,
+                            &course.token,
+                            0,
+                            breakdown.refund_amount,
+                        );
                         Self::write_course_stats(&env, &course_id, &stats);
                         course.active_enrollments = stats.active_enrollments;
                         course.total_enrollments = stats.total_enrollments;
+                        course.total_earned = stats.total_earned;
 
                         // Decrement total_students in InstructorStats so
                         // archive-refunded enrollments no longer count toward
@@ -2761,9 +2800,6 @@ impl HamplardContract {
         }
 
         if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
-        if !Self::is_admin(&env, &caller)
-            && Self::is_instructor_frozen_internal(&env, &course.instructor)
-        {
             soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
@@ -2873,9 +2909,6 @@ impl HamplardContract {
         }
 
         if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
-        if !Self::is_admin(&env, &caller)
-            && Self::is_instructor_frozen_internal(&env, &course.instructor)
-        {
             soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
@@ -3753,6 +3786,12 @@ impl HamplardContract {
             .total_earned
             .checked_add(course.price)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        stats.gross_revenue = stats
+            .gross_revenue
+            .checked_add(course.price)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        stats.net_revenue = stats.total_earned;
+        Self::record_course_revenue(&env, &mut stats, &course.token, course.price, 0);
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist_course(&env, &course_id, &course);
         Self::write_course_stats(&env, &course_id, &stats);
@@ -3984,6 +4023,12 @@ impl HamplardContract {
             .total_earned
             .checked_add(course.price)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        stats.gross_revenue = stats
+            .gross_revenue
+            .checked_add(course.price)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        stats.net_revenue = stats.total_earned;
+        Self::record_course_revenue(&env, &mut stats, &course.token, course.price, 0);
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist_course(&env, &course_id, &course);
         Self::write_course_stats(&env, &course_id, &stats);
@@ -4192,6 +4237,12 @@ impl HamplardContract {
             .total_earned
             .checked_add(course.price)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        stats.gross_revenue = stats
+            .gross_revenue
+            .checked_add(course.price)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        stats.net_revenue = stats.total_earned;
+        Self::record_course_revenue(&env, &mut stats, &course.token, course.price, 0);
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist_course(&env, &course_id, &course);
         Self::write_course_stats(&env, &course_id, &stats);
@@ -4571,12 +4622,16 @@ impl HamplardContract {
             &enrollment,
         );
 
-        // Update active enrollments count on course
+        // Update active enrollments and completion count on course stats.
         let mut stats = Self::read_course_stats(&env, &course_id, &course);
         if stats.active_enrollments > 0 {
             stats.active_enrollments -= 1;
-            Self::write_course_stats(&env, &course_id, &stats);
         }
+        stats.total_completions = stats
+            .total_completions
+            .checked_add(1)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        Self::write_course_stats(&env, &course_id, &stats);
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist_course(&env, &course_id, &course);
 
@@ -7023,9 +7078,30 @@ impl HamplardContract {
         if stats.total_enrollments > 0 {
             stats.total_enrollments -= 1;
         }
+        stats.total_earned = stats
+            .total_earned
+            .checked_sub(actual_refund_amount)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::CounterUnderflow));
+        stats.total_refunds = stats
+            .total_refunds
+            .checked_add(1)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+        stats.total_refunded = stats
+            .total_refunded
+            .checked_add(actual_refund_amount)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+        stats.net_revenue = stats.total_earned;
+        Self::record_course_revenue(
+            env,
+            &mut stats,
+            &course.token,
+            0,
+            actual_refund_amount,
+        );
         Self::write_course_stats(env, &request.course_id, &stats);
         course.active_enrollments = stats.active_enrollments;
         course.total_enrollments = stats.total_enrollments;
+        course.total_earned = stats.total_earned;
         course.refund_count = course
             .refund_count
             .checked_add(1)
@@ -7495,6 +7571,22 @@ impl HamplardContract {
             }
         }
         Self::get_course_internal(&env, &course_id)
+    }
+
+    /// Get enrollment, completion, refund, and per-token revenue statistics
+    /// for one course in a single permissionless read.
+    pub fn get_course_stats(env: Env, course_id: String) -> CourseStats {
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        let key = DataKey2::CourseStats(course_id.clone());
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().extend_ttl(
+                &key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
+        Self::read_course_stats(&env, &course_id, &course)
     }
 
     /// Get the `CourseTerms` snapshot for a specific `(course_id, version)` (#371).
@@ -8080,6 +8172,50 @@ impl HamplardContract {
         Self::persist(env, &DataKey::Course(course_id.clone()), course);
     }
 
+    fn record_course_revenue(
+        env: &Env,
+        stats: &mut CourseStats,
+        token: &Address,
+        gross_delta: i128,
+        refund_delta: i128,
+    ) {
+        let mut updated = Vec::new(env);
+        let mut found = false;
+        for revenue in stats.revenue_by_token.iter() {
+            if revenue.token == *token {
+                found = true;
+                let gross = revenue.gross.checked_add(gross_delta).unwrap_or_else(|| {
+                    soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow)
+                });
+                let refunded = revenue.refunded.checked_add(refund_delta).unwrap_or_else(|| {
+                    soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow)
+                });
+                let net = gross.checked_sub(refunded).unwrap_or_else(|| {
+                    soroban_sdk::panic_with_error!(env, Error::CounterUnderflow)
+                });
+                updated.push_back(CourseRevenue {
+                    token: revenue.token,
+                    gross,
+                    refunded,
+                    net,
+                });
+            } else {
+                updated.push_back(revenue);
+            }
+        }
+        if !found {
+            updated.push_back(CourseRevenue {
+                token: token.clone(),
+                gross: gross_delta,
+                refunded: refund_delta,
+                net: gross_delta.checked_sub(refund_delta).unwrap_or_else(|| {
+                    soroban_sdk::panic_with_error!(env, Error::CounterUnderflow)
+                }),
+            });
+        }
+        stats.revenue_by_token = updated;
+    }
+
     fn read_course_stats(env: &Env, course_id: &String, course: &Course) -> CourseStats {
         env.storage()
             .persistent()
@@ -8088,6 +8224,27 @@ impl HamplardContract {
                 total_enrollments: course.total_enrollments,
                 active_enrollments: course.active_enrollments,
                 total_earned: course.total_earned,
+                total_completions: 0,
+                total_refunds: course.refund_count,
+                gross_revenue: course
+                    .total_earned
+                    .checked_add(course.total_refunded)
+                    .unwrap_or(course.total_earned),
+                total_refunded: course.total_refunded,
+                net_revenue: course.total_earned,
+                revenue_by_token: {
+                    let mut revenue = Vec::new(env);
+                    revenue.push_back(CourseRevenue {
+                        token: course.token.clone(),
+                        gross: course
+                            .total_earned
+                            .checked_add(course.total_refunded)
+                            .unwrap_or(course.total_earned),
+                        refunded: course.total_refunded,
+                        net: course.total_earned,
+                    });
+                    revenue
+                },
             })
     }
 
@@ -9949,6 +10106,8 @@ impl HamplardContract {
             }
         }
     }
+}
+
 }
 
 mod test;
