@@ -6606,6 +6606,32 @@ fn test_block_student_rejects_empty_reason() {
 }
 
 #[test]
+fn test_freeze_instructor_accepts_max_length_reason() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let reason = "x".repeat(HamplardContract::MAX_MODERATION_REASON_LEN as usize);
+    let reason = String::from_str(&env, &reason);
+
+    client.freeze_instructor(&admin, &instructor, &reason);
+    assert_eq!(
+        client.get_instructor_freeze_reason(&instructor),
+        Some(reason)
+    );
+}
+
+#[test]
+fn test_block_student_accepts_max_length_reason() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let reason = "x".repeat(HamplardContract::MAX_MODERATION_REASON_LEN as usize);
+    let reason = String::from_str(&env, &reason);
+
+    client.block_student(&admin, &student, &reason);
+    assert_eq!(client.get_student_block_reason(&student), Some(reason));
+}
+
+#[test]
 #[should_panic(expected = "Error(Contract, #76)")]
 fn test_freeze_instructor_reason_length_is_bounded() {
     let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
