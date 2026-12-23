@@ -1329,6 +1329,32 @@ pub struct StudentCourseRating {
     pub review_hash: BytesN<32>,
 }
 
+/// Per-token net platform fees included in [`PlatformStats`]. Amounts are
+/// denominated in the token's smallest units and are reduced when a platform
+/// fee is refunded.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlatformFeeStats {
+    pub token: Address,
+    pub total_fees: i128,
+}
+
+/// Incrementally maintained platform-wide counters returned by
+/// `get_platform_stats`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlatformStats {
+    pub pending_courses: u32,
+    pub active_courses: u32,
+    pub paused_courses: u32,
+    pub archived_courses: u32,
+    pub rejected_courses: u32,
+    pub total_active_enrollments: u32,
+    /// Currently live certificates (issued certificates minus revoked ones).
+    pub total_certificates: u32,
+    pub fees_by_token: Vec<PlatformFeeStats>,
+}
+
 // ============================================================
 // STORAGE KEYS
 // ============================================================
@@ -1593,6 +1619,12 @@ pub enum DataKey2 {
     CourseIndex(u32),
     /// Number of indexed entries in the on-chain catalog (#395).
     CourseCount,
+    /// Incremental number of courses currently in each lifecycle status.
+    CourseStatusCount(CourseStatus),
+    /// Incremental number of currently live (not revoked) certificates.
+    TotalCertificates,
+    /// Append-only list of tokens that have accrued platform fees.
+    PlatformFeeTokens,
     /// Course ID at position `u32` in an instructor's course list (#396).
     InstructorCourseIndex(Address, u32),
     /// Cached token decimals for approved tokens.
@@ -2841,6 +2873,7 @@ impl HamplardContract {
         Self::save_course_terms(&env, &course);
         // Course IDs may be registered again after archival; keep revisions monotonic.
         content_history::append(&env, &course_id, &course.content_hash);
+        Self::adjust_course_status_count(&env, &CourseStatus::Pending, 1);
 
         // Append to the indexed on-chain catalog. Only two fixed-size entries
         // are written, so registration cost is independent of catalog size (#395).
@@ -3008,6 +3041,7 @@ impl HamplardContract {
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist_course(env, course_id, &course);
         Self::store_review_note_hash(env, course_id, &review_note_hash);
+        Self::move_course_status_count(env, &CourseStatus::Pending, &CourseStatus::Active);
 
         let pending_key = DataKey2::InstructorPendingCountPersistent(course.instructor.clone());
         let pending_count = Self::read_instructor_pending_course_count(env, &course.instructor);
@@ -3157,6 +3191,7 @@ impl HamplardContract {
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist_course(env, course_id, &course);
         Self::store_review_note_hash(env, course_id, &review_note_hash);
+        Self::move_course_status_count(env, &CourseStatus::Pending, &CourseStatus::Rejected);
 
         // Clear any pending high-value approval so a later re-registration
         // cannot inherit a stale first-approval from the rejected state.
@@ -3264,6 +3299,7 @@ impl HamplardContract {
         course.created_at_ledger = env.ledger().sequence();
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist(&env, &DataKey::Course(course_id.clone()), &course);
+        Self::move_course_status_count(&env, &CourseStatus::Rejected, &CourseStatus::Pending);
 
         // Increment both the total and pending counters.
         let count_key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
@@ -3324,6 +3360,7 @@ impl HamplardContract {
         };
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist_course(&env, &course_id, &course);
+        Self::move_course_status_count(&env, &CourseStatus::Active, &CourseStatus::Paused);
 
         env.events().publish(
             (Symbol::new(&env, "course_paused"), course_id.clone()),
@@ -3402,6 +3439,7 @@ impl HamplardContract {
         course.paused_by = PausedBy::None;
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist_course(&env, &course_id, &course);
+        Self::move_course_status_count(&env, &CourseStatus::Paused, &CourseStatus::Active);
 
         env.events().publish(
             (Symbol::new(&env, "course_unpaused"), course_id.clone()),
@@ -3733,6 +3771,7 @@ impl HamplardContract {
         course.status = CourseStatus::Archived;
         course.archived_at_ledger = Some(env.ledger().sequence());
         course.last_updated_ledger = env.ledger().sequence();
+        Self::move_course_status_count(&env, &pre_archive_status, &CourseStatus::Archived);
 
         // Clear any pending high-value approval or scheduled archive notice;
         // the course is immutable after archiving.
@@ -8494,6 +8533,7 @@ impl HamplardContract {
             .certificates_issued
             .checked_add(1)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        Self::adjust_total_certificates(&env, true);
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist_course(&env, &course_id, &course);
 
@@ -8858,6 +8898,7 @@ impl HamplardContract {
         Self::update_instructor_stats(env, &cert.instructor, |s| {
             s.total_certificates = s.total_certificates.saturating_sub(1);
         });
+        Self::adjust_total_certificates(env, false);
         cert.revoked_by = Some(admin.clone());
         cert.revocation_ledger = Some(current_ledger);
         cert.revocation_reason = Some(reason.clone());
@@ -9003,6 +9044,7 @@ impl HamplardContract {
                         soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
                     });
             });
+            Self::adjust_total_certificates(&env, true);
             let course_key = DataKey::Course(cert.course_id.clone());
             if let Some(mut course) = env
                 .storage()
@@ -10027,6 +10069,7 @@ impl HamplardContract {
                         course.paused_by = PausedBy::InstructorFreeze;
                         course.last_updated_ledger = env.ledger().sequence();
                         Self::persist_course(&env, &course_id, &course);
+                        Self::move_course_status_count(&env, &CourseStatus::Active, &CourseStatus::Paused);
 
                         env.events().publish(
                             (Symbol::new(&env, "course_paused"), course_id.clone()),
@@ -10094,6 +10137,7 @@ impl HamplardContract {
                         course.paused_by = PausedBy::None;
                         course.last_updated_ledger = env.ledger().sequence();
                         Self::persist_course(&env, &course_id, &course);
+                        Self::move_course_status_count(&env, &CourseStatus::Paused, &CourseStatus::Active);
 
                         env.events().publish(
                             (Symbol::new(&env, "course_unpaused"), course_id.clone()),
@@ -10498,6 +10542,54 @@ impl HamplardContract {
 
 
 
+
+    fn course_status_count(env: &Env, status: CourseStatus) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey2::CourseStatusCount(status))
+            .unwrap_or(0)
+    }
+
+    fn adjust_course_status_count(env: &Env, status: &CourseStatus, delta: i32) {
+        let key = DataKey2::CourseStatusCount(status.clone());
+        let current = env.storage().persistent().get(&key).unwrap_or(0u32);
+        let updated = if delta >= 0 {
+            current.checked_add(delta as u32).unwrap_or_else(|| {
+                soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow)
+            })
+        } else {
+            current.saturating_sub((-delta) as u32)
+        };
+        if updated == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            Self::persist(env, &key, &updated);
+        }
+    }
+
+    fn move_course_status_count(env: &Env, from: &CourseStatus, to: &CourseStatus) {
+        if from != to {
+            Self::adjust_course_status_count(env, from, -1);
+            Self::adjust_course_status_count(env, to, 1);
+        }
+    }
+
+    fn adjust_total_certificates(env: &Env, increment: bool) {
+        let key = DataKey2::TotalCertificates;
+        let current = env.storage().persistent().get(&key).unwrap_or(0u32);
+        let updated = if increment {
+            current
+                .checked_add(1)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow))
+        } else {
+            current.saturating_sub(1)
+        };
+        if updated == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            Self::persist(env, &key, &updated);
+        }
+    }
 
     /// Update the minimum review delay (in ledger sequences).
     /// Maximum: 120,960 ledgers (approximately seven days at five seconds per ledger).
@@ -11490,6 +11582,19 @@ impl HamplardContract {
             .checked_add(amount)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
         Self::persist(env, &key, &updated);
+
+        if current == 0 {
+            let tokens_key = DataKey2::PlatformFeeTokens;
+            let mut tokens: Vec<Address> = env
+                .storage()
+                .persistent()
+                .get(&tokens_key)
+                .unwrap_or_else(|| Vec::new(env));
+            if !tokens.contains(token) {
+                tokens.push_back(token.clone());
+                Self::persist(env, &tokens_key, &tokens);
+            }
+        }
     }
 
     /// Release up to `amount` of previously committed refund reserve for
@@ -11938,6 +12043,44 @@ impl HamplardContract {
             );
         }
         Self::read_course_stats(&env, &course_id, &course)
+    }
+
+    /// Return all platform-wide dashboard counters in one read-only call.
+    /// Course status totals, active enrollments, and live certificates are
+    /// maintained incrementally; fee totals are net of platform-fee refunds.
+    pub fn get_platform_stats(env: Env) -> PlatformStats {
+        let fees_key = DataKey2::PlatformFeeTokens;
+        let tokens: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&fees_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut fees_by_token = Vec::new(&env);
+        for token in tokens.iter() {
+            fees_by_token.push_back(PlatformFeeStats {
+                total_fees: env
+                    .storage()
+                    .instance()
+                    .get(&DataKey2::PlatformFeesCollected(token.clone()))
+                    .unwrap_or(0),
+                token,
+            });
+        }
+
+        PlatformStats {
+            pending_courses: Self::course_status_count(&env, CourseStatus::Pending),
+            active_courses: Self::course_status_count(&env, CourseStatus::Active),
+            paused_courses: Self::course_status_count(&env, CourseStatus::Paused),
+            archived_courses: Self::course_status_count(&env, CourseStatus::Archived),
+            rejected_courses: Self::course_status_count(&env, CourseStatus::Rejected),
+            total_active_enrollments: Self::read_total_active_enrollments(&env),
+            total_certificates: env
+                .storage()
+                .persistent()
+                .get(&DataKey2::TotalCertificates)
+                .unwrap_or(0),
+            fees_by_token,
+        }
     }
 
     /// Get the `CourseTerms` snapshot for a specific `(course_id, version)` (#371).
