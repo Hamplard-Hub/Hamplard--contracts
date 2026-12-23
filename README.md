@@ -884,3 +884,24 @@ issue they resolve.
 MIT
 
 > **Note:** The events table above is the source of truth for off-chain indexers. When adding or changing an event in `contracts/hamplard/src/lib.rs`, update this table in the same PR.
+
+
+### Instructor fee holidays
+
+An administrator can call `set_instructor_fee_holiday(admin, instructor,
+Some(until_ledger))` to waive all enrollment platform fees for that instructor
+until the specified ledger. The deadline must be in the future and is exclusive:
+normal fees resume automatically when the ledger sequence reaches it. Setting
+`None` cancels the promotion immediately; setting a new future deadline replaces
+it. `get_instructor_fee_holiday(instructor)` returns only an active deadline.
+
+During the promotion, enrollment and re-enrollment allocate the full course price
+to instructor earnings (including the existing co-instructor allocation rules).
+The waiver overrides base fees, risk surcharges, and course fee floors, without
+modifying their configuration. `quote_enrollment` includes this waiver; the
+non-course-scoped `get_effective_fee_for_payment` cannot identify an instructor
+and continues to return the configured generic fee.
+
+Every set, replacement, or cancellation emits topics
+`(fee_holiday_set, instructor)` with data `(admin, Option<until_ledger>)`.
+Expiry requires no transaction and emits no additional event.

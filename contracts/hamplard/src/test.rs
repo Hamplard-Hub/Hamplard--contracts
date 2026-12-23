@@ -26165,3 +26165,6 @@ fn test_checkpoints_monotonic_visible_and_gate_certificate_and_refund() {
         &None,
     );
 }
+
+#[path = "fee_holiday_tests.rs"]
+mod fee_holiday_tests;

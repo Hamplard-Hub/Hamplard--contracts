@@ -1030,6 +1030,8 @@ pub enum DataKey2 {
     CourseStats(String),
     /// Counter for generating unique arbitration case IDs.
     ArbitrationCaseCounter,
+    /// Exclusive ledger deadline for an instructor promotion.
+    InstructorFeeHoliday(Address),
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -3691,7 +3693,7 @@ impl HamplardContract {
     ///
     /// Returns `(price, platform_fee, instructor_share)` using the course's
     /// token fee configuration, registration-time fee floor, and current risk
-    /// settings.
+    /// settings, with all fees waived during an active instructor fee holiday.
     pub fn quote_enrollment(env: Env, course_id: String, student: Address) -> (i128, i128, i128) {
         let course = Self::get_course_internal(&env, &course_id)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
@@ -10093,6 +10095,45 @@ impl HamplardContract {
         selected
     }
 
+    /// Set an instructor's zero-fee promotion. The deadline is exclusive;
+    /// None cancels it. All enrollment fees (including risk/floors) are waived.
+    pub fn set_instructor_fee_holiday(
+        env: Env,
+        admin: Address,
+        instructor: Address,
+        until_ledger: Option<u32>,
+    ) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "set_instructor_fee_holiday");
+        if let Some(deadline) = until_ledger {
+            if deadline <= env.ledger().sequence() {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
+            }
+        }
+        let key = DataKey2::InstructorFeeHoliday(instructor.clone());
+        match until_ledger {
+            Some(deadline) => Self::persist(&env, &key, &deadline),
+            None => env.storage().persistent().remove(&key),
+        }
+        env.events().publish(
+            (Symbol::new(&env, "fee_holiday_set"), instructor),
+            (admin, until_ledger),
+        );
+    }
+
+    /// Return the active exclusive deadline, or None once expired/cancelled.
+    pub fn get_instructor_fee_holiday(env: Env, instructor: Address) -> Option<u32> {
+        let key = DataKey2::InstructorFeeHoliday(instructor);
+        let deadline: Option<u32> = env.storage().persistent().get(&key);
+        match deadline {
+            Some(deadline) if env.ledger().sequence() < deadline => {
+                Self::extend_persistent_ttl_if_exists(&env, &key);
+                Some(deadline)
+            }
+            _ => None,
+        }
+    }
+
     /// Admin sets or updates the per-token fee configuration.
     /// `fee_bps` (0-10000): e.g. 2000 = 20%, 500 = 5%, 0 = free.
     pub fn set_fee_config(env: Env, admin: Address, token: Address, fee_bps: u32) {
@@ -10369,7 +10410,8 @@ impl HamplardContract {
     }
 
     /// Calculate the effective fee for a student's payment, applying
-    /// risk-based surcharges exactly as `deduct_fee()` does at enrollment.
+    /// risk-based surcharges. This generic quote has no instructor context;
+    /// use `quote_enrollment()` to include instructor fee holidays.
     ///
     /// # Arguments
     /// - `student` — the student who would make the payment
@@ -10580,6 +10622,13 @@ impl HamplardContract {
     ) -> (i128, i128, Option<RiskFeeApplied>) {
         if amount <= 0 {
             return (0, 0, None);
+        }
+
+        if instructor
+            .and_then(|address| Self::get_instructor_fee_holiday(env.clone(), address.clone()))
+            .is_some()
+        {
+            return (amount, 0, None);
         }
 
         let breakdown = Self::compute_fee_breakdown(
