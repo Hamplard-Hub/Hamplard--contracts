@@ -11875,6 +11875,36 @@ fn test_set_upgrade_timelock_unauthorized_fails() {
     client.set_upgrade_timelock(&admin, &random, &500u32);
 }
 
+#[test]
+fn test_set_upgrade_timelock_emits_event() {
+    let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    client.set_upgrade_timelock(&admin, &sec_admin, &20_000u32);
+
+    let mut matching = 0u32;
+    for (contract, topics, data) in env.events().all().iter() {
+        if contract != contract_id {
+            continue;
+        }
+        let topic_name: Symbol = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        if topic_name != Symbol::new(&env, "upgrade_timelock_updated") {
+            continue;
+        }
+        matching += 1;
+        assert_eq!(topics.len(), 2);
+        let topic_admin: Address = topics.get(1).unwrap().try_into_val(&env).unwrap();
+        assert_eq!(topic_admin, admin);
+
+        let (event_admin1, event_admin2, event_ledgers): (Address, Address, u32) =
+            data.try_into_val(&env).unwrap();
+        assert_eq!(event_admin1, admin);
+        assert_eq!(event_admin2, sec_admin);
+        assert_eq!(event_ledgers, 20_000u32);
+    }
+    assert_eq!(matching, 1);
+}
+
 // ============================================================
 // ISSUE #141 TESTS — Certificate Course ID Integrity
 // ============================================================
@@ -24351,7 +24381,7 @@ fn test_expired_admin_pair_can_recover_through_transfer() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "Error(Contract, #4)")]
 fn test_upgrade_timelock_rejects_zero() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
@@ -24369,7 +24399,7 @@ fn test_upgrade_timelock_accepts_minimum_review_window() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "Error(Contract, #4)")]
 fn test_upgrade_timelock_rejects_value_above_maximum() {
     let (env, contract_id, _token_id, admin, sec_admin, _treasury, _instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
