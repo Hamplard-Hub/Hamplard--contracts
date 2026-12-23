@@ -81,6 +81,8 @@ use soroban_sdk::{
     IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
 };
 
+mod storage;
+pub use storage::{DataKey, DataKey2};
 /// Stable contract error codes returned by every failure path.
 ///
 /// Codes are part of the public interface: clients and indexers should
@@ -7296,45 +7298,11 @@ impl HamplardContract {
 
     // Existing deployments may still have the legacy instance value. Read it
     // until the first mutation migrates it to persistent storage.
-    fn read_total_active_enrollments(env: &Env) -> u32 {
-        let key = DataKey::TotalActiveEnrollments;
-        if let Some(count) = env.storage().persistent().get(&key) {
-            env.storage().persistent().extend_ttl(
-                &key,
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
-            return count;
-        }
-        env.storage().instance().get(&key).unwrap_or(0)
-    }
 
-    fn write_total_active_enrollments(env: &Env, count: u32) {
-        let key = DataKey::TotalActiveEnrollments;
-        env.storage().persistent().set(&key, &count);
-        env.storage().persistent().extend_ttl(
-            &key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-        if env.storage().instance().has(&key) {
-            env.storage().instance().remove(&key);
-        }
-    }
 
-    /// Apply one paid-enrollment counter mutation, migrating any legacy
-    /// instance value on the first write.
-    fn adjust_total_active_enrollments(env: &Env, increment: bool) {
-        let current = Self::read_total_active_enrollments(env);
-        let updated = if increment {
-            current
-                .checked_add(1)
-                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow))
-        } else {
-            current.saturating_sub(1)
-        };
-        Self::write_total_active_enrollments(env, updated);
-    }
+
+
+
 
     /// Update the minimum review delay (in ledger sequences).
     /// Maximum: 120,960 ledgers (approximately seven days at five seconds per ledger).
@@ -8058,27 +8026,9 @@ impl HamplardContract {
         Self::decrement_platform_fees_collected(env, token, amount);
     }
 
-    /// Increment net cumulative platform fees collected for `token`.
-    fn increment_platform_fees_collected(env: &Env, token: &Address, amount: i128) {
-        let key = DataKey2::PlatformFeesCollected(token.clone());
-        let current: i128 = env.storage().instance().get(&key).unwrap_or(0);
-        let updated = current
-            .checked_add(amount)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
-        env.storage().instance().set(&key, &updated);
-    }
 
-    /// Decrement net cumulative platform fees collected for `token`.
-    fn decrement_platform_fees_collected(env: &Env, token: &Address, amount: i128) {
-        let key = DataKey2::PlatformFeesCollected(token.clone());
-        let current: i128 = env.storage().instance().get(&key).unwrap_or(0);
-        let updated = current.saturating_sub(amount);
-        if updated == 0 {
-            env.storage().instance().remove(&key);
-        } else {
-            env.storage().instance().set(&key, &updated);
-        }
-    }
+
+
 
     /// Get a refund request record by student and course ID
     /// Return the refund request record for `(student, course_id)`, if any.
@@ -8999,165 +8949,27 @@ impl HamplardContract {
             ),
         );
     }
-    /// Persist a value and extend its TTL in one step.
-    ///
-    /// Every persistent write must go through this helper so a key can never
-    /// be written without also renewing its TTL.
-    fn persist<K, V>(env: &Env, key: &K, value: &V)
-    where
-        K: IntoVal<Env, Val>,
-        V: IntoVal<Env, Val>,
-    {
-        env.storage().persistent().set(key, value);
-        env.storage().persistent().extend_ttl(
-            key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-    }
 
-    /// Extend the persistent storage TTL of `key` if it exists.
-    fn extend_persistent_ttl_if_exists<K>(env: &Env, key: &K)
-    where
-        K: IntoVal<Env, Val>,
-    {
-        if env.storage().persistent().has(key) {
-            env.storage().persistent().extend_ttl(
-                key,
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
-        }
-    }
 
-    /// Number of entries in the indexed on-chain catalog (#395).
-    ///
-    /// The legacy `CourseList` Vec is migrated once, on first access after an
-    /// upgrade, into `CourseIndex(u32)` entries. All later reads and writes
-    /// touch only fixed-size entries.
-    fn course_catalog_count(env: &Env) -> u32 {
-        let count_key = DataKey2::CourseCount;
-        if let Some(count) = env.storage().persistent().get::<DataKey2, u32>(&count_key) {
-            return count;
-        }
 
-        let legacy_key = DataKey::CourseList;
-        let legacy: Vec<String> = env
-            .storage()
-            .persistent()
-            .get(&legacy_key)
-            .unwrap_or_else(|| Vec::new(env));
-        for (i, course_id) in legacy.iter().enumerate() {
-            Self::persist(env, &DataKey2::CourseIndex(i as u32), &course_id);
-        }
-        Self::persist(env, &count_key, &legacy.len());
-        env.storage().persistent().remove(&legacy_key);
-        legacy.len()
-    }
 
-    /// Number of courses registered by `instructor` in the indexed list (#396).
-    ///
-    /// Migrates a legacy `InstructorCourseList` Vec on first access so the
-    /// stored count and the indexed entries stay in sync.
-    fn instructor_course_index_count(env: &Env, instructor: &Address) -> u32 {
-        let legacy_key = DataKey::InstructorCourseList(instructor.clone());
-        if let Some(legacy) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Vec<String>>(&legacy_key)
-        {
-            for (i, course_id) in legacy.iter().enumerate() {
-                Self::persist(
-                    env,
-                    &DataKey2::InstructorCourseIndex(instructor.clone(), i as u32),
-                    &course_id,
-                );
-            }
-            let count_key = DataKey::InstructorCourseCountPersistent(instructor.clone());
-            if env
-                .storage()
-                .persistent()
-                .get::<DataKey, u32>(&count_key)
-                .unwrap_or(0)
-                < legacy.len()
-            {
-                Self::persist(env, &count_key, &legacy.len());
-            }
-            env.storage().persistent().remove(&legacy_key);
-        }
-        Self::read_instructor_course_count(env, instructor)
-    }
 
-    /// Persist a `CourseTerms` snapshot for `course.version` (#371).
-    fn save_course_terms(env: &Env, course: &Course) {
-        let terms = CourseTerms {
-            price: course.price,
-            platform_fee_percent: course.platform_fee_percent,
-            content_hash: course.content_hash.clone(),
-            max_capacity: course.max_capacity,
-            capacity_mode: course.capacity_mode.clone(),
-        };
-        Self::persist(
-            env,
-            &DataKey2::CourseTerms(course.id.clone(), course.version),
-            &terms,
-        );
-    }
 
-    fn persist_course(env: &Env, course_id: &String, course: &Course) {
-        Self::persist(env, &DataKey::Course(course_id.clone()), course);
-    }
 
-    fn read_course_stats(env: &Env, course_id: &String, course: &Course) -> CourseStats {
-        env.storage()
-            .persistent()
-            .get::<DataKey2, CourseStats>(&DataKey2::CourseStats(course_id.clone()))
-            .unwrap_or(CourseStats {
-                total_enrollments: course.total_enrollments,
-                active_enrollments: course.active_enrollments,
-                total_earned: course.total_earned,
-            })
-    }
 
-    fn write_course_stats(env: &Env, course_id: &String, stats: &CourseStats) {
-        Self::persist(env, &DataKey2::CourseStats(course_id.clone()), stats);
-    }
 
-    fn merge_course_stats(env: &Env, course_id: &String, mut course: Course) -> Course {
-        if let Some(stats) = env
-            .storage()
-            .persistent()
-            .get::<DataKey2, CourseStats>(&DataKey2::CourseStats(course_id.clone()))
-        {
-            course.total_enrollments = stats.total_enrollments;
-            course.active_enrollments = stats.active_enrollments;
-            course.total_earned = stats.total_earned;
-        }
-        course
-    }
 
-    fn get_course_internal(env: &Env, course_id: &String) -> Option<Course> {
-        if let Some(course) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Course>(&DataKey::Course(course_id.clone()))
-        {
-            return Some(Self::merge_course_stats(env, course_id, course));
-        }
 
-        // If not found in active courses, check archived courses
-        env.storage()
-            .persistent()
-            .get::<DataKey, Course>(&DataKey::ArchivedCourse(course_id.clone()))
-            .map(|course| Self::merge_course_stats(env, course_id, course))
-    }
 
-    fn get_enrollment_internal(env: &Env, student: &Address, course_id: &String) -> Enrollment {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Enrollment(student.clone(), course_id.clone()))
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::EnrollmentNotFound))
-    }
+
+
+
+
+
+
+
+
+
 
     fn is_enrollment_expired(env: &Env, _course: &Course, enrollment: &Enrollment) -> bool {
         match enrollment.enrollment_expiry_ledgers {
@@ -9238,20 +9050,9 @@ impl HamplardContract {
         })
     }
 
-    fn get_student_enrollment_count_internal(env: &Env, student: &Address) -> u32 {
-        env.storage()
-            .persistent()
-            .get(&DataKey2::StudentEnrollmentCount(student.clone()))
-            .unwrap_or(0)
-    }
 
-    fn increment_student_enrollment_count(env: &Env, student: &Address) {
-        let key = DataKey2::StudentEnrollmentCount(student.clone());
-        let count = Self::get_student_enrollment_count_internal(env, student)
-            .checked_add(1)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
-        Self::persist(env, &key, &count);
-    }
+
+
 
     fn is_btc_eth_token_internal(env: &Env, token: &Address) -> bool {
         env.storage()
@@ -9458,30 +9259,6 @@ impl HamplardContract {
         }
     }
 
-    /// Convert a u32 counter to a Soroban String (decimal representation).
-    /// Used for generating unique enrollment references.
-    fn counter_to_string(env: &Env, n: u32) -> String {
-        if n == 0 {
-            return String::from_str(env, "0");
-        }
-        let mut digits = [0u8; 10]; // u32 has at most 10 decimal digits
-        let mut len = 0;
-        let mut val = n;
-        while val > 0 {
-            digits[len] = b'0' + (val % 10) as u8;
-            val /= 10;
-            len += 1;
-        }
-        // Reverse in place
-        let mut i = 0;
-        while i < len / 2 {
-            let tmp = digits[i];
-            digits[i] = digits[len - 1 - i];
-            digits[len - 1 - i] = tmp;
-            i += 1;
-        }
-        String::from_bytes(env, &digits[..len])
-    }
 
     fn generate_arbitration_case_id(env: &Env, course_id: &String) -> String {
         let key = DataKey2::ArbitrationCaseCounter;
@@ -9522,8 +9299,7 @@ impl HamplardContract {
             Self::PERSISTENT_TTL_EXTEND_TO,
         );
 
-        Self::counter_to_string(env, counter)
-    }
+
 
     /// Split `total_amount` across the course's co-instructors according to
     /// their configured basis-point shares, then credit the remainder to the
@@ -9711,15 +9487,6 @@ impl HamplardContract {
         }
     }
 
-    fn migrate_course_record(env: &Env, key: &DataKey) {
-        let stored: Val = env
-            .storage()
-            .persistent()
-            .get(key)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
-        if Course::try_from_val(env, &stored).is_ok() {
-            return;
-        }
 
         let mut fields = Map::<Symbol, Val>::try_from_val(env, &stored)
             .unwrap_or_else(|_| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
@@ -9758,37 +9525,8 @@ impl HamplardContract {
         Self::persist(env, key, &course);
     }
 
-    /// Read an instructor's total course count.
-    ///
-    /// Reads the persistent counter, falling back to the legacy instance
-    /// entry for instructors whose counters were written before the
-    /// storage-layout migration. See `migrate_instructor_counters`.
-    fn read_instructor_course_count(env: &Env, instructor: &Address) -> u32 {
-        let key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
-        if let Some(count) = env.storage().persistent().get::<DataKey2, u32>(&key) {
-            return count;
-        }
-        env.storage()
-            .instance()
-            .get::<DataKey2, u32>(&DataKey2::InstructorCourseCountLegacy(instructor.clone()))
-            .unwrap_or(0)
-    }
 
-    /// Read an instructor's pending course count.
-    ///
-    /// Reads the persistent counter, falling back to the legacy instance
-    /// entry for instructors whose counters were written before the
-    /// storage-layout migration. See `migrate_instructor_counters`.
-    fn read_instructor_pending_course_count(env: &Env, instructor: &Address) -> u32 {
-        let key = DataKey2::InstructorPendingCountPersistent(instructor.clone());
-        if let Some(count) = env.storage().persistent().get::<DataKey2, u32>(&key) {
-            return count;
-        }
-        env.storage()
-            .instance()
-            .get::<DataKey2, u32>(&DataKey2::InstructorPendingCountLegacy(instructor.clone()))
-            .unwrap_or(0)
-    }
+
 
     /// Migration helper: move a batch of instructors' course counters from
     /// instance storage into persistent storage.
@@ -9842,102 +9580,11 @@ impl HamplardContract {
         }
     }
 
-    fn debit_instructor_earnings(env: &Env, instructor: &Address, token: &Address, amount: i128) {
-        let key = DataKey::InstructorEarnings(instructor.clone(), token.clone());
-        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        if amount > current {
-            soroban_sdk::panic_with_error!(&env, Error::InvalidWithdrawal);
-        }
-        let new_balance = current - amount;
-        if new_balance == 0 {
-            env.storage().persistent().remove(&key);
-            Self::remove_instructor_earning_token(env, instructor, token);
-        } else {
-            Self::persist(&env, &key, &new_balance);
-        }
-        // Refunds reduce the token-scoped lifetime net earnings accumulator.
-        // Withdrawals never touch this counter (#645).
-        let lifetime_key = DataKey::InstructorLifetimeEarnings(instructor.clone(), token.clone());
-        let current_lifetime: i128 = env.storage().persistent().get(&lifetime_key).unwrap_or(0);
-        let new_lifetime = current_lifetime.saturating_sub(amount);
-        if new_lifetime == 0 {
-            env.storage().persistent().remove(&lifetime_key);
-        } else {
-            env.storage().persistent().set(&lifetime_key, &new_lifetime);
-        }
 
-        // Decrement the token-scoped lifetime net earnings accumulator. Use a
-        // saturating subtraction so refunds for enrollments created before this
-        // key existed cannot be blocked by an unmigrated (zero) counter.
-        let lifetime_key = DataKey::InstructorLifetimeEarnings(instructor.clone(), token.clone());
-        let current_lifetime: i128 = env.storage().persistent().get(&lifetime_key).unwrap_or(0);
-        let new_lifetime = current_lifetime.saturating_sub(amount);
-        if new_lifetime == 0 {
-            env.storage().persistent().remove(&lifetime_key);
-        } else {
-            Self::persist(&env, &lifetime_key, &new_lifetime);
-        }
 
-        // Decrement the token-scoped lifetime net earnings accumulator. Use a
-        // saturating subtraction so refunds for enrollments created before this
-        // key existed cannot be blocked by an unmigrated (zero) counter.
-        let lifetime_key = DataKey::InstructorLifetimeEarnings(instructor.clone(), token.clone());
-        let current_lifetime: i128 = env.storage().persistent().get(&lifetime_key).unwrap_or(0);
-        let new_lifetime = current_lifetime.saturating_sub(amount);
-        if new_lifetime == 0 {
-            env.storage().persistent().remove(&lifetime_key);
-        } else {
-            Self::persist(&env, &lifetime_key, &new_lifetime);
-        }
 
-        // Decrement total outstanding instructor earnings for this token
-        let outstanding_key = DataKey2::TotalInstructorEarnings(token.clone());
-        let current_outstanding: i128 = env.storage().instance().get(&outstanding_key).unwrap_or(0);
-        let new_outstanding = current_outstanding.saturating_sub(amount);
-        if new_outstanding == 0 {
-            env.storage().instance().remove(&outstanding_key);
-        } else {
-            env.storage()
-                .instance()
-                .set(&outstanding_key, &new_outstanding);
-        }
-    }
 
-    /// Ensure `token` is present in `instructor`'s non-zero earning tokens set.
-    fn add_instructor_earning_token(env: &Env, instructor: &Address, token: &Address) {
-        let key = DataKey2::InstructorEarningTokens(instructor.clone());
-        let mut tokens: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(env));
-        if !tokens.contains(token) {
-            tokens.push_back(token.clone());
-            Self::persist(env, &key, &tokens);
-        }
-    }
 
-    /// Remove `token` from `instructor`'s non-zero earning tokens set.
-    fn remove_instructor_earning_token(env: &Env, instructor: &Address, token: &Address) {
-        let key = DataKey2::InstructorEarningTokens(instructor.clone());
-        if let Some(tokens) = env
-            .storage()
-            .persistent()
-            .get::<DataKey2, Vec<Address>>(&key)
-        {
-            let mut updated = Vec::new(env);
-            for t in tokens.iter() {
-                if t != *token {
-                    updated.push_back(t);
-                }
-            }
-            if updated.is_empty() {
-                env.storage().persistent().remove(&key);
-            } else {
-                Self::persist(env, &key, &updated);
-            }
-        }
-    }
 
     fn refund_enrollment(
         env: &Env,
@@ -10018,35 +9665,7 @@ impl HamplardContract {
         }
     }
 
-    /// Add to the per-token arbitration fee reserve.
-    fn credit_arbitration_fees_held(env: &Env, token: &Address, amount: i128) {
-        let key = DataKey2::ArbitrationFeesHeld(token.clone());
-        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        let new_balance = current
-            .checked_add(amount)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
-        env.storage().persistent().set(&key, &new_balance);
-        env.storage().persistent().extend_ttl(
-            &key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-    }
 
-    /// Release from the per-token arbitration fee reserve.
-    fn debit_arbitration_fees_held(env: &Env, token: &Address, amount: i128) {
-        let key = DataKey2::ArbitrationFeesHeld(token.clone());
-        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        if amount > current {
-            soroban_sdk::panic_with_error!(&env, Error::InconsistentState);
-        }
-        let new_balance = current - amount;
-        if new_balance == 0 {
-            env.storage().persistent().remove(&key);
-        } else {
-            env.storage().persistent().set(&key, &new_balance);
-        }
-    }
 
     /// Load an instructor's reputation stats, apply `f`, and persist the result.
     fn update_instructor_stats<F: FnOnce(&mut InstructorStats)>(
