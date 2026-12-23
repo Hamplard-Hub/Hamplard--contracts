@@ -206,13 +206,6 @@ mod admin;
 soroban_sdk::contractmeta!(key = "version", val = "0.1.0");
 soroban_sdk::contractmeta!(key = "repo", val = "https://github.com/Hamplard-Hub/Hamplard--contracts");
 
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
-#[repr(u32)]
-pub enum HamplardError {
-    CourseNotActive = 1,
-    TokenNotApproved = 2,
-}
 /// Number of ledgers to extend the instance TTL by on user activity.
 const INSTANCE_TTL_EXTEND: u32 = 100_000;
 /// Threshold below which the instance TTL is extended.
@@ -1232,6 +1225,20 @@ pub enum DataKey2 {
     PendingAdminExpiresAt,
     /// Decimal precision for an approved token address.
     ApprovedTokenDecimals(Address),
+    /// Pending co-instructor invitation list for a course (addresses awaiting acceptance).
+    PendingCoInstructorList(String),
+    /// Pending co-instructor invitation for a specific (course_id, address) pair.
+    PendingCoInstructor(String, Address),
+    /// Accumulated (un-swept) platform fees held in-contract for a token.
+    PlatformFeesAccumulated(Address),
+    /// Hot enrollment/revenue counters for a course, keyed by course ID.
+    CourseStats(String),
+    /// Monotonically increasing counter for generating unique arbitration case IDs.
+    ArbitrationCaseCounter,
+    /// Ledger sequence at which a pending admin-transfer proposal expires.
+    PendingAdminExpiresAt,
+    /// Decimal precision for an approved token address.
+    ApprovedTokenDecimals(Address),
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -1440,6 +1447,9 @@ impl HamplardContract {
     const MAX_TAG_LENGTH: u32 = 32;
     /// Threshold for circuit breaker (number of consecutive enrollment failures before auto-pause)
     const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+    /// Number of consecutive enrollment payment failures before the circuit-breaker
+    /// auto-pauses the course to protect students from a broken token contract.
+    const CIRCUIT_BREAKER_THRESHOLD: u32 = 10;
     /// Number of consecutive enrollment payment failures before the circuit-breaker
     /// auto-pauses the course to protect students from a broken token contract.
     const CIRCUIT_BREAKER_THRESHOLD: u32 = 10;
@@ -4073,6 +4083,8 @@ impl HamplardContract {
             Some(&course.instructor),
             course_id.clone(),
             student.clone(),
+            course_id.clone(),
+            student.clone(),
         );
 
         (course.price, platform_fee, instructor_share)
@@ -4631,6 +4643,8 @@ impl HamplardContract {
             Some(&course.instructor),
             course_id.clone(),
             student.clone(),
+            course_id.clone(),
+            student.clone(),
         );
 
         // Fetch treasury, applying any pending treasury update if effective
@@ -4837,6 +4851,8 @@ impl HamplardContract {
             is_new_customer,
             is_btc_eth,
             Some(&course.instructor),
+            course_id.clone(),
+            student.clone(),
             course_id.clone(),
             student.clone(),
         );
@@ -8798,7 +8814,7 @@ impl HamplardContract {
         }
 
         if !Self::is_token_approved(env.clone(), token.clone()) {
-            soroban_sdk::panic_with_error!(&env, HamplardError::TokenNotApproved);
+            soroban_sdk::panic_with_error!(&env, Error::TokenNotApproved);
         }
 
         let token_client = token::Client::new(&env, &token);
@@ -11205,6 +11221,8 @@ impl HamplardContract {
             None,
             String::from_str(&env, ""),
             student,
+            String::from_str(&env, ""),
+            student,
         )
     }
 
@@ -11273,6 +11291,8 @@ impl HamplardContract {
         instructor: Option<&Address>,
         course_id: String,
         student: Address,
+        course_id: String,
+        student: Address,
     ) -> RiskFeeApplied {
         let configured_fee_bps = Self::get_fee_config(env.clone(), token.clone()).fee_bps;
         let base_fee_bps = instructor
@@ -11288,6 +11308,8 @@ impl HamplardContract {
                 effective_fee_bps: base_fee_bps,
                 platform_fee: 0,
                 course_id: course_id.unwrap_or_default(),
+                student,
+                course_id,
                 student,
                 course_id,
                 student,
@@ -11316,6 +11338,8 @@ impl HamplardContract {
             effective_fee_bps,
             platform_fee,
             course_id: course_id.unwrap_or_default(),
+            student,
+            course_id,
             student,
             course_id,
             student,
@@ -11359,6 +11383,8 @@ impl HamplardContract {
         instructor: Option<&Address>,
         course_id: String,
         student: Address,
+        course_id: String,
+        student: Address,
     ) -> (i128, i128) {
         let (net_amount, platform_fee, breakdown) = Self::calculate_enrollment_split(
             env,
@@ -11370,6 +11396,8 @@ impl HamplardContract {
             is_new_customer,
             is_btc_eth,
             instructor,
+            course_id,
+            student,
             course_id,
             student,
         );
@@ -11397,6 +11425,8 @@ impl HamplardContract {
         instructor: Option<&Address>,
         course_id: String,
         student: Address,
+        course_id: String,
+        student: Address,
     ) -> (i128, i128, Option<RiskFeeApplied>) {
         if amount <= 0 {
             return (0, 0, None);
@@ -11419,6 +11449,8 @@ impl HamplardContract {
             is_new_customer,
             is_btc_eth,
             instructor,
+            course_id,
+            student,
             course_id,
             student,
         );
@@ -11472,7 +11504,7 @@ impl HamplardContract {
             && course.status != CourseStatus::Paused
             && course.status != CourseStatus::Archived
         {
-            soroban_sdk::panic_with_error!(&env, HamplardError::CourseNotActive);
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotActive);
         }
 
         if !env
@@ -11480,7 +11512,7 @@ impl HamplardContract {
             .instance()
             .has(&DataKey::ApprovedToken(course.token.clone()))
         {
-            soroban_sdk::panic_with_error!(&env, HamplardError::TokenNotApproved);
+            soroban_sdk::panic_with_error!(&env, Error::TokenNotApproved);
         }
 
         // Reject duplicate open cases for the same (caller, course_id) pair.
