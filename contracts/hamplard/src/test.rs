@@ -23760,3 +23760,121 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
         assert_eq!(failures, 0);
     });
 }
+
+
+#[test]
+fn content_history_tracks_enrollment_completion_and_reenrollment() {
+    let (env, contract_id, token_id, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let id = String::from_str(&env, "versioned-course");
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "versioned-course",
+        0,
+    );
+    let student = Address::generate(&env);
+    client.enroll(&student, &id, &i128::MAX);
+    let original = client.get_enrollment(&student, &id).unwrap();
+    assert_eq!(
+        client
+            .get_enrollment_content_versions(&original.enrollment_ref)
+            .unwrap()
+            .enrolled_version,
+        Some(1)
+    );
+    env.ledger().with_mut(|l| l.sequence_number += 1);
+    client.update_content_hash(&instructor, &id, &BytesN::from_array(&env, &[2; 32]));
+    client.mark_completed(
+        &admin,
+        &student,
+        &id,
+        &Some(BytesN::from_array(&env, &[9; 32])),
+    );
+    assert_eq!(
+        client.get_enrollment_content_versions(&original.enrollment_ref),
+        Some(EnrollmentContentVersions {
+            enrolled_version: Some(1),
+            completed_version: Some(2),
+        })
+    );
+    client.re_enroll(&student, &id, &i128::MAX);
+    let next = client.get_enrollment(&student, &id).unwrap();
+    assert_ne!(original.enrollment_ref, next.enrollment_ref);
+    assert_eq!(
+        client
+            .get_enrollment_content_versions(&next.enrollment_ref)
+            .unwrap()
+            .enrolled_version,
+        Some(2)
+    );
+    let history = client.get_content_history(&id, &0, &50);
+    assert_eq!(client.get_content_history_count(&id), 2);
+    assert_eq!(
+        history.get(0).unwrap().content_hash,
+        BytesN::from_array(&env, &[1; 32])
+    );
+    assert_eq!(
+        history.get(1).unwrap().content_hash,
+        BytesN::from_array(&env, &[2; 32])
+    );
+    assert_eq!(
+        client
+            .get_enrollment_content_versions(&original.enrollment_ref)
+            .unwrap()
+            .completed_version,
+        Some(2)
+    );
+}
+
+#[test]
+fn content_history_batch_enrollment_records_each_course_version() {
+    let (env, contract_id, token_id, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let first = String::from_str(&env, "history-batch-a");
+    let second = String::from_str(&env, "history-batch-b");
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "history-batch-a",
+        0,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "history-batch-b",
+        0,
+    );
+    client.update_content_hash(&instructor, &second, &BytesN::from_array(&env, &[2; 32]));
+    let student = Address::generate(&env);
+    client.batch_enroll(
+        &student,
+        &soroban_sdk::vec![&env, first.clone(), second.clone()],
+        &i128::MAX,
+    );
+    let a = client.get_enrollment(&student, &first).unwrap();
+    let b = client.get_enrollment(&student, &second).unwrap();
+    assert_eq!(
+        client
+            .get_enrollment_content_versions(&a.enrollment_ref)
+            .unwrap()
+            .enrolled_version,
+        Some(1)
+    );
+    assert_eq!(
+        client
+            .get_enrollment_content_versions(&b.enrollment_ref)
+            .unwrap()
+            .enrolled_version,
+        Some(2)
+    );
+}
