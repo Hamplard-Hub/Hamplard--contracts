@@ -171,6 +171,8 @@ pub enum Error {
     InvalidModerationReason = 76,
     TokenNotApproved = 77,
     TreasuryUpdatePending = 78,
+    /// register_instructor() received an all-zero profile hash.
+    InvalidInstructorProfile = 79,
 }
 
 impl From<Error> for soroban_sdk::Error {
@@ -878,7 +880,8 @@ pub enum DataKey {
     UpgradeTimelock,
     /// Waitlist for a course - ordered list of student addresses waiting for enrollment
     CourseWaitlist(String),
-    /// Global registry of all instructor addresses who have registered courses
+    /// Global registry of instructor addresses who registered a profile
+    /// (#997) or a course
     InstructorRegistry,
     /// Archived course records by course ID, stored to enforce cooldown
     /// period before the same course ID can be re-registered.
@@ -981,6 +984,12 @@ pub enum DataKey2 {
     CourseCount,
     /// Course ID at position `u32` in an instructor's course list (#396).
     InstructorCourseIndex(Address, u32),
+    /// Off-chain instructor profile commitment set by
+    /// `register_instructor()` before (or after) publishing a course (#997).
+    InstructorProfile(Address),
+    /// Position of an instructor in the global `InstructorRegistry` list,
+    /// so registry membership is indexed instead of only list-scanned (#997).
+    InstructorRegistryIndex(Address),
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -1451,6 +1460,66 @@ impl HamplardContract {
         input.clone()
     }
 
+    /// Register (or update) an instructor profile before publishing (#997).
+    ///
+    /// Instructors previously appeared in `InstructorRegistry` only when
+    /// they registered their first course. Calling this first records the
+    /// instructor in the same registry — indexed by
+    /// `DataKey2::InstructorRegistryIndex` — and stores `profile_hash`, a
+    /// 32-byte commitment to the off-chain profile (bio, credentials,
+    /// verification documents) that indexers and the frontend can resolve
+    /// and verify against.
+    ///
+    /// Calling again with a new hash updates the profile in place; the
+    /// registry entry is never duplicated. The instructor must sign, a
+    /// frozen instructor cannot register or update a profile, and an
+    /// all-zero hash is rejected as it commits to nothing.
+    ///
+    /// Emits `instructor_registered` with topics
+    /// `("instructor_registered", instructor)` and data
+    /// `(instructor, instructor, ledger_seq, profile_hash,
+    /// registry_entry_created)`, where `registry_entry_created` is `true`
+    /// only when this call added the instructor to the registry.
+    pub fn register_instructor(env: Env, instructor: Address, profile_hash: BytesN<32>) {
+        instructor.require_auth();
+
+        if profile_hash.to_array().iter().all(|&b| b == 0) {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidInstructorProfile);
+        }
+        if Self::is_instructor_frozen_internal(&env, &instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+
+        let registry_entry_created = Self::ensure_instructor_indexed(&env, &instructor);
+        Self::persist(
+            &env,
+            &DataKey2::InstructorProfile(instructor.clone()),
+            &profile_hash,
+        );
+
+        let ledger_seq = env.ledger().sequence();
+        env.events().publish(
+            (Symbol::new(&env, "instructor_registered"), instructor.clone()),
+            (
+                instructor.clone(),
+                instructor,
+                ledger_seq,
+                profile_hash,
+                registry_entry_created,
+            ),
+        );
+    }
+
+    /// Get the profile hash an instructor registered with
+    /// `register_instructor()`, or `None` if they have not registered a
+    /// profile yet (including instructors who only appear in the registry
+    /// because they registered a course).
+    pub fn get_instructor_profile(env: Env, instructor: Address) -> Option<BytesN<32>> {
+        let key = DataKey2::InstructorProfile(instructor);
+        Self::extend_persistent_ttl_if_exists(&env, &key);
+        env.storage().persistent().get(&key)
+    }
+
     pub fn register_course(
         env: Env,
         instructor: Address,
@@ -1661,26 +1730,9 @@ impl HamplardContract {
             &course_id,
         );
 
-        // Add instructor to global registry if first course
-        let mut registry: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::InstructorRegistry)
-            .unwrap_or_else(|| Vec::new(&env));
-
-        // Check if instructor already exists in registry
-        let mut exists = false;
-        for i in 0..registry.len() {
-            if registry.get(i).unwrap() == instructor {
-                exists = true;
-                break;
-            }
-        }
-
-        if !exists {
-            registry.push_back(instructor.clone());
-            Self::persist(&env, &DataKey::InstructorRegistry, &registry);
-        }
+        // Add instructor to the global registry (indexed) if this is their
+        // first course and they did not already register a profile (#997).
+        Self::ensure_instructor_indexed(&env, &instructor);
 
         // Topics stay `(course_registered, course_id)` so existing course-scoped
         // subscriptions keep working; the data payload now carries everything
@@ -7264,7 +7316,8 @@ impl HamplardContract {
             })
     }
 
-    /// Get the global list of all instructors who have registered courses.
+    /// Get the global list of all registered instructors: those who called
+    /// `register_instructor()` (#997) and those who registered a course.
     /// This list is permissionlessly readable; the `admin` argument is
     /// retained for client compatibility and is ignored.
     ///
@@ -7986,6 +8039,39 @@ impl HamplardContract {
             Self::PERSISTENT_TTL_THRESHOLD,
             Self::PERSISTENT_TTL_EXTEND_TO,
         );
+    }
+
+    /// Ensure `instructor` is present in the global `InstructorRegistry`
+    /// list and indexed by `DataKey2::InstructorRegistryIndex` (#997).
+    ///
+    /// Returns `true` when this call created the registry entry. Entries
+    /// written before the index existed are found by scanning the list
+    /// once and backfilled, so the index and the list never disagree.
+    fn ensure_instructor_indexed(env: &Env, instructor: &Address) -> bool {
+        let index_key = DataKey2::InstructorRegistryIndex(instructor.clone());
+        if env.storage().persistent().has(&index_key) {
+            Self::extend_persistent_ttl_if_exists(env, &index_key);
+            return false;
+        }
+
+        let mut registry: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::InstructorRegistry)
+            .unwrap_or_else(|| Vec::new(env));
+
+        for i in 0..registry.len() {
+            if registry.get(i).unwrap() == *instructor {
+                Self::persist(env, &index_key, &i);
+                return false;
+            }
+        }
+
+        let index = registry.len();
+        registry.push_back(instructor.clone());
+        Self::persist(env, &DataKey::InstructorRegistry, &registry);
+        Self::persist(env, &index_key, &index);
+        true
     }
 
     /// Extend the persistent storage TTL of `key` if it exists.
