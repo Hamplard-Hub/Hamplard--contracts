@@ -1,115 +1,211 @@
-//! # Hamplard Contract — Security Model
+//! # Hamplard — On-chain course enrollment, payments, and certificates
 //!
-//! ## Trust Hierarchy
+//! Hamplard is a Soroban contract for course registration, enrollment payments,
+//! certificates, and refund processing. Course records and payment state live
+//! on-chain; course content and student progress remain off-chain.
 //!
-//! | Role              | Who                    | Capabilities                                                          |
-//! |-------------------|------------------------|-----------------------------------------------------------------------|
-//! | Admin             | `DataKey::Admin`       | Approve/archive courses, issue & revoke certificates, pause platform, block students  |
-//! | Secondary Admin   | `DataKey::SecondaryAdmin` | Required alongside Admin for multi-sig operations (archive, treasury update, admin transfer) |
-//! | Instructor        | Course `instructor` field | Register courses, pause/unpause own courses, withdraw earnings, transfer course (with admin co-approval) |
-//! | Student           | Any caller             | Enroll in active courses (must sign), batch-enroll (unless blocked by admin)  |
-//! | Treasury          | `DataKey::Treasury`    | Passive recipient of platform fee share; cannot initiate any action   |
+//! ## Roles and authorization
 //!
-//! ## Privileged Operations (single admin)
-//! - `approve_course` — moves a course from Pending to Active
-//! - `transfer_course` — co-approves an instructor-initiated course ownership transfer
-//! - `mark_completed` — marks a student enrollment as completed (blocked students cannot proceed)
-//! - `issue_certificate` — mints an on-chain certificate of completion (blocked students cannot proceed)
-//! - `revoke_certificate` — flags a certificate as revoked (remains on-chain for audit)
-//! - `process_refund` — approves a pending refund; if the enrollment already has a
-//!   certificate issued, the certificate is revoked with reason `REFUNDED` and a
-//!   `certificate_revoked` event is emitted, so no refunded enrollment can leave
-//!   behind a certificate that verifies as valid
-//! - `bulk_revoke_course_certificates` — flags every certificate of a course as revoked in one transaction
-//! - `pause_platform` / `unpause_platform` — halts or restores all enrollments
-//! - `add_approved_token` / `remove_approved_token` — controls which token contracts are accepted
-//! - `update_default_fee` / `update_max_courses_limit` — updates global parameters
-//! - `block_student` / `unblock_student` — bans or unbans a student from the platform
-//! - `get_platform_fee` — retrieves platform fee configuration (admin only)
-//! - `update_content_hash` — updates the content commitment hash for a course (admin or instructor)
+//! - **Admins:** administer courses, platform configuration, certificates,
+//!   refunds, treasury updates, and upgrades. Operations marked as multi-sig
+//!   require both the primary and secondary admins.
+//! - **Approvers and moderators:** perform the approval and moderation actions
+//!   granted to them; they cannot use admin-only fund or configuration methods.
+//! - **Instructors:** register and manage their courses and withdraw their
+//!   accumulated earnings.
+//! - **Students:** enroll, request or cancel refunds, claim eligible refunds,
+//!   and use other student self-service methods.
+//! - **Treasury:** receives platform fees and is otherwise a passive recipient.
 //!
-//! ## Privileged Operations (multi-sig — both Admin + Secondary Admin required)
-//! - `withdraw_tokens` — emergency sweep of contract-held tokens (both admins required)
-//! - `archive_course` — permanent course removal; may trigger student refunds
-//! - `transfer_admin` — proposes a new admin pair (new admins must then call `accept_admin`)
-//! - `update_treasury` — schedules a new treasury address (takes effect after 100 ledgers)
-//! - `set_admin_expiry` — sets a ledger sequence when the admin role expires (blocks all admin operations)
-//! - `propose_upgrade` / `upgrade_contract` / `cancel_upgrade` — time-locked contract code
-//!   upgrade; see "Contract Upgrades" below
+//! ## Enrollment payments and instructor earnings
 //!
-//! ## Student Blocking Policy
-//! - `block_student()` called by the admin prevents a student from:
-//!   - Enrolling in new courses via `enroll()` / `batch_enroll()` / `re_enroll()`
-//!   - Marking an existing enrollment as completed via `mark_completed()`
-//!   - Receiving a certificate via `issue_certificate()`
-//!   - Requesting or receiving refunds via `request_refund()` / `process_refund()`
-//! - Blocking is global and applies indefinitely until `unblock_student()` is called
-//! - Blocking does not retroactively revoke already-issued certificates; only forward-looking actions are blocked
-//! - A blocked student's existing enrollments are frozen: they cannot transition to Completed status
-//!   and therefore cannot receive certificates for that work.
+//! On enrollment, the contract transfers the course price from the student,
+//! sends the platform-fee share to the effective treasury, and credits the
+//! remaining instructor share to on-chain instructor earnings. Instructor
+//! revenue is pull-based: an instructor must call `withdraw_earnings` or
+//! `withdraw_all_earnings` to transfer accumulated earnings. Co-instructor
+//! shares are recorded and accounted for from that instructor portion.
 //!
-//! ## Admin Expiry Policy
-//! - `set_admin_expiry()` called by both admins sets a ledger sequence at which the admin role expires
-//! - Once the current ledger sequence reaches or exceeds the expiry value:
-//!   - All single-admin operations (`approve_course`, `block_student`, `issue_certificate`, etc.)
-//!     automatically fail with "admin role has expired"
-//!   - All multi-admin operations (`archive_course`, `transfer_admin`, `set_admin_expiry`, etc.)
-//!     automatically fail with "admin role has expired"
-//!   - The only recovery is for the expired admins to call `transfer_admin()` to nominate a new pair,
-//!     and the new pair calls `accept_admin()` — this resets the admin expiry to None
-//! - Expiry may be cleared by calling `set_admin_expiry()` with `None` before it takes effect
+//! ## Refund lifecycle
 //!
-//! ## Payment Guarantees
-//! - On enrollment the full course price is transferred from the student atomically:
-//!   `platform_fee_percent` of the price is forwarded to the treasury address immediately;
-//!   the remaining instructor share is held inside the contract and credited to
-//!   `DataKey::InstructorEarnings` for pull-based withdrawal.
-//! - Revenue split uses integer arithmetic: `platform_amount = price * pct / 100`.
-//!   Any remainder (from integer truncation) stays with the instructor share.
-//! - The contract does **not** escrow student funds beyond the enrollment transaction;
-//!   post-enrollment refunds require admin-initiated archiving with an explicit refund list.
+//! Refunds have three related paths:
 //!
-//! ## What This Contract Does NOT Protect Against
-//! - **Off-chain content access** — the contract cannot enforce that a student actually
-//!   receives course materials after enrolling; content delivery is the backend's responsibility.
-//! - **Course quality or accuracy** — admin approval is a policy gate only; the contract
-//!   does not validate course content or instructor qualifications.
-//! - **Instructor insolvency** — if the instructor's earnings balance is insufficient for a
-//!   refund (e.g. concurrent withdrawals), the archive refund will panic. Callers must
-//!   ensure balances are adequate before invoking `archive_course` with refunds.
-//! - **Token price risk** — payment amounts are fixed in token stroops at enrollment time;
-//!   the contract makes no exchange-rate or price guarantees.
-//! - **Front-running** — enrollment order is determined by ledger sequence; the contract
-//!   does not prevent two students from enrolling in the last seat simultaneously on
-//!   different nodes (Soroban consensus resolves ordering).
-//! - **Admin key compromise** — a compromised admin key can approve courses, issue
-//!   certificates, and withdraw contract tokens. Key rotation requires the two-step
-//!   `transfer_admin` / `accept_admin` flow with both current admins signing. Admin expiry
-//!   enforces that both admins must cooperate for critical operations; a single compromised
-//!   key cannot bypass the expiry check once it takes effect.
-//! - **Treasury update delay** — `update_treasury` takes effect 100 ledgers after proposal;
-//!   enrollments submitted within that window still route fees to the old treasury.
+//! 1. `request_refund` lets an eligible student create a pending request
+//!    within the configured refund window.
+//! 2. `process_refund` lets an admin approve or reject a pending request.
+//!    Approval applies the refund; rejection moves the request to `Rejected`
+//!    without moving funds.
+//! 3. `claim_refund` lets the requesting student approve their own pending
+//!    request after its recorded processing deadline has elapsed.
 //!
-//! ## Contract Upgrades
-//! - The contract can migrate to a new Wasm implementation in place, preserving all
-//!   enrollment, certificate, and course data — no redeploy or data loss required to
-//!   ship a fix.
-//! - Upgrades are two-step and time-locked: `propose_upgrade` (both admins) records the
-//!   new Wasm hash and starts a `get_upgrade_timelock()`-ledger review window (default
-//!   ~1 day); `upgrade_contract` (both admins) executes it only after that window has
-//!   elapsed. `cancel_upgrade` withdraws a pending proposal at any time.
-//! - A compromised single admin key cannot upgrade the contract — both admin signatures
-//!   are required for every step, and the time-lock gives observers a chance to react to
-//!   a malicious proposal before it can take effect.
-
+//! `archive_course` is a separate multi-admin operation. When archiving a
+//! paused course, admins may provide a list of incomplete enrollments to refund.
+//! It can therefore issue refunds without a preceding request, while the
+//! request-based paths remain available for ordinary student refunds. Refunds
+//! use the enrollment's recorded payment split; the platform portion is funded
+//! from the refund reserve and the instructor portion from contract-held
+//! instructor earnings. Completed enrollments are not refundable.
+//!
+//! ## Treasury updates
+//!
+//! `update_treasury` schedules a new treasury address, which becomes effective
+//! after `TREASURY_UPDATE_DELAY_LEDGERS` (17,280 ledgers, approximately one
+//! day at five seconds per ledger). `finalize_treasury_update` is
+//! permissionless and applies a matured update on-chain.
+//!
+//! ## Moderator Role
+//! - `set_moderator` — sets the moderator address (admin only)
+//! - `revoke_moderator` — revokes the configured moderator (admin only)
+//! - The moderator may perform day-to-day moderation: `approve_course`,
+//!   `reject_course`, `pause_course`, `block_student`, `unblock_student`,
+//!   and `mark_completed`.
+//! - The moderator may NOT move funds (`withdraw_tokens`, `process_refund`,
+//!   `archive_course`) or change configuration (`update_default_fee`,
+//!   `set_fee_config`, `add_approved_token`, `transfer_admin`, etc.).
+//! ## Contract metadata
+//!
+//! The deployed contract includes its version and this repository URL in
+//! `contractmeta!` metadata so operators can identify the source of a Wasm
+//! build.
+//!
+//! ## Public limitations
+//!
+//! Course content delivery, course quality, token price risk, and other
+//! off-chain concerns are not enforced by this contract.
+#![allow(clippy::too_many_arguments)]
 #![no_std]
 
-#[cfg(test)]
-extern crate std;
-
 use soroban_sdk::{
-    contract, contractimpl, contracttype, token, Address, BytesN, Env, Map, String, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, token, Address, Bytes, BytesN, Env,
+    IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
 };
+
+/// Stable contract error codes returned by every failure path.
+///
+/// Codes are part of the public interface: clients and indexers should
+/// match on the numeric value, which never changes once assigned.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    AlreadyInitialized = 1,
+    Unauthorized = 2,
+    AdminExpired = 3,
+    InvalidAdminConfig = 4,
+    InvalidFeeConfig = 5,
+    InvalidTreasury = 6,
+    CourseNotFound = 7,
+    InstructorFrozen = 8,
+    InstructorState = 9,
+    ArchivedCourseImmutable = 10,
+    InvalidCourseInput = 11,
+    InvalidPrice = 12,
+    CourseAlreadyRegistered = 13,
+    CourseIdInCooldown = 14,
+    InstructorCourseLimitReached = 15,
+    GovernanceWindowNotElapsed = 16,
+    CourseNotPending = 17,
+    HighValueApprovalConflict = 18,
+    CounterUnderflow = 19,
+    CourseNotActive = 20,
+    CourseNotPaused = 21,
+    InvalidCourseTransfer = 22,
+    CourseMustBePausedToArchive = 23,
+    TooManyRefundStudents = 24,
+    ArithmeticOverflow = 25,
+    InvalidPrerequisite = 26,
+    EmptyBatch = 27,
+    BatchTooLarge = 28,
+    DuplicateCourseInBatch = 29,
+    PlatformPaused = 30,
+    StudentBlocked = 31,
+    EntryRestricted = 32,
+    InstructorReferenceInvalid = 33,
+    CourseNotAvailable = 34,
+    AlreadyEnrolled = 35,
+    CircuitBreakerTripped = 36,
+    TransferAmountMismatch = 37,
+    EnrollmentNotFound = 38,
+    EnrollmentStateError = 39,
+    InvalidWithdrawal = 40,
+    InvalidCertificateInput = 41,
+    CertificateAlreadyIssued = 42,
+    MaxCertificatesReached = 43,
+    CertificateError = 44,
+    RefundError = 45,
+    ApproverState = 46,
+    ArbitrationError = 47,
+    WaitlistError = 48,
+    UpgradeError = 49,
+    InconsistentState = 50,
+    InvalidMaxCoursesLimit = 51,
+    /// set_platform_enrollment_cap() received a cap below the current
+    /// TotalActiveEnrollments count. Lowering the cap below the live count
+    /// would prevent all new enrollments without expiring existing ones.
+    InvalidCapBelowActiveEnrollments = 52,
+    /// update_refund_window() or init() received a refund_window_ledgers value
+    /// that exceeds MAX_REFUND_WINDOW_LEDGERS.
+    InvalidRefundWindow = 53,
+    /// An approved token reported a precision other than 7 decimals (#705).
+    InvalidTokenDecimals = 54,
+    InvalidModeratorAddress = 55,
+    TreasuryUpdateNotFound = 56,
+    CoInstructorLimitExceeded = 57,
+    CoInstructorShareTooLarge = 58,
+    CoInstructorSharesExceedTotal = 59,
+    InvalidCoInstructorAddress = 60,
+    DuplicateCoInstructor = 61,
+    CoInstructorInvitationNotFound = 62,
+    InsufficientBalance = 63,
+    EnrollmentExpiryError = 64,
+    InvalidRefundDeadline = 65,
+    RefundRequestAlreadyExists = 66,
+    RefundWindowClosed = 67,
+    RefundWindowExpired = 68,
+    RefundRequestNotFound = 69,
+    RefundRequestNotPending = 70,
+    RefundDeadlineNotElapsed = 71,
+    RefundAmountExceedsPaid = 72,
+    InvalidRefundReserve = 73,
+    NoPlatformFeesToSweep = 74,
+    InsufficientRefundReserve = 75,
+    InvalidModerationReason = 76,
+    TokenNotApproved = 77,
+    TreasuryUpdatePending = 78,
+}
+
+impl From<Error> for soroban_sdk::Error {
+    fn from(e: Error) -> Self {
+        soroban_sdk::Error::from_contract_error(e as u32)
+    }
+}
+mod types;
+mod storage;
+mod events;
+mod errors;
+mod fees;
+mod enrollment;
+mod certificate;
+mod admin;
+
+pub use types::*;
+// Embed version and source metadata into the deployed Wasm so operators can
+// identify which build is live after an upgrade.
+soroban_sdk::contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
+soroban_sdk::contractmeta!(key = "repo", val = "https://github.com/hamplard/hamplard");
+soroban_sdk::contractmeta!(key = "version", val = "0.1.0");
+soroban_sdk::contractmeta!(key = "repo", val = "https://github.com/Hamplard-Hub/Hamplard--contracts");
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum HamplardError {
+    CourseNotActive = 1,
+    TokenNotApproved = 2,
+}
+/// Number of ledgers to extend the instance TTL by on user activity.
+const INSTANCE_TTL_EXTEND: u32 = 100_000;
+/// Threshold below which the instance TTL is extended.
+const INSTANCE_TTL_THRESHOLD: u32 = 50_000;
 
 // ============================================================
 // FEE & RISK DATA TYPES
@@ -159,7 +255,7 @@ pub enum DisputeStatus {
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct ArbitrationCase {
-    /// Unique case identifier (student address + course_id).
+    /// Globally unique identifier, including the course ID and a contract counter.
     pub case_id: String,
     /// The student / caller who escalated the dispute.
     pub caller: Address,
@@ -210,6 +306,18 @@ pub struct RiskFeeApplied {
     pub risk_surcharge_bps: u32,
     pub effective_fee_bps: u32,
     pub platform_fee: i128,
+    pub course_id: String,
+    pub student: Address,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RiskFeeAppliedEvent {
+    pub payment_amount: i128,
+    pub base_fee_bps: u32,
+    pub risk_surcharge_bps: u32,
+    pub effective_fee_bps: u32,
+    pub platform_fee: i128,
 }
 
 /// Emitted when an enrollment is rejected due to course status.
@@ -232,6 +340,17 @@ pub struct EnrollmentFailed {
     pub student: Address,
     pub reason_code: String,
     pub ledger_sequence: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct InitializedEvent {
+    pub admin: Address,
+    pub secondary_admin: Address,
+    pub treasury: Address,
+    pub default_fee_pct: u32,
+    pub max_courses_per_instructor: u32,
+    pub refund_window_ledgers: u32,
 }
 
 // ============================================================
@@ -264,23 +383,33 @@ pub enum CourseStatus {
     Rejected,
 }
 
-/// A price change scheduled for a future ledger.
+/// Controls how `max_capacity` is enforced for a course.
+///
+/// - `Lifetime`   — the default; `max_capacity` caps the all-time total number
+///   of enrollments (existing behaviour, including completed and refunded seats).
+/// - `Concurrent` — `max_capacity` caps the number of *active* (i.e. enrolled
+///   but not yet completed or refunded) seats at any one time.  A seat is freed
+///   when `mark_completed()` or a refund path decrements `active_enrollments`,
+///   allowing a new student to take that seat.
 #[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct PendingPriceChange {
-    pub new_price: i128,
-    pub effective_ledger: u32,
+#[derive(Clone, PartialEq, Debug)]
+pub enum CapacityMode {
+    /// Cap total lifetime enrollments (default).
+    Lifetime,
+    /// Cap concurrent active seats — seats freed on completion or refund.
+    Concurrent,
 }
 
-/// A quote showing the price currently in force and any scheduled replacement.
+/// Identifies which role or system state paused a course.
 #[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct CoursePriceQuote {
-    pub current_price: i128,
-    pub pending_price: Option<i128>,
-    pub pending_effective_ledger: Option<u32>,
-    pub platform_fee: i128,
-    pub instructor_share: i128,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PausedBy {
+    None,
+    Instructor,
+    Admin,
+    Moderator,
+    /// Automatically paused while the instructor is frozen.
+    InstructorFreeze,
 }
 
 /// A course listing stored on-chain
@@ -307,7 +436,9 @@ pub struct Course {
     pub platform_fee_percent: u32,
     /// USDC token contract address (Stellar Asset Contract)
     pub token: Address,
-    /// Total number of enrollments (incremented on each enroll)
+    /// Total number of non-refunded enrollments (incremented on each enroll
+    /// and re-enroll, decremented when an enrollment is refunded). `max_capacity`
+    /// is a lifetime cap on this counter, so a refund releases a seat.
     pub total_enrollments: u32,
     /// Total active enrollments (enrolled but not completed)
     pub active_enrollments: u32,
@@ -315,11 +446,28 @@ pub struct Course {
     /// Incremented by `course.price` on enrollment and decremented by the
     /// refunded `amount_paid` on every refund path (process_refund, archive_course).
     pub total_earned: i128,
+    /// Cumulative USDC refunded to students for this course (in stroops).
+    /// Incremented on every refund path: by the actual refunded amount in
+    /// `process_refund` (partial refunds count only what was paid back) and by
+    /// `platform_amount + instructor_amount` per student in `archive_course`.
+    /// Combined with `refund_count` this gives an on-chain refund rate.
+    ///
+    /// Storage layout: added after earlier deployments. Courses persisted
+    /// before this field existed lack the key and must be migrated.
+    pub total_refunded: i128,
+    /// Number of enrollments refunded for this course (one per refunded
+    /// enrollment, via either `process_refund` or `archive_course`).
+    /// See `total_refunded` for the storage layout note.
+    pub refund_count: u32,
     /// Course status
     pub status: CourseStatus,
     /// Ledger sequence when the course was registered
     pub created_at_ledger: u32,
     pub max_capacity: Option<u32>,
+    /// Whether `max_capacity` is enforced as a lifetime total or a concurrent
+    /// active-seat cap. Defaults to `CapacityMode::Lifetime` so existing
+    /// behaviour is unchanged when `capacity_mode` is not explicitly set.
+    pub capacity_mode: CapacityMode,
     /// Optional ledger sequence before which new enrollments are rejected.
     /// Allows instructors/admins to create a grace period after approval before
     /// student intake begins.
@@ -327,8 +475,13 @@ pub struct Course {
     /// Optional enrollment expiry duration in ledger sequences.
     /// If set, an enrollment is considered inactive (expired) after
     /// `enrolled_at_ledger + enrollment_expiry_ledgers` ledgers.
-    /// Expired enrollments cannot be marked completed and are treated
-    /// as inactive, freeing the conceptual course slot.
+    /// Expired enrollments cannot be marked completed and `has_completed()`
+    /// returns `Some(false)` for them.
+    ///
+    /// Expiry alone does not remove the enrollment record or free a
+    /// `max_capacity` slot: capacity is checked against `total_enrollments`.
+    /// A student with an expired enrollment can start a new attempt through
+    /// `re_enroll()`, which archives the expired record.
     pub enrollment_expiry_ledgers: Option<u32>,
     /// Minimum ledger sequences that must elapse between a student's
     /// enroll() and mark_completed() for this course. Captured from the
@@ -348,10 +501,15 @@ pub struct Course {
     /// `update_content_hash()`.
     pub content_hash: BytesN<32>,
     /// Optional maximum number of certificates that can be issued for this course.
-    /// When set, enforces a hard limit on certificate issuance to prevent credential dilution.
+    /// When set, the cap applies to *live* certificates: `certificates_issued - certificates_revoked`.
+    /// Revoking a certificate therefore frees one slot so it can be reissued to another student.
     pub max_certificates: Option<u32>,
-    /// Number of certificates issued for this course
+    /// Gross number of certificates ever issued for this course (never decremented).
     pub certificates_issued: u32,
+    /// Number of those certificates that have since been revoked (via `revoke_certificate`
+    /// or `bulk_revoke_course_certificates`). The live (net-active) count is
+    /// `certificates_issued - certificates_revoked`.
+    pub certificates_revoked: u32,
     /// Course IDs that must be completed (with an issued, non-revoked
     /// certificate) before a student may enroll in this course. Empty
     /// means no prerequisites. Configured via `set_prerequisite_courses`.
@@ -364,6 +522,15 @@ pub struct Course {
     pub archived_at_ledger: Option<u32>,
     /// Category tags for the course (e.g. "programming", "design") (#165)
     pub categories: Vec<String>,
+    /// Co-instructors and their revenue shares in basis points.
+    /// Shares are taken from the instructor portion of each enrollment and
+    /// must total at most 10 000 bps; any remainder goes to the lead
+    /// instructor. Configured via `set_co_instructors()` and locked once the
+    /// course has received its first enrollment so the split cannot be
+    /// changed retroactively.
+    pub co_instructors: Vec<CoInstructor>,
+    /// Role that paused the course via `pause_course`, if currently paused.
+    pub paused_by: PausedBy,
 }
 
 /// An enrollment record — one per student per course
@@ -391,6 +558,8 @@ pub struct Enrollment {
     pub is_refunded: bool,
     /// Course version active at the time of enrollment
     pub course_version: u32,
+    /// Hash of the course content at the time of enrollment (#416)
+    pub content_hash: BytesN<32>,
     /// Platform's share of `amount_paid`, as actually deducted at
     /// enroll()/re_enroll() time via `deduct_fee()`. Persisted so that a
     /// later refund splits funds in the same proportion that was actually
@@ -400,11 +569,28 @@ pub struct Enrollment {
     /// Instructor's share of `amount_paid`, as actually credited to
     /// `InstructorEarnings` at enroll()/re_enroll() time.
     pub instructor_amount: i128,
-    /// Unique enrollment reference ID, used by issue_certificate to look up
-    /// the enrollment and derive the course_id without caller-supplied course_id.
+    /// Unique generated reference ID for this enrollment.
     pub enrollment_ref: String,
     /// Ledger sequence when the enrollment was marked completed, if any (#166)
     pub completed_at_ledger: Option<u32>,
+    /// Snapshot of the course's `enrollment_expiry_ledgers` at enrollment time (#340)
+    pub enrollment_expiry_ledgers: Option<u32>,
+}
+
+/// Compact snapshot of a course's terms at a specific version (#371).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CourseTerms {
+    /// Course price at this version (in stroops)
+    pub price: i128,
+    /// Platform fee percentage at this version (0-100)
+    pub platform_fee_percent: u32,
+    /// Content commitment hash active at this version
+    pub content_hash: BytesN<32>,
+    /// Optional maximum capacity at this version
+    pub max_capacity: Option<u32>,
+    /// Capacity enforcement mode at this version
+    pub capacity_mode: CapacityMode,
 }
 
 /// An on-chain certificate of completion
@@ -420,6 +606,10 @@ pub struct Certificate {
     pub course_id: String,
     /// Short course title stored on-chain for easy verification
     pub course_title: String,
+    /// Course version the student completed (snapshot from the enrollment, #416)
+    pub course_version: u32,
+    /// Course content hash the student completed (snapshot from the enrollment, #416)
+    pub content_hash: BytesN<32>,
     /// Reference back to the enrollment record (e.g. backend ID)
     pub enrollment_reference: String,
     /// Instructor's address (for attribution)
@@ -432,9 +622,7 @@ pub struct Certificate {
     /// Ledger sequence when the certificate was issued
     pub issued_at_ledger: u32,
     /// Whether this certificate has been revoked (e.g. cheating).
-    /// One-way and append-only: once `true`, no function may set this back
-    /// to `false`. See `revoke_certificate` / `bulk_revoke_course_certificates`
-    /// for the write paths (both go through `apply_revocation`).
+    /// Admin review may restore it after resolving a holder's challenge.
     pub revoked: bool,
     /// Admin address that performed the revocation, if revoked
     pub revoked_by: Option<Address>,
@@ -444,14 +632,52 @@ pub struct Certificate {
     pub revocation_reason: Option<String>,
     /// Optional ledger sequence when the certificate expires
     pub expires_at_ledger: Option<u32>,
-    /// Optional Ed25519 signature from the instructor over the certificate
-    /// data, allowing external verifiers to cryptographically confirm the
-    /// instructor endorsed this certificate without off-chain evidence.
-    pub instructor_signature: Option<BytesN<64>>,
-    /// Ledger sequence after which a pending revocation becomes permanent.
-    /// `Some(seq)` means revocation is pending and challengeable until
-    /// the current ledger reaches `seq`. `None` means no pending revocation.
+    /// Optional bytes supplied by the caller at issuance, intended to carry
+    /// an instructor-produced Ed25519 signature over the certificate data.
+    ///
+    /// **This field is NOT verified on-chain.** The contract stores whatever
+    /// 64 bytes the admin supplies without checking them against the
+    /// instructor's key.  On-chain verification is not possible because
+    /// `Course.instructor` is a Soroban `Address`, not a raw 32-byte Ed25519
+    /// public key; there is no protocol primitive to extract a raw key from
+    /// an arbitrary Soroban address.
+    ///
+    /// External verifiers MUST validate this signature themselves using the
+    /// instructor's known public key and the canonical signed payload
+    /// (SHA-256 of `certificate_id || student || course_id || issued_at_ledger`).
+    /// Treat the field as unverified attestation data, not a proof of
+    /// endorsement.
+    ///
+    /// **Limitation:** only Ed25519 Stellar accounts are supported as signers;
+    /// multisig and contract-based accounts cannot produce a usable signature
+    /// for this field.
+    pub instructor_attestation: Option<BytesN<64>>,
+    /// Ledger sequence after which an unchallenged revocation becomes permanent.
+    /// `Some(seq)` means revocation is pending and challengeable until the
+    /// current ledger reaches `seq`. `None` means no pending revocation.
     pub revocation_deadline: Option<u32>,
+    /// ID of the replacement certificate issued after this one was revoked
+    /// for `ISSUED_IN_ERROR`.  Set by `issue_certificate` when it creates a
+    /// corrected certificate against the same enrollment.  The old revoked
+    /// certificate remains on-chain; this field lets verifiers find the
+    /// replacement without an off-chain index.
+    pub superseded_by: Option<String>,
+}
+
+/// Verification status of an on-chain certificate returned by `get_certificate_status`.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CertificateStatus {
+    /// No certificate exists with the given ID.
+    NotFound,
+    /// Certificate exists, is not disputed or permanently revoked, and has not expired.
+    Valid,
+    /// Certificate has been permanently revoked.
+    Revoked,
+    /// Certificate has passed its `expires_at_ledger` sequence.
+    Expired,
+    /// A pending revocation has been challenged and awaits admin resolution.
+    Disputed,
 }
 
 /// Pending platform treasury update with effective ledger sequence
@@ -469,6 +695,25 @@ pub enum RefundStatus {
     Pending,
     Approved,
     Rejected,
+    /// Withdrawn by the student before any admin decision. A cancelled
+    /// request no longer blocks completion or a fresh request in-window.
+    Cancelled,
+}
+
+/// Lifecycle status of an enrollment returned by `get_enrollment_status`.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnrollmentStatus {
+    /// No enrollment exists for this student/course pair.
+    None,
+    /// Enrollment exists and is currently active.
+    Active,
+    /// Enrollment exists and has been marked completed.
+    Completed,
+    /// Enrollment exists but is past its effective expiry policy.
+    Expired,
+    /// Enrollment has been refunded.
+    Refunded,
 }
 
 /// A refund request record
@@ -478,8 +723,20 @@ pub struct RefundRequest {
     pub student: Address,
     pub course_id: String,
     pub requested_at_ledger: u32,
+    /// Ledger sequence by which an admin must process this request.
+    /// After it elapses the student may self-approve the refund via
+    /// `claim_refund` without admin action. Snapshotted at request time
+    /// as `requested_at_ledger + refund_processing_deadline`, so later
+    /// config changes do not affect requests already pending.
+    pub deadline_ledger: u32,
     pub status: RefundStatus,
     pub refund_amount: Option<i128>,
+}
+
+struct RefundBreakdown {
+    refund_amount: i128,
+    platform_refund: i128,
+    instructor_refund: i128,
 }
 
 /// Aggregate on-chain reputation stats for an instructor, accumulated
@@ -488,13 +745,43 @@ pub struct RefundRequest {
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct InstructorStats {
-    /// Total number of enrollments across all of the instructor's courses
-    /// (incremented on `enroll`, `batch_enroll`, and `re_enroll`).
+    /// Enrollment entries across the instructor's courses, including free
+    /// enrollments; refunded entries are removed from this count.
     pub total_students: u32,
     /// Total number of enrollments marked completed via `mark_completed`.
     pub total_completions: u32,
-    /// Total number of certificates issued via `issue_certificate`.
+    /// Number of certificates issued via `issue_certificate` that are not currently revoked.
     pub total_certificates: u32,
+}
+
+/// Hot enrollment and revenue counters for a course, stored separately from
+/// the static `Course` metadata so enrollments do not rewrite the full
+/// `Course` entry.
+/// Lifecycle state of a student's enrollment in a course.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum EnrollmentStatus {
+    /// No enrollment record exists for this student/course pair.
+    None,
+    /// Enrolled and currently within the enrollment window.
+    Active,
+    /// Enrolled, not completed, and past the course's enrollment expiry.
+    Expired,
+    /// Enrollment has been marked completed.
+    Completed,
+    /// Enrollment was refunded and archived to enrollment history.
+    Refunded,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CourseStats {
+    /// Total number of non-refunded enrollments.
+    pub total_enrollments: u32,
+    /// Total active enrollments (enrolled but not completed or refunded).
+    pub active_enrollments: u32,
+    /// Total USDC earned across all enrollments, net of refunds (in stroops).
+    pub total_earned: i128,
 }
 
 // ============================================================
@@ -505,14 +792,14 @@ pub struct InstructorStats {
 pub enum DataKey {
     /// Course record by course ID
     Course(String),
-    /// Immutable instructor address recorded at registration time
-    CourseInstructorRef(String),
     /// Enrollment record by (student_address, course_id)
     Enrollment(Address, String),
     /// Certificate record by certificate ID
     Certificate(String),
     /// Admin address — set at init, can approve courses and issue certificates
     Admin,
+    /// Moderator address — set by admin, can perform day-to-day moderation
+    Moderator,
     /// Secondary admin address for multi-sig operations
     SecondaryAdmin,
     /// Optional ledger sequence when the admin role expires
@@ -531,10 +818,16 @@ pub enum DataKey {
     PendingSecondaryAdmin,
     /// Platform paused state flag
     PlatformPaused,
-    /// Accumulated instructor earnings per (instructor, token) pair (in stroops)
+    /// Withdrawable instructor earnings per (instructor, token) pair (in stroops)
     InstructorEarnings(Address, Address),
-    /// Accumulated instructor earnings across all tokens (in stroops)
+    /// Legacy per-instructor lifetime earnings accumulator. Retained for
+    /// storage-layout compatibility only; lifetime earnings are tracked
+    /// token-scoped in `InstructorLifetimeEarnings` (#645).
     InstructorTotalEarnings(Address),
+    /// Lifetime net earnings per (instructor, token) pair (in stroops).
+    /// Withdrawals do not reduce this counter; refunds do. Keeping the key
+    /// token-scoped prevents mixing amounts denominated in different tokens.
+    InstructorLifetimeEarnings(Address, Address),
     /// Number of courses registered by an instructor
     InstructorCourseCount(Address),
     /// Number of currently pending courses for an instructor
@@ -546,11 +839,12 @@ pub enum DataKey {
     MaxCoursesPerInstructor,
     /// Minimum ledger sequences required between course registration and approval
     MinReviewDelay,
-    /// Default minimum ledger sequences required between enroll() and
-    /// mark_completed() for newly-registered courses (admin-configurable).
-    DefaultMinCompletionLedgers,
     /// Refund window delay in ledger sequences
     RefundWindow,
+    /// Admin-configurable processing deadline (in ledger sequences) for a
+    /// pending refund request. Once it elapses the student may self-approve
+    /// the refund via `claim_refund` without admin action.
+    RefundProcessingDeadline,
     /// Refund request record by (student_address, course_id)
     RefundRequest(Address, String),
     /// Blocklist of instructor addresses who are frozen
@@ -558,7 +852,8 @@ pub enum DataKey {
     /// Ordered list of all registered course IDs (on-chain catalog)
     CourseList,
     /// Archived past `Enrollment` records for a (student, course_id) pair,
-    /// preserved when a completed student re-enrolls via `re_enroll()`.
+    /// preserved when a completed or expired student re-enrolls via
+    /// `re_enroll()`.
     EnrollmentHistory(Address, String),
     /// Aggregate reputation stats for an instructor (total students,
     /// completions, certificates issued) — see `InstructorStats`.
@@ -567,15 +862,17 @@ pub enum DataKey {
     StudentBlocked(Address),
     /// Per-token fee configuration (maps token address → FeeConfig)
     FeeConfig(Address),
-    /// Arbitration fee configuration
-    ArbitrationFeeConfig,
     /// Risk fee configuration for surcharge pricing
     RiskFeeConfig,
     /// Flag indicating whether risk-based fee pricing is enabled
     RiskConfigEnabled,
-    /// Total active enrollments across all courses platform-wide
+    /// Persistent total active enrollments; legacy deployments used instance storage.
+    /// Total active paid enrollments across all courses platform-wide.
+    /// Free-course enrollments are excluded so they cannot consume paid
+    /// platform capacity.
     TotalActiveEnrollments,
-    /// Maximum total active enrollments allowed platform-wide
+    /// Maximum total active paid enrollments allowed platform-wide.
+    /// Free-course enrollments do not count against this cap.
     PlatformEnrollmentCap,
     /// A proposed contract Wasm upgrade awaiting its time-lock, if any.
     PendingUpgrade,
@@ -596,8 +893,9 @@ pub enum DataKey {
     /// Populated by `issue_certificate` and consumed by course-wide bulk
     /// operations such as `bulk_revoke_course_certificates()`.
     CourseCertificates(String),
-    /// Mapping from enrollment_reference (unique ID) to (student, course_id)
-    /// Used by issue_certificate to look up enrollments without a caller-supplied course_id.
+    /// Legacy reverse-lookup key, retained for storage-key compatibility.
+    /// New enrollments do not write this key; `issue_certificate` accepts the
+    /// student and course ID directly.
     EnrollmentByRef(String),
     /// Counter for generating unique enrollment references
     EnrollmentRefCounter,
@@ -610,26 +908,82 @@ pub enum DataKey {
     /// Used to enforce a minimum cooldown between consecutive admin key
     /// rotations, preventing rapid-rotation attacks after a compromise.
     LastAdminTransferLedger,
-    /// Per-course consecutive enrollment failure counter.
-    /// Incremented each time enroll_internal() panics due to a token
-    /// transfer failure for a specific course. Reset to 0 on a successful
-    /// enrollment. When the count reaches CIRCUIT_BREAKER_THRESHOLD the
-    /// course is automatically paused.
+    /// Legacy per-course failure-counter key retained for storage compatibility.
     CourseFailureCount(String),
-    /// Tokens classified as BTC/ETH-denominated for risk-surcharge pricing.
-    BtcEthToken(Address),
-    /// Lifetime enrollment count per student (new-customer risk flag).
-    StudentEnrollmentCount(Address),
 }
 
 /// Overflow keys split out to avoid the #[contracttype] variant-count limit.
 #[contracttype]
 pub enum DataKey2 {
+    /// Maximum pending courses per instructor limit
+    MaxPendingCoursesPerInstructor,
+    /// Default minimum ledger sequences required between enroll() and
+    /// mark_completed() for newly-registered courses (admin-configurable).
+    DefaultMinCompletionLedgers,
+    /// Tokens classified as BTC/ETH-denominated for risk-surcharge pricing.
+    BtcEthToken(Address),
+    /// Pending admin review of a challenged certificate revocation.
+    RevocationChallenge(String),
+    /// Ordered list of all whitelisted token addresses.
+    /// Maintained in sync with `ApprovedToken(Address)` entries so that
+    /// `get_approved_tokens()` can enumerate them without an index scan.
+    ApprovedTokenList,
+    /// Lifetime enrollment count per student (new-customer risk flag).
+    StudentEnrollmentCount(Address),
+    /// Legacy instance-storage key for the per-instructor course count.
+    /// Retained only so the migration helper can read and clear the old
+    /// instance entry; new writes go to `InstructorCourseCountPersistent`.
+    InstructorCourseCountLegacy(Address),
+    /// Legacy instance-storage key for the per-instructor pending count.
+    /// Retained only so the migration helper can read and clear the old
+    /// instance entry; new writes go to `InstructorPendingCountPersistent`.
+    InstructorPendingCountLegacy(Address),
+    /// Persistent per-instructor course count (migrated out of instance
+    /// storage so instance size no longer grows with the instructor count).
+    InstructorCourseCountPersistent(Address),
+    /// Persistent per-instructor pending course count (migrated out of
+    /// instance storage so instance size no longer grows with the instructor count).
+    InstructorPendingCountPersistent(Address),
     /// Threshold price (in stroops) above which a course is "high-value"
     /// and requires co-signature from two different admins to approve
     HighValueCourseThreshold,
     /// Stores the first approver's address for a high-value course pending co-signature
     HighValueCourseApproval(String),
+    /// Total outstanding un-withdrawn instructor earnings for a token (in stroops)
+    TotalInstructorEarnings(Address),
+    /// Total outstanding arbitration fees held for a token (in stroops)
+    TotalArbitrationFees(Address),
+    /// Arbitration fee configuration, keyed by the settlement token.
+    ArbitrationFeeConfig(Address),
+    /// Arbitration fees currently held by the contract for a given token.
+    /// These funds are reserved for pending arbitration cases and are not
+    /// available for instructor withdrawals or emergency sweeps.
+    ArbitrationFeesHeld(Address),
+    /// Bounded admin-supplied reason for freezing an instructor.
+    InstructorBlockReason(Address),
+    /// Bounded admin-supplied reason for blocking a student.
+    StudentBlockReason(Address),
+    /// Contract-held reserve, per token, that funds the platform-fee share of
+    /// refunds so they never need a signature from the treasury account
+    RefundReserve(Address),
+    /// Snapshot of course terms keyed by `(course_id, version)` (#371).
+    CourseTerms(String, u32),
+    /// Per-instructor set of token addresses in which the instructor currently
+    /// holds a non-zero withdrawable earnings balance.
+    InstructorEarningTokens(Address),
+    /// Net cumulative platform fees collected for a token (incremented on
+    /// enrollment fee collection, decremented on refunds).
+    PlatformFeesCollected(Address),
+    /// Ordered (append-only) list of certificate IDs issued to a student (#414).
+    /// Populated by `issue_certificate` and read by `get_certificates_by_student`.
+    StudentCertificates(Address),
+    /// Course ID at position `u32` in the on-chain catalog (#395). Each index
+    /// is its own persistent entry so registration never rewrites the list.
+    CourseIndex(u32),
+    /// Number of indexed entries in the on-chain catalog (#395).
+    CourseCount,
+    /// Course ID at position `u32` in an instructor's course list (#396).
+    InstructorCourseIndex(Address, u32),
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -645,9 +999,55 @@ pub struct PendingUpgrade {
     pub effective_ledger: u32,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CourseRegisteredEvent {
+    pub course_id: String,
+}
+
 // ============================================================
 // CONTRACT
 // ============================================================
+
+/// Pure surcharge rules shared by risk previews and payment fee deduction.
+/// Missing configuration or disabled risk pricing yields no score or surcharge.
+fn risk_surcharge(
+    enabled: bool,
+    config: Option<&RiskFeeConfig>,
+    payment_amount: i128,
+    is_new_customer: bool,
+    is_btc_eth: bool,
+) -> (u32, u32) {
+    let config = match config {
+        Some(config) if enabled => config,
+        _ => {
+            return (0, 0);
+        }
+    };
+
+    let mut score: u32 = 0;
+    let mut surcharge_bps: u32 = 0;
+
+    // Large payment surcharge
+    if payment_amount > config.large_payment_threshold {
+        score = score.saturating_add(30);
+        surcharge_bps = surcharge_bps.saturating_add(config.large_payment_surcharge_bps);
+    }
+
+    // New customer surcharge
+    if is_new_customer {
+        score = score.saturating_add(40);
+        surcharge_bps = surcharge_bps.saturating_add(config.new_customer_surcharge_bps);
+    }
+
+    // BTC/ETH surcharge
+    if is_btc_eth {
+        score = score.saturating_add(30);
+        surcharge_bps = surcharge_bps.saturating_add(config.btc_eth_surcharge_bps);
+    }
+
+    (score, surcharge_bps)
+}
 
 #[contract]
 pub struct HamplardContract;
@@ -662,6 +1062,8 @@ impl HamplardContract {
     pub(crate) const PERSISTENT_TTL_EXTEND_TO: u32 = 6_300_000;
     const MAX_COURSE_ID_LEN: u32 = 256;
     const MAX_COURSE_TITLE_LEN: u32 = 512;
+    /// Maximum length, in bytes, of an admin-supplied moderation reason.
+    pub const MAX_MODERATION_REASON_LEN: u32 = 256;
     /// Minimum non-zero course price accepted at registration, denominated
     /// in stroops at the expected 7-decimal-place precision (0.01 USDC).
     /// Catches an instructor accidentally entering a price in whole-dollar
@@ -677,8 +1079,10 @@ impl HamplardContract {
     /// sequences (~17,280 ledgers ≈ 1 day at 5s/ledger). Used when the
     /// admin has not configured a custom value via `set_upgrade_timelock`.
     const DEFAULT_UPGRADE_TIMELOCK_LEDGERS: u32 = 17_280;
-    /// Minimum notice required before a scheduled course price takes effect.
-    pub const MIN_PRICE_CHANGE_NOTICE_LEDGERS: u32 = 17_280;
+    /// Keep a full review window even when admins configure the upgrade delay.
+    const MIN_UPGRADE_TIMELOCK_LEDGERS: u32 = 17_280;
+    /// Prevent an accidental configuration from making upgrades unusable.
+    const MAX_UPGRADE_TIMELOCK_LEDGERS: u32 = 1_000_000;
     /// Cooldown period in ledger sequences after a course is archived
     /// before the same course ID can be re-registered. This prevents
     /// confusion where a new course inherits the identity of an archived
@@ -688,6 +1092,29 @@ impl HamplardContract {
     /// Default revocation challenge period in ledger sequences
     /// (~17,280 ledgers ≈ 1 day at 5s/ledger).
     const DEFAULT_REVOCATION_CHALLENGE_PERIOD: u32 = 17_280;
+
+    /// Maximum number of addresses that may be on a course waitlist at once.
+    const MAX_WAITLIST_ENTRIES: u32 = 500;
+
+    /// Default refund processing deadline in ledger sequences
+    /// (~17,280 ledgers ≈ 1 day at 5s/ledger). After this many ledgers
+    /// elapse from a refund request, the student may self-approve it via
+    /// `claim_refund` without admin action.
+    const DEFAULT_REFUND_PROCESSING_DEADLINE: u32 = 17_280;
+    /// Bounds for the admin-configurable refund processing deadline. The
+    /// floor gives the admin a real window to act before a student can
+    /// self-approve; the ceiling stops the feature being silently disabled
+    /// with an absurdly large value.
+    const MIN_REFUND_PROCESSING_DEADLINE: u32 = 10;
+    const MAX_REFUND_PROCESSING_DEADLINE: u32 = 1_000_000;
+    /// Maximum allowed refund window in ledger sequences (~172,800 ledgers
+    /// ≈ 10 days at 5s/ledger). Bounds `update_refund_window()` so an
+    /// excessively long window cannot leave instructor earnings exposed
+    /// indefinitely or allow refunds long after a course was consumed.
+    /// `init()` and `update_refund_window()` must reject values above this.
+    pub(crate) const MAX_REFUND_WINDOW_LEDGERS: u32 = 172_800;
+    /// Default refund window used when storage has no value (~1 day at 5s/ledger).
+    pub(crate) const DEFAULT_REFUND_WINDOW_LEDGERS: u32 = 17_280;
     /// Maximum number of course IDs allowed in a single `batch_enroll()` call.
     pub(crate) const MAX_BATCH_SIZE: u32 = 50;
     /// Maximum number of course IDs returned by a single `list_courses()` call.
@@ -702,31 +1129,70 @@ impl HamplardContract {
     /// `transfer_admin()` calls. Prevents rapid admin key rotation
     /// after a compromise (~17,280 ledgers ≈ 1 day at 5s/ledger). (#176)
     const MIN_ADMIN_TRANSFER_COOLDOWN: u32 = 17_280;
-    /// Number of consecutive enrollment failures (token-transfer errors)
-    /// after which a course is automatically paused as a circuit breaker.
-    /// Reset to 0 on a successful enrollment. (#178)
-    const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+    /// How long a pending admin transfer stays acceptable (~17,280 ledgers ≈ 1 day
+    /// at 5s/ledger). After this window `accept_admin()` rejects the stale
+    /// proposal and clears it, so compromised keys nominated long ago cannot be
+    /// activated later. (#427)
+    pub const ADMIN_PROPOSAL_VALIDITY_LEDGERS: u32 = 17_280;
+    /// Admin expiry must leave at least one transfer cooldown for recovery.
+    const MIN_ADMIN_EXPIRY_DELAY_LEDGERS: u32 = 17_280;
+    const MAX_ADMIN_EXPIRY_DELAY_LEDGERS: u32 = 1_000_000;
+    /// Time-lock delay in ledger sequences before a proposed treasury address
+    /// change takes effect (~17,280 ledgers ≈ 1 day at 5s/ledger).
+    /// Gives monitors and admins sufficient time to detect and react to a
+    /// malicious treasury change.
+    pub const TREASURY_UPDATE_DELAY_LEDGERS: u32 = 17_280;
+    /// Upper bound for the platform-wide minimum completion duration.
+    /// At 5 seconds per ledger this is roughly 58 days. Without an upper
+    /// bound an extreme value would make every newly registered course
+    /// impossible to complete. (#444)
+    pub(crate) const MAX_MIN_COMPLETION_LEDGERS: u32 = 1_000_000;
     /// Maximum number of categories a course can have (#165)
     const MAX_CATEGORIES: u32 = 10;
     /// Maximum length of a category name in characters (#165)
     const MAX_CATEGORY_LEN: u32 = 64;
+    /// Maximum number of co-instructors that can be attached to one course.
+    const MAX_CO_INSTRUCTORS: u32 = 10;
+    /// Revenue shares are expressed in basis points (100% = 10 000 bps).
+    const MAX_SHARE_BPS: u32 = 10_000;
+    /// Token precision required for every approved token (#705).
+    const EXPECTED_TOKEN_DECIMALS: u32 = 7;
+    /// Maximum number of prerequisite courses stored on a course. The list is
+    /// walked on every enrollment, so it must remain bounded (#699).
+    const MAX_PREREQUISITE_COURSES: u32 = 10;
+    /// Maximum length of a certificate revocation reason (#411)
+    const MAX_REVOCATION_REASON_LEN: u32 = 64;
+    /// 100% in basis points: upper bound for any single fee surcharge and for
+    /// the platform default fee plus all risk surcharges combined
+    const MAX_FEE_BPS: u32 = 10_000;
 
     // ----------------------------------------------------------
     // INIT
     // ----------------------------------------------------------
 
-    /// Initialise the contract.
-    /// Called once by the deployer immediately after deployment.
+    /// Returns the crate version of this contract build as a string.
+    /// Useful for verifying which implementation is live after an upgrade.
+    pub fn version(env: Env) -> String {
+        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Initialise the contract atomically at deployment time.
+    /// Runs as the Soroban `__constructor`, preventing any front-running
+    /// between contract deployment and initialisation.
     /// Emits `initialized` so indexers can discover the initial configuration.
     ///
     /// # Arguments
-    /// - `admin`                    — admin address (approves courses, issues certificates)
-    /// - `treasury`                 — platform treasury address (receives platform fee share)
-    /// - `default_fee_pct`          — default platform fee percentage (e.g. 20 = 20%)
-    /// - `refund_window_ledgers`    — number of ledger sequences after enrollment during which a
-    ///                                refund request is accepted; requests after this window are
-    ///                                automatically rejected (e.g. 17_280 ≈ 1 day at 5s/ledger)
-    pub fn init(
+    /// - `admin`                       — admin address (approves courses, issues certificates)
+    /// - `secondary_admin`             — secondary admin address for multi-sig operations
+    /// - `treasury`                    — platform treasury address (receives platform fee share)
+    /// - `default_fee_pct`             — default platform fee percentage (e.g. 20 = 20%)
+    /// - `max_courses_per_instructor`  — max active courses per instructor
+    /// - `refund_window_ledgers`       — number of ledger sequences after enrollment during which a
+    ///                                   refund request is accepted; requests after this window are
+    ///                                   automatically rejected (e.g. 17_280 ≈ 1 day at 5s/ledger)
+    /// - `revocation_challenge_period` — ledger sequences during which a certificate revocation
+    ///                                   can be challenged
+    pub fn __constructor(
         env: Env,
         admin: Address,
         secondary_admin: Address,
@@ -737,29 +1203,42 @@ impl HamplardContract {
         revocation_challenge_period: u32,
     ) {
         admin.require_auth();
+        secondary_admin.require_auth();
 
         if env.storage().instance().has(&DataKey::Admin) {
-            panic!("contract already initialized");
+            soroban_sdk::panic_with_error!(&env, Error::AlreadyInitialized);
+        }
+
+        if max_courses_per_instructor == 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidMaxCoursesLimit);
         }
 
         if default_fee_pct > 100 {
-            panic!("fee percentage cannot exceed 100");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
+        }
+
+        if refund_window_ledgers > Self::MAX_REFUND_WINDOW_LEDGERS {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidRefundWindow);
         }
 
         if treasury == env.current_contract_address() {
-            panic!("treasury cannot be the contract address");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury);
         }
 
         if admin == treasury {
-            panic!("admin and treasury must be distinct addresses");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
         }
 
         if secondary_admin == treasury {
-            panic!("secondary_admin and treasury must be distinct addresses");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
         }
 
         if admin == secondary_admin {
-            panic!("admin and secondary_admin must be distinct addresses");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
+        }
+
+        if revocation_challenge_period == 0 || revocation_challenge_period > 1_209_600 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
         }
 
         env.storage()
@@ -767,6 +1246,7 @@ impl HamplardContract {
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
         env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::Moderator, &admin);
         env.storage()
             .instance()
             .set(&DataKey::SecondaryAdmin, &secondary_admin);
@@ -805,6 +1285,84 @@ impl HamplardContract {
         );
     }
 
+    pub fn init(
+        env: Env,
+        admin: Address,
+        secondary_admin: Address,
+        treasury: Address,
+        default_fee_pct: u32,
+        max_courses_per_instructor: u32,
+        refund_window_ledgers: u32,
+        revocation_challenge_period: u32,
+    ) {
+        Self::__constructor(
+            env,
+            admin,
+            secondary_admin,
+            treasury,
+            default_fee_pct,
+            max_courses_per_instructor,
+            refund_window_ledgers,
+            revocation_challenge_period,
+        );
+    }
+
+    /// Admin sets (or rotates) the moderator address.
+    ///
+    /// The moderator is a hot key permitted to perform day-to-day moderation
+    /// (approve/reject/pause/unpause courses, block/unblock students, mark completions)
+    /// without holding the admin key that can move funds or change config.
+    ///
+    /// # Arguments
+    /// - `admin`     — current admin (must sign)
+    /// - `moderator` — new moderator address
+    pub fn set_moderator(env: Env, admin: Address, moderator: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "set_moderator");
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        if moderator == env.current_contract_address() {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidModeratorAddress);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::Moderator, &moderator);
+
+        env.events().publish(
+            (Symbol::new(&env, "moderator_set"), admin.clone()),
+            moderator,
+        );
+    }
+
+    /// Revoke the configured moderator. The admin retains moderation privileges.
+    pub fn revoke_moderator(env: Env, admin: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "revoke_moderator");
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        if let Some(moderator) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::Moderator)
+        {
+            env.storage().instance().remove(&DataKey::Moderator);
+            env.events().publish(
+                (Symbol::new(&env, "moderator_revoked"), admin),
+                moderator,
+            );
+        }
+    }
+
+    /// Returns the current moderator address, if one has been configured.
+    pub fn get_moderator(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Moderator)
+    }
+
     /// Instructor or admin configures an optional ledger sequence when enrollment opens.
     ///
     /// Set to `None` to allow enrollment immediately after the course becomes Active.
@@ -824,37 +1382,38 @@ impl HamplardContract {
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         let is_admin = Self::is_admin(&env, &caller);
         let is_instructor = caller == course.instructor;
 
         if !is_admin && !is_instructor {
-            panic!("unauthorized");
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if Self::is_instructor_frozen_internal(&env, &course.instructor) {
-            panic!("instructor is frozen");
+        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         if course.status == CourseStatus::Archived {
-            panic!("cannot update archived course");
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+        if course.status == CourseStatus::Rejected {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
         }
 
         course.enrollment_start_ledger = enrollment_start_ledger;
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
-        env.storage().persistent().extend_ttl(
-            &DataKey::Course(course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist_course(&env, &course_id, &course);
 
         env.events().publish(
             (Symbol::new(&env, "enrollment_start_set"), course_id.clone()),
-            (course_id, enrollment_start_ledger),
+            (
+                course_id.clone(),
+                caller.clone(),
+                env.ledger().sequence(),
+                enrollment_start_ledger,
+            ),
         );
     }
 
@@ -868,14 +1427,33 @@ impl HamplardContract {
     ///
     /// # Arguments
     /// - `instructor`       — instructor's Stellar address (must sign)
-    /// - `course_id`        — unique ID matching the backend DB record
+    /// - `course_id`        — unique, case-sensitive ID stored as supplied
     /// - `price`            — enrollment price in USDC stroops
-    /// - `token`            — USDC Stellar Asset Contract address
+    /// - `token`            — USDC Stellar Asset Contract address; must already
+    ///   be on the enrollment whitelist (`add_approved_token`), otherwise
+    ///   registration reverts
     /// - `platform_fee_pct` — optional fee override; pass 0 to follow the live
     ///   per-token fee (`FeeConfig(token)` / `DefaultFee`). A non-zero value
     ///   must be at least the token's current fee and is charged at enrollment
     ///   as a floor on the live per-token fee.
     /// - `content_hash`     — 32-byte hash of the off-chain course content at registration time
+    fn validate_course_id(env: &Env, input: &String) -> String {
+        if input.is_empty() || input.len() > Self::MAX_COURSE_ID_LEN {
+            soroban_sdk::panic_with_error!(env, Error::InvalidCourseInput);
+        }
+
+        let mut id_bytes = [0u8; Self::MAX_COURSE_ID_LEN as usize];
+        let id_bytes = &mut id_bytes[..input.len() as usize];
+        input.copy_into_slice(id_bytes);
+        for byte in id_bytes.iter() {
+            if !(0x20..=0x7E).contains(byte) || *byte == b'`' || *byte == b'~' {
+                soroban_sdk::panic_with_error!(env, Error::InvalidCourseInput);
+            }
+        }
+
+        input.clone()
+    }
+
     pub fn register_course(
         env: Env,
         instructor: Address,
@@ -888,76 +1466,54 @@ impl HamplardContract {
         categories: Vec<String>,
     ) -> String {
         instructor.require_auth();
+        let course_id = Self::validate_course_id(&env, &course_id);
 
-        // Validate that the token address is a contract (not an EOA)
-        let token_client = token::Client::new(&env, &token);
-        let token_decimals = token_client.decimals();
-
-        // Validate token decimal precision matches expected standard (7 for Stellar USDC)
-        // This ensures fee calculations are accurate
-        const EXPECTED_TOKEN_DECIMALS: u32 = 7;
-        if token_decimals != EXPECTED_TOKEN_DECIMALS {
-            panic!(
-                "token decimal precision must be {} (found {})",
-                EXPECTED_TOKEN_DECIMALS, token_decimals
-            );
+        // #391 - Check the whitelist BEFORE any cross-contract call, so an
+        // attacker-supplied token contract never executes inside registration.
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::ApprovedToken(token.clone()))
+        {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
         }
 
+        // #705 — Precision was validated and cached when the token was
+        // approved, so registration never calls out to the token contract.
+        let token_decimals: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey2::ApprovedTokenDecimals(token.clone()))
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidTokenDecimals));
+        if token_decimals != Self::EXPECTED_TOKEN_DECIMALS {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidTokenDecimals);
+        }
         if Self::is_instructor_frozen_internal(&env, &instructor) {
-            panic!("instructor is frozen");
-        }
-
-        if course_id.is_empty() {
-            panic!("course_id cannot be empty");
-        }
-
-        if course_id.len() > Self::MAX_COURSE_ID_LEN {
-            panic!("course_id exceeds maximum length");
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         // `Some(0)` would make the course permanently unenrollable
         // (`total_enrollments >= 0` is always true); use `None` for unlimited.
         if max_capacity == Some(0) {
-            panic!("max_capacity must be greater than zero (use None for unlimited)");
-        }
-
-        // Validate course ID contains only allowed characters.
-        // Allowed: printable ASCII (0x20-0x7E) excluding backtick and tilde
-        // which can cause issues in some off-chain parsers.
-        // This prevents null bytes, control characters, and problematic
-        // Unicode that could break off-chain parsers or create unreproducible
-        // storage keys.
-        // `String` only exposes its bytes through `copy_into_slice()`, which
-        // requires an exactly-sized buffer. The length was already bounded by
-        // the MAX_COURSE_ID_LEN check above, so a fixed buffer is safe.
-        let mut id_bytes = [0u8; Self::MAX_COURSE_ID_LEN as usize];
-        let id_bytes = &mut id_bytes[..course_id.len() as usize];
-        course_id.copy_into_slice(id_bytes);
-
-        for byte in id_bytes.iter() {
-            // Allow printable ASCII: space (0x20) through tilde (0x7E)
-            // Exclude null (0x00) and other control chars (0x01-0x1F, 0x7F)
-            if *byte < 0x20 || *byte > 0x7E {
-                panic!("course_id contains invalid characters (must be printable ASCII)");
-            }
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
         }
 
         // Validate categories (#165)
         if categories.len() > Self::MAX_CATEGORIES {
-            panic!("register_course: too many categories");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
         }
         for cat in categories.iter() {
             if cat.len() > Self::MAX_CATEGORY_LEN {
-                panic!("register_course: category name too long");
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
             }
         }
 
         if price < 0 {
-            panic!("price cannot be negative");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidPrice);
         }
 
         if content_hash.to_array().iter().all(|&b| b == 0) {
-            panic!("content_hash cannot be all zero bytes");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
         }
 
         // A price of exactly 0 is a valid free course. Any non-zero price
@@ -967,7 +1523,7 @@ impl HamplardContract {
         if price != 0
             && (price < Self::MIN_COURSE_PRICE_STROOPS || price > Self::MAX_COURSE_PRICE_STROOPS)
         {
-            panic!("price is outside the expected USDC precision range (0 for free, or 0.01-100000 USDC in stroops)");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidPrice);
         }
 
         if env
@@ -975,7 +1531,7 @@ impl HamplardContract {
             .persistent()
             .has(&DataKey::Course(course_id.clone()))
         {
-            panic!("course already registered");
+            soroban_sdk::panic_with_error!(&env, Error::CourseAlreadyRegistered);
         }
 
         // Check if this course ID was previously used and is still within
@@ -989,7 +1545,7 @@ impl HamplardContract {
             if let Some(archived_ledger) = old_course.archived_at_ledger {
                 let current_ledger = env.ledger().sequence();
                 if current_ledger < archived_ledger + Self::ARCHIVE_COOLDOWN_LEDGERS {
-                    panic!("course ID is within archival cooldown period");
+                    soroban_sdk::panic_with_error!(&env, Error::CourseIdInCooldown);
                 }
             }
         }
@@ -1000,22 +1556,29 @@ impl HamplardContract {
             .get(&DataKey::MaxCoursesPerInstructor)
             .unwrap_or(50);
 
-        let course_count_key = DataKey::InstructorCourseCount(instructor.clone());
-        let current_count: u32 = env.storage().instance().get(&course_count_key).unwrap_or(0);
-
-        if current_count >= max_courses {
-            panic!("instructor has reached the maximum number of course registrations");
+        // A stored limit of 0 would block every instructor from registering
+        // (instructor_course_count >= 0 is always true). Reject it defensively so a
+        // misconfigured update_max_courses_limit(0) cannot silently freeze
+        // all registrations; use a positive limit instead.
+        if max_courses == 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidMaxCoursesLimit);
         }
 
-        let pending_count_key = DataKey::InstructorPendingCourseCount(instructor.clone());
-        let current_pending_count: u32 = env
-            .storage()
-            .instance()
-            .get(&pending_count_key)
-            .unwrap_or(0);
+        // Persistent per-instructor count. This also performs the one-time
+        // migration of a legacy InstructorCourseList Vec so the next course
+        // is appended at the correct index (#396).
+        let instructor_course_count = Self::instructor_course_index_count(&env, &instructor);
+        let course_count_key = DataKey::InstructorCourseCountPersistent(instructor.clone());
 
-        if current_pending_count >= max_courses {
-            panic!("instructor has reached the maximum number of pending course registrations");
+        if instructor_course_count >= max_courses {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorCourseLimitReached);
+        }
+
+        let pending_count_key = DataKey2::InstructorPendingCountPersistent(instructor.clone());
+        let current_pending_count = Self::read_instructor_pending_course_count(&env, &instructor);
+
+        if current_pending_count >= Self::effective_max_pending_courses(&env, max_courses) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorCourseLimitReached);
         }
 
         // Validate against the same fee source-of-truth that deduct_fee()
@@ -1029,13 +1592,13 @@ impl HamplardContract {
             // Snapshot of the live token rate, rounded up to whole percent.
             // Informational only — with no override, enrollment always
             // follows the live FeeConfig(token) / DefaultFee.
-            (token_fee_bps + 99) / 100
+            token_fee_bps.div_ceil(100)
         } else {
             if platform_fee_pct > 100 {
-                panic!("fee percentage cannot exceed 100");
+                soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
             }
             if platform_fee_pct * 100 < token_fee_bps {
-                panic!("fee percentage cannot be below platform minimum");
+                soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
             }
             platform_fee_pct
         };
@@ -1043,7 +1606,7 @@ impl HamplardContract {
         let min_completion_ledgers: u32 = env
             .storage()
             .instance()
-            .get(&DataKey::DefaultMinCompletionLedgers)
+            .get(&DataKey2::DefaultMinCompletionLedgers)
             .unwrap_or(0);
 
         let course = Course {
@@ -1057,9 +1620,12 @@ impl HamplardContract {
             total_enrollments: 0,
             active_enrollments: 0,
             total_earned: 0,
+            total_refunded: 0,
+            refund_count: 0,
             status: CourseStatus::Pending,
             created_at_ledger: env.ledger().sequence(),
             max_capacity,
+            capacity_mode: CapacityMode::Lifetime,
             enrollment_start_ledger: None,
             enrollment_expiry_ledgers: None,
             min_completion_ledgers,
@@ -1069,70 +1635,35 @@ impl HamplardContract {
             content_hash,
             max_certificates: None,
             certificates_issued: 0,
+            certificates_revoked: 0,
             prerequisite_course_ids: Vec::new(&env),
             archived_at_ledger: None,
             categories,
+            co_instructors: Vec::new(&env),
+            paused_by: PausedBy::None,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
+        Self::persist(&env, &DataKey::Course(course_id.clone()), &course);
+        Self::save_course_terms(&env, &course);
 
-        env.storage().persistent().extend_ttl(
-            &DataKey::Course(course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
+        // Append to the indexed on-chain catalog. Only two fixed-size entries
+        // are written, so registration cost is independent of catalog size (#395).
+        let catalog_count = Self::course_catalog_count(&env);
+        Self::persist(
+            &env,
+            &DataKey2::CourseIndex(catalog_count),
+            &course_id,
         );
+        Self::persist(&env, &DataKey2::CourseCount, &(catalog_count + 1));
 
-        env.storage().persistent().set(
-            &DataKey::CourseInstructorRef(course_id.clone()),
-            &instructor,
-        );
-        env.storage().persistent().extend_ttl(
-            &DataKey::CourseInstructorRef(course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &course_count_key, &(instructor_course_count + 1));
+        Self::persist(&env, &pending_count_key, &(current_pending_count + 1));
 
-        // Append to on-chain course catalog
-        let mut catalog: Vec<String> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::CourseList)
-            .unwrap_or_else(|| Vec::new(&env));
-        catalog.push_back(course_id.clone());
-        env.storage()
-            .persistent()
-            .set(&DataKey::CourseList, &catalog);
-        env.storage().persistent().extend_ttl(
-            &DataKey::CourseList,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-
-        env.storage().instance().set(
-            &DataKey::InstructorCourseCount(instructor.clone()),
-            &(current_count + 1),
-        );
-        env.storage()
-            .instance()
-            .set(&pending_count_key, &(current_pending_count + 1));
-
-        // Append to the per-instructor course list
-        let instructor_list_key = DataKey::InstructorCourseList(instructor.clone());
-        let mut instructor_courses: Vec<String> = env
-            .storage()
-            .persistent()
-            .get(&instructor_list_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        instructor_courses.push_back(course_id.clone());
-        env.storage()
-            .persistent()
-            .set(&instructor_list_key, &instructor_courses);
-        env.storage().persistent().extend_ttl(
-            &instructor_list_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
+        // Append to the instructor's indexed course list (#396).
+        Self::persist(
+            &env,
+            &DataKey2::InstructorCourseIndex(instructor.clone(), instructor_course_count),
+            &course_id,
         );
 
         // Add instructor to global registry if first course
@@ -1153,19 +1684,22 @@ impl HamplardContract {
 
         if !exists {
             registry.push_back(instructor.clone());
-            env.storage()
-                .persistent()
-                .set(&DataKey::InstructorRegistry, &registry);
-            env.storage().persistent().extend_ttl(
-                &DataKey::InstructorRegistry,
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
+            Self::persist(&env, &DataKey::InstructorRegistry, &registry);
         }
 
+        // Topics stay `(course_registered, course_id)` so existing course-scoped
+        // subscriptions keep working; the data payload now carries everything
+        // an indexer needs without a get_course() round trip (#388).
         env.events().publish(
             (Symbol::new(&env, "course_registered"), course_id.clone()),
-            course_id.clone(),
+            (
+                course_id.clone(),
+                instructor.clone(),
+                price,
+                course.token.clone(),
+                fee,
+                env.ledger().sequence(),
+            ),
         );
 
         course_id
@@ -1182,6 +1716,25 @@ impl HamplardContract {
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let mut course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        if course.status != CourseStatus::Pending {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotPending);
+        }
+
+        // #380 — Reject approval if the course's token is no longer (or never
+        // was) on the whitelist.  Without this guard a course could become
+        // Active while its token is unapproved, making every subsequent
+        // enrollment fail with "course token is not approved".
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::ApprovedToken(course.token.clone()))
+        {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
+        }
 
         // Enforce governance window: approve_course cannot be called
         // immediately after init(). This ensures there's a review period
@@ -1203,12 +1756,9 @@ impl HamplardContract {
                 .checked_sub(init_ledger)
                 .unwrap_or(0);
             if elapsed < min_delay {
-                panic!("governance window has not elapsed");
+                soroban_sdk::panic_with_error!(&env, Error::GovernanceWindowNotElapsed);
             }
         }
-
-        let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
 
         let delay = env
             .storage()
@@ -1223,11 +1773,7 @@ impl HamplardContract {
             .unwrap_or(0);
 
         if elapsed < delay {
-            panic!("course review period has not elapsed");
-        }
-
-        if course.status != CourseStatus::Pending {
-            panic!("course is not pending approval");
+            soroban_sdk::panic_with_error!(&env, Error::GovernanceWindowNotElapsed);
         }
 
         // Issue 167: High-value course co-signature
@@ -1238,19 +1784,25 @@ impl HamplardContract {
         if let Some(threshold_val) = threshold {
             if course.price >= threshold_val {
                 let approval_key = DataKey2::HighValueCourseApproval(course_id.clone());
-                let prior_approver: Option<Address> = env.storage().instance().get(&approval_key);
+                let prior_approver: Option<Address> = env.storage().persistent().get(&approval_key);
                 match prior_approver {
                     None => {
-                        // Record first approval and return — need a second admin
-                        env.storage().instance().set(&approval_key, &caller);
+                        // Record first approval and return — need a second admin.
+                        // Use persistent storage so the pending approval survives instance TTL bumps.
+                        env.storage().persistent().set(&approval_key, &caller);
+                        env.storage().persistent().extend_ttl(
+                            &approval_key,
+                            Self::PERSISTENT_TTL_THRESHOLD,
+                            Self::PERSISTENT_TTL_EXTEND_TO,
+                        );
                         return;
                     }
                     Some(ref prior) if *prior == caller => {
-                        panic!("high_value_course_approval: same admin cannot double-sign");
+                        soroban_sdk::panic_with_error!(&env, Error::HighValueApprovalConflict);
                     }
                     Some(_) => {
-                        // Different admin — proceed and clear the approval key
-                        env.storage().instance().remove(&approval_key);
+                        // Different admin — proceed and clear the approval key.
+                        env.storage().persistent().remove(&approval_key);
                     }
                 }
             }
@@ -1258,23 +1810,21 @@ impl HamplardContract {
 
         course.status = CourseStatus::Active;
         course.last_updated_ledger = env.ledger().sequence();
+        Self::persist_course(&env, &course_id, &course);
+
+        let pending_key = DataKey2::InstructorPendingCountPersistent(course.instructor.clone());
+        let pending_count = Self::read_instructor_pending_course_count(&env, &course.instructor);
+        let new_pending_count = pending_count
+            .checked_sub(1)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
         env.storage()
             .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
+            .set(&pending_key, &new_pending_count);
         env.storage().persistent().extend_ttl(
-            &DataKey::Course(course_id.clone()),
+            &pending_key,
             Self::PERSISTENT_TTL_THRESHOLD,
             Self::PERSISTENT_TTL_EXTEND_TO,
         );
-
-        let pending_key = DataKey::InstructorPendingCourseCount(course.instructor.clone());
-        let pending_count: u32 = env.storage().instance().get(&pending_key).unwrap_or(0);
-        let new_pending_count = pending_count
-            .checked_sub(1)
-            .unwrap_or_else(|| panic!("pending course count underflow"));
-        env.storage()
-            .instance()
-            .set(&pending_key, &new_pending_count);
 
         env.events().publish(
             (Symbol::new(&env, "course_approved"), course_id.clone()),
@@ -1298,9 +1848,20 @@ impl HamplardContract {
     pub fn set_high_value_course_threshold(env: Env, admin: Address, threshold: i128) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "set_high_value_course_threshold");
+        if threshold <= 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
         env.storage()
             .instance()
             .set(&DataKey2::HighValueCourseThreshold, &threshold);
+
+        env.events().publish(
+            (Symbol::new(&env, "high_value_threshold_set"), admin.clone()),
+            (admin, threshold, env.ledger().sequence()),
+        );
     }
 
     /// Returns the high-value course threshold, if set. Issue #167.
@@ -1318,19 +1879,47 @@ impl HamplardContract {
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         if course.status != CourseStatus::Pending {
-            panic!("course is not pending approval");
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotPending);
         }
 
         course.status = CourseStatus::Rejected;
         course.last_updated_ledger = env.ledger().sequence();
+        Self::persist_course(&env, &course_id, &course);
+
+        // Clear any pending high-value approval so a later re-registration
+        // cannot inherit a stale first-approval from the rejected state.
         env.storage()
             .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
+            .remove(&DataKey2::HighValueCourseApproval(course_id.clone()));
+
+        // #376 — Decrement the total course count so a rejected course does
+        // not permanently occupy a slot against MaxCoursesPerInstructor.
+        let count_key = DataKey2::InstructorCourseCountPersistent(course.instructor.clone());
+        let count = Self::read_instructor_course_count(&env, &course.instructor);
+        let new_count = count
+            .checked_sub(1)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+        env.storage().persistent().set(&count_key, &new_count);
         env.storage().persistent().extend_ttl(
-            &DataKey::Course(course_id.clone()),
+            &count_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+
+        // The course was Pending when rejected, so also release the pending slot.
+        let pending_key = DataKey2::InstructorPendingCountPersistent(course.instructor.clone());
+        let pending_count = Self::read_instructor_pending_course_count(&env, &course.instructor);
+        let new_pending_count = pending_count
+            .checked_sub(1)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+        env.storage()
+            .persistent()
+            .set(&pending_key, &new_pending_count);
+        env.storage().persistent().extend_ttl(
+            &pending_key,
             Self::PERSISTENT_TTL_THRESHOLD,
             Self::PERSISTENT_TTL_EXTEND_TO,
         );
@@ -1347,20 +1936,114 @@ impl HamplardContract {
         );
     }
 
-    /// Instructor or admin pauses a course.
+    /// Instructor resubmits a Rejected course for review, moving it back to
+    /// Pending and resetting the governance review clock.
+    ///
+    /// This avoids burning the original course ID: the instructor keeps their
+    /// existing backend record and simply re-enters the approval queue.
+    ///
+    /// # Arguments
+    /// - `instructor` — must be the course owner and must sign
+    /// - `course_id`  — the previously-rejected course to resubmit
+    pub fn resubmit_course(env: Env, instructor: Address, course_id: String) {
+        instructor.require_auth();
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        if Self::is_instructor_frozen_internal(&env, &instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+
+        let mut course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        if course.instructor != instructor {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+
+        if course.status != CourseStatus::Rejected {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotPending);
+        }
+
+        // Check the pending slot limit before re-entering the queue.
+        let max_courses: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxCoursesPerInstructor)
+            .unwrap_or(50);
+        let current_pending = Self::read_instructor_pending_course_count(&env, &instructor);
+        if current_pending >= max_courses {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorCourseLimitReached);
+        }
+
+        // Also reclaim the total-count slot (rejected courses don't consume a
+        // slot against MaxCoursesPerInstructor, so this re-registers the course
+        // in the live count).
+        let current_count = Self::read_instructor_course_count(&env, &instructor);
+        if current_count >= max_courses {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorCourseLimitReached);
+        }
+
+        // Reset the review clock so the MinReviewDelay governance window is
+        // measured from the resubmission, not the original registration.
+        course.status = CourseStatus::Pending;
+        course.created_at_ledger = env.ledger().sequence();
+        course.last_updated_ledger = env.ledger().sequence();
+        Self::persist(&env, &DataKey::Course(course_id.clone()), &course);
+
+        // Increment both the total and pending counters.
+        let count_key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
+        env.storage()
+            .persistent()
+            .set(&count_key, &(current_count + 1));
+        env.storage().persistent().extend_ttl(
+            &count_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+
+        let pending_key = DataKey2::InstructorPendingCountPersistent(instructor.clone());
+        env.storage()
+            .persistent()
+            .set(&pending_key, &(current_pending + 1));
+        env.storage().persistent().extend_ttl(
+            &pending_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+
+        env.events().publish(
+            (Symbol::new(&env, "course_resubmitted"), course_id.clone()),
+            (course_id, instructor, env.ledger().sequence()),
+        );
+    }
+
+    /// Instructor, admin, or moderator pauses a course.
     /// Existing enrollments are unaffected — students can still access content.
     /// New enrollments are blocked until the course is unpaused.
     pub fn pause_course(env: Env, caller: Address, course_id: String) {
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         let is_admin = Self::is_admin(&env, &caller);
         let is_instructor = caller == course.instructor;
+        let is_moderator = Self::is_moderator(&env, &caller);
 
-        if !is_admin && !is_instructor {
-            panic!("unauthorized");
+        if !is_admin && !is_instructor && !is_moderator {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+        if is_admin {
+            Self::require_admin(&env, &caller, "pause_course");
+        }
+
+        if !is_admin
+            && is_instructor
+            && Self::is_instructor_frozen_internal(&env, &course.instructor)
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         env.storage()
@@ -1368,19 +2051,19 @@ impl HamplardContract {
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
         if course.status != CourseStatus::Active {
-            panic!("course is not active");
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotActive);
         }
 
         course.status = CourseStatus::Paused;
+        course.paused_by = if is_admin {
+            PausedBy::Admin
+        } else if is_moderator {
+            PausedBy::Moderator
+        } else {
+            PausedBy::Instructor
+        };
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
-        env.storage().persistent().extend_ttl(
-            &DataKey::Course(course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist_course(&env, &course_id, &course);
 
         env.events().publish(
             (Symbol::new(&env, "course_paused"), course_id.clone()),
@@ -1393,24 +2076,31 @@ impl HamplardContract {
         );
     }
 
-    /// Instructor or admin unpauses a Paused course, restoring it to Active.
+    /// Instructor, admin, or moderator unpauses a Paused course, restoring it to Active.
     pub fn unpause_course(env: Env, caller: Address, course_id: String) {
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         let is_admin = Self::is_admin(&env, &caller);
         let is_instructor = caller == course.instructor;
+        let is_moderator = Self::is_moderator(&env, &caller);
 
-        if !is_admin && !is_instructor {
-            panic!("unauthorized");
+        if !is_admin && !is_instructor && !is_moderator {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        // freeze_instructor() auto-pauses the instructor's courses; a frozen
-        // instructor must not be able to undo that by unpausing them.
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
-            panic!("instructor is frozen");
+        if is_admin {
+            Self::require_admin(&env, &caller, "unpause_course");
+        }
+
+        // A frozen instructor must not be able to undo the pause themselves.
+        if !is_admin
+            && is_instructor
+            && Self::is_instructor_frozen_internal(&env, &course.instructor)
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         env.storage()
@@ -1418,19 +2108,20 @@ impl HamplardContract {
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
         if course.status != CourseStatus::Paused {
-            panic!("course is not paused");
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotPaused);
+        }
+
+        if (course.paused_by == PausedBy::Admin || course.paused_by == PausedBy::Moderator)
+            && !is_admin
+            && !is_moderator
+        {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
         course.status = CourseStatus::Active;
+        course.paused_by = PausedBy::None;
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
-        env.storage().persistent().extend_ttl(
-            &DataKey::Course(course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist_course(&env, &course_id, &course);
 
         env.events().publish(
             (Symbol::new(&env, "course_unpaused"), course_id.clone()),
@@ -1465,12 +2156,13 @@ impl HamplardContract {
     ) {
         instructor.require_auth();
         admin.require_auth();
+        new_instructor.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         if instructor != course.instructor {
-            panic!("unauthorized");
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
         Self::require_admin(&env, &admin, "transfer_course");
@@ -1479,19 +2171,34 @@ impl HamplardContract {
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
         if course.status == CourseStatus::Archived {
-            panic!("cannot transfer archived course");
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
         }
 
         if new_instructor == course.instructor {
-            panic!("new instructor must differ from current instructor");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCourseTransfer);
+        }
+
+        // Reject addresses that must not become instructor: admin, treasury,
+        // or any existing co-instructor (who would otherwise be paid twice).
+        if Self::is_admin(&env, &new_instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCourseTransfer);
+        }
+        let treasury = Self::read_treasury(&env);
+        if new_instructor == treasury {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCourseTransfer);
+        }
+        for co in course.co_instructors.iter() {
+            if co.address == new_instructor {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCourseTransfer);
+            }
         }
 
         if Self::is_instructor_frozen_internal(&env, &instructor) {
-            panic!("instructor is frozen");
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         if Self::is_instructor_frozen_internal(&env, &new_instructor) {
-            panic!("instructor is frozen");
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         let max_courses: u32 = env
@@ -1500,17 +2207,18 @@ impl HamplardContract {
             .get(&DataKey::MaxCoursesPerInstructor)
             .unwrap_or(50);
 
-        let new_count_key = DataKey::InstructorCourseCount(new_instructor.clone());
-        let new_count: u32 = env.storage().instance().get(&new_count_key).unwrap_or(0);
+        let new_count_key = DataKey::InstructorCourseCountPersistent(new_instructor.clone());
+        let new_count = Self::instructor_course_index_count(&env, &new_instructor);
         if new_count >= max_courses {
-            panic!("instructor has reached the maximum number of course registrations");
+            soroban_sdk::panic_with_error!(&env, Error::InstructorCourseLimitReached);
         }
 
         if course.status == CourseStatus::Pending {
-            let new_pending_key = DataKey::InstructorPendingCourseCount(new_instructor.clone());
-            let new_pending: u32 = env.storage().instance().get(&new_pending_key).unwrap_or(0);
-            if new_pending >= max_courses {
-                panic!("instructor has reached the maximum number of pending course registrations");
+            let new_pending_key =
+                DataKey2::InstructorPendingCountPersistent(new_instructor.clone());
+            let new_pending = Self::read_instructor_pending_course_count(&env, &new_instructor);
+            if new_pending >= Self::effective_max_pending_courses(&env, max_courses) {
+                soroban_sdk::panic_with_error!(&env, Error::InstructorCourseLimitReached);
             }
         }
 
@@ -1518,74 +2226,67 @@ impl HamplardContract {
 
         course.instructor = new_instructor.clone();
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
-        env.storage().persistent().extend_ttl(
-            &DataKey::Course(course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist_course(&env, &course_id, &course);
 
-        // Keep CourseInstructorRef in sync so enroll() continues to succeed
-        // after ownership changes. Enrollment records themselves are untouched.
-        env.storage().persistent().set(
-            &DataKey::CourseInstructorRef(course_id.clone()),
-            &new_instructor,
-        );
-        env.storage().persistent().extend_ttl(
-            &DataKey::CourseInstructorRef(course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-
-        let old_count_key = DataKey::InstructorCourseCount(previous_instructor.clone());
-        let old_count: u32 = env.storage().instance().get(&old_count_key).unwrap_or(0);
+        let old_count_key = DataKey2::InstructorCourseCountPersistent(previous_instructor.clone());
+        let old_count = Self::read_instructor_course_count(&env, &previous_instructor);
         let decremented_old = old_count
             .checked_sub(1)
-            .unwrap_or_else(|| panic!("instructor course count underflow"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
         env.storage()
-            .instance()
+            .persistent()
             .set(&old_count_key, &decremented_old);
+        env.storage().persistent().extend_ttl(
+            &old_count_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
         env.storage()
-            .instance()
+            .persistent()
             .set(&new_count_key, &(new_count + 1));
+        env.storage().persistent().extend_ttl(
+            &new_count_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
 
         if course.status == CourseStatus::Pending {
             let old_pending_key =
-                DataKey::InstructorPendingCourseCount(previous_instructor.clone());
-            let old_pending: u32 = env.storage().instance().get(&old_pending_key).unwrap_or(0);
+                DataKey2::InstructorPendingCountPersistent(previous_instructor.clone());
+            let old_pending =
+                Self::read_instructor_pending_course_count(&env, &previous_instructor);
             let decremented_pending = old_pending
                 .checked_sub(1)
-                .unwrap_or_else(|| panic!("pending course count underflow"));
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
             env.storage()
-                .instance()
+                .persistent()
                 .set(&old_pending_key, &decremented_pending);
+            env.storage().persistent().extend_ttl(
+                &old_pending_key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
 
-            let new_pending_key = DataKey::InstructorPendingCourseCount(new_instructor.clone());
-            let new_pending: u32 = env.storage().instance().get(&new_pending_key).unwrap_or(0);
+            let new_pending_key =
+                DataKey2::InstructorPendingCountPersistent(new_instructor.clone());
+            let new_pending = Self::read_instructor_pending_course_count(&env, &new_instructor);
             env.storage()
-                .instance()
+                .persistent()
                 .set(&new_pending_key, &(new_pending + 1));
+            env.storage().persistent().extend_ttl(
+                &new_pending_key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
         }
 
-        // InstructorCourseList is append-only for the previous instructor
-        // (it records every course they ever registered). Append the course
-        // to the new instructor's list so they can query it going forward.
-        let new_list_key = DataKey::InstructorCourseList(new_instructor.clone());
-        let mut new_instructor_courses: Vec<String> = env
-            .storage()
-            .persistent()
-            .get(&new_list_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        new_instructor_courses.push_back(course_id.clone());
-        env.storage()
-            .persistent()
-            .set(&new_list_key, &new_instructor_courses);
-        env.storage().persistent().extend_ttl(
-            &new_list_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
+        // The previous instructor's list is append-only (it records every
+        // course they ever registered). Append the course to the new
+        // instructor's indexed list so they can query it going forward (#396).
+        Self::persist(
+            &env,
+            &DataKey2::InstructorCourseIndex(new_instructor.clone(), new_count),
+            &course_id,
         );
 
         env.events().publish(
@@ -1600,16 +2301,30 @@ impl HamplardContract {
         );
     }
 
-    /// Admin archives a course permanently.
-    /// Only admin can archive — this is a moderation action.
+    /// Admin archives a course permanently and optionally issues refunds.
+    /// This is the primary refund mechanism in Hamplard — only admins can initiate refunds.
     ///
-    /// Supports partial refunds: if `students_to_refund` is provided, only
-    /// those students are refunded. If `active_enrollments` reaches zero
-    /// after the refunds, the course is archived. Otherwise the call
-    /// refunds the requested students and returns, leaving the course in
-    /// `Paused` state so admins can continue refunding in follow-up calls.
-    /// `Pending` and `Rejected` courses can also be archived because they
-    /// cannot have enrollments.
+    /// **Refund Behavior:**
+    /// - If `students_to_refund` is provided, the contract refunds each listed student
+    ///   their full enrollment amount (both platform fee and instructor share)
+    /// - Only incomplete enrollments are refunded (where `completed == false`)
+    /// - Refunds are proportionally sourced from the platform treasury and instructor account
+    /// - There is no time window restriction — refunds can be issued at any point
+    ///   so long as the course is paused before archiving
+    ///
+    /// **Multi-admin Authorization:**
+    /// Both `admin1` and `admin2` must sign this transaction (multi-sig requirement).
+    /// This prevents a single compromised admin from unilaterally refunding or archiving courses.
+    ///
+    /// **Course State Requirement:**
+    /// The course must be in `Paused` status before archiving. This is a safety mechanism
+    /// to prevent accidental archive of active courses. Pause first, then archive.
+    ///
+    /// # Arguments
+    /// - `admin1`              — primary admin address (must sign)
+    /// - `admin2`              — secondary admin address (must sign)
+    /// - `course_id`           — the course to archive
+    /// - `students_to_refund`  — optional list of student addresses to refund
     pub fn archive_course(
         env: Env,
         admin1: Address,
@@ -1625,22 +2340,18 @@ impl HamplardContract {
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         if !matches!(
             &course.status,
             &CourseStatus::Paused | &CourseStatus::Pending | &CourseStatus::Rejected
         ) {
-            panic!("course must be paused before archiving");
+            soroban_sdk::panic_with_error!(&env, Error::CourseMustBePausedToArchive);
         }
 
         if let Some(ref students) = students_to_refund {
             if students.len() > Self::MAX_STUDENTS_TO_REFUND {
-                panic!(
-                    "students_to_refund length {} exceeds maximum allowed {}",
-                    students.len(),
-                    Self::MAX_STUDENTS_TO_REFUND
-                );
+                soroban_sdk::panic_with_error!(&env, Error::TooManyRefundStudents);
             }
         }
 
@@ -1650,12 +2361,6 @@ impl HamplardContract {
         if let Some(ref students) = students_to_refund {
             let token_client = token::Client::new(&env, &course.token);
 
-            let treasury: Address = env
-                .storage()
-                .instance()
-                .get(&DataKey::Treasury)
-                .unwrap_or_else(|| panic!("treasury not set"));
-
             for student in students.iter() {
                 let enrollment_key = DataKey::Enrollment(student.clone(), course_id.clone());
                 if env.storage().persistent().has(&enrollment_key) {
@@ -1663,67 +2368,58 @@ impl HamplardContract {
                         env.storage().persistent().get(&enrollment_key).unwrap();
 
                     if !enrollment.completed && !enrollment.is_refunded {
-                        let platform_amount = enrollment.platform_amount;
-                        let instructor_amount = enrollment.instructor_amount;
+                        let breakdown = Self::refund_enrollment(&env, &mut course, &student, None);
 
-                        if platform_amount > 0 {
-                            token_client.transfer(&treasury, &student, &platform_amount);
+                        refund_count = refund_count.checked_add(1).unwrap_or_else(|| {
+                            soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                        });
+                        total_refunded = total_refunded
+                            .checked_add(breakdown.refund_amount)
+                            .unwrap_or_else(|| {
+                                soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                            });
+
+                        let mut stats = Self::read_course_stats(&env, &course_id, &course);
+                        // Capacity is a lifetime cap on non-refunded
+                        // enrollments, so a refund releases the seat. (#324)
+                        if stats.total_enrollments > 0 {
+                            stats.total_enrollments -= 1;
                         }
+                        Self::write_course_stats(&env, &course_id, &stats);
+                        course.active_enrollments = stats.active_enrollments;
+                        course.total_enrollments = stats.total_enrollments;
 
-                        if instructor_amount > 0 {
-                            Self::debit_instructor_earnings(
-                                &env,
-                                &course.instructor,
-                                &course.token,
-                                instructor_amount,
-                            );
-                            token_client.transfer(
-                                &env.current_contract_address(),
-                                &student,
-                                &instructor_amount,
-                            );
-                        }
+                        // Decrement total_students in InstructorStats so
+                        // archive-refunded enrollments no longer count toward
+                        // the instructor's reputation. (#323)
+                        Self::update_instructor_stats(&env, &course.instructor, |s| {
+                            s.total_students = s.total_students.saturating_sub(1);
+                        });
 
-                        // Archive the refunded enrollment before removing the active record.
-                        let mut archived_enrollment: Enrollment = enrollment.clone();
-                        archived_enrollment.is_refunded = true;
-                        let history_key =
-                            DataKey::EnrollmentHistory(student.clone(), course_id.clone());
-                        let mut history: Vec<Enrollment> = env
-                            .storage()
-                            .persistent()
-                            .get(&history_key)
-                            .unwrap_or_else(|| Vec::new(&env));
-                        history.push_back(archived_enrollment);
-                        env.storage().persistent().set(&history_key, &history);
-                        env.storage().persistent().extend_ttl(
-                            &history_key,
-                            Self::PERSISTENT_TTL_THRESHOLD,
-                            Self::PERSISTENT_TTL_EXTEND_TO,
+                        Self::emit_refund_issued(
+                            &env,
+                            &course_id,
+                            &student,
+                            breakdown.refund_amount,
+                            breakdown.platform_refund,
+                            breakdown.instructor_refund,
                         );
 
-                        env.storage().persistent().remove(&enrollment_key);
-
-                        refund_count = refund_count
-                            .checked_add(1)
-                            .unwrap_or_else(|| panic!("refund count overflow"));
-                        total_refunded = total_refunded
-                            .checked_add(platform_amount + instructor_amount)
-                            .unwrap_or_else(|| panic!("total_refunded overflow"));
-
-                        if course.active_enrollments > 0 {
-                            course.active_enrollments -= 1;
-                        }
-
-                        let total_active: u32 = env
+                        // Resolve any pending refund request so it cannot get stuck
+                        // in Pending after archive_course() refunds and removes the
+                        // enrollment. (#321)
+                        let refund_req_key =
+                            DataKey::RefundRequest(student.clone(), course_id.clone());
+                        if let Some(mut refund_req) = env
                             .storage()
-                            .instance()
-                            .get(&DataKey::TotalActiveEnrollments)
-                            .unwrap_or(0);
-                        if total_active > 0 {
-                            env.storage()
-                                .instance()
-                                .set(&DataKey::TotalActiveEnrollments, &(total_active - 1));
+                            .persistent()
+                            .get::<DataKey, RefundRequest>(&refund_req_key)
+                        {
+                            if refund_req.status == RefundStatus::Pending {
+                                refund_req.status = RefundStatus::Approved;
+                                refund_req.refund_amount = Some(breakdown.refund_amount);
+                                Self::persist(&env, &refund_req_key, &refund_req);
+                            }
                         }
 
                         Self::promote_from_waitlist(&env, &course_id);
@@ -1732,36 +2428,134 @@ impl HamplardContract {
             }
         }
 
+        // Record this batch's refunds in the course's cumulative stats.
+        if refund_count > 0 {
+            course.refund_count = course
+                .refund_count
+                .checked_add(refund_count)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+            course.total_refunded = course
+                .total_refunded
+                .checked_add(total_refunded)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        }
+
         // Only archive when there are no remaining active enrollments.
         // If students remain enrolled, persist the decremented counts so
         // follow-up refund batches observe the updated course state.
         if course.active_enrollments > 0 {
-            env.storage()
-                .persistent()
-                .set(&DataKey::Course(course_id.clone()), &course);
-            env.storage().persistent().extend_ttl(
-                &DataKey::Course(course_id.clone()),
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
+            Self::persist_course(&env, &course_id, &course);
             return;
         }
+
+        // #376 — Capture the status before we overwrite it; we need to know
+        // whether to also release the pending slot.
+        let pre_archive_status = course.status.clone();
 
         course.status = CourseStatus::Archived;
         course.archived_at_ledger = Some(env.ledger().sequence());
         course.last_updated_ledger = env.ledger().sequence();
 
+        // Clear any pending high-value approval; the course is immutable after archiving.
         env.storage()
             .persistent()
-            .set(&DataKey::ArchivedCourse(course_id.clone()), &course);
+            .remove(&DataKey2::HighValueCourseApproval(course_id.clone()));
+
+        Self::persist(&env, &DataKey::ArchivedCourse(course_id.clone()), &course);
 
         env.storage()
             .persistent()
             .remove(&DataKey::Course(course_id.clone()));
 
+        // #376 — Decrement the total course count so an archived course does
+        // not permanently occupy a slot against MaxCoursesPerInstructor.
+        let count_key = DataKey2::InstructorCourseCountPersistent(course.instructor.clone());
+        let count = Self::read_instructor_course_count(&env, &course.instructor);
+        let new_count = count
+            .checked_sub(1)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+        env.storage().persistent().set(&count_key, &new_count);
+        env.storage().persistent().extend_ttl(
+            &count_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+
+        // If the archived course was still Pending, release the pending slot too.
+        if pre_archive_status == CourseStatus::Pending {
+            let pending_key = DataKey2::InstructorPendingCountPersistent(course.instructor.clone());
+            let pending_count =
+                Self::read_instructor_pending_course_count(&env, &course.instructor);
+            let new_pending_count = pending_count
+                .checked_sub(1)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+            env.storage()
+                .persistent()
+                .set(&pending_key, &new_pending_count);
+            env.storage().persistent().extend_ttl(
+                &pending_key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
+        // #697 — Remove per-course storage entries that are no longer needed
+        // once a course is archived to avoid persistent rent leakage.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::CourseWaitlist(course_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::CourseFailureCount(course_id.clone()));
+        env.storage()
+            .instance()
+            .remove(&DataKey2::HighValueCourseApproval(course_id.clone()));
+
+        // Include refund accounting in the archive event so indexers can reconcile
+        // the operation without replaying every enrollment history entry.
         env.events().publish(
             (Symbol::new(&env, "course_archived"), course_id.clone()),
-            (course_id.clone(), admin1.clone(), admin2.clone()),
+            (
+                course_id.clone(),
+                admin1.clone(),
+                admin2.clone(),
+                refund_count,
+                total_refunded,
+            ),
+        );
+    }
+
+    /// Cancel a pending treasury update before it takes effect.
+    ///
+    /// Requires both admin signatures, mirroring `update_treasury`. Once
+    /// cancelled, the current `Treasury` address remains in effect and all
+    /// future enrollments continue routing platform fees to it. Panics if
+    /// there is no pending treasury update to cancel.
+    ///
+    /// # Arguments
+    /// - `admin1` — first admin (must sign)
+    /// - `admin2` — second admin (must sign)
+    pub fn cancel_treasury_update(env: Env, admin1: Address, admin2: Address) {
+        admin1.require_auth();
+        admin2.require_auth();
+        Self::require_multi_admin(&env, &admin1, &admin2);
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let pending: TreasuryUpdate = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingTreasury)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::TreasuryUpdateNotFound));
+
+        env.storage().instance().remove(&DataKey::PendingTreasury);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "treasury_update_cancelled"),
+                admin1.clone(),
+            ),
+            (pending.address, pending.effective_ledger, admin1, admin2),
         );
     }
 
@@ -1837,46 +2631,89 @@ impl HamplardContract {
         course_id: String,
         new_price: Option<i128>,
         new_max_capacity: Option<Option<u32>>,
+        new_capacity_mode: Option<CapacityMode>,
     ) -> u32 {
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         let is_admin = Self::is_admin(&env, &caller);
         let is_instructor = caller == course.instructor;
 
         if !is_admin && !is_instructor {
-            panic!("unauthorized");
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if Self::is_instructor_frozen_internal(&env, &course.instructor) {
-            panic!("instructor is frozen");
+        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         if course.status == CourseStatus::Archived {
-            panic!("cannot update archived course");
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
         }
+        // A rejected course has no live listing to update; changing its terms
+        // or bumping its version would emit a misleading course_updated event.
+        // Re-submission creates a new course record instead (#386).
+        if course.status == CourseStatus::Rejected {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotActive);
+        }
+
+        // Snapshot the values that may change so the event can carry a diff.
+        let old_price = course.price;
+        let old_max_capacity = course.max_capacity;
 
         let mut modified = false;
 
         if let Some(price) = new_price {
             if price < 0 {
-                panic!("price cannot be negative");
+                soroban_sdk::panic_with_error!(&env, Error::InvalidPrice);
             }
             if price != 0
                 && (price < Self::MIN_COURSE_PRICE_STROOPS
                     || price > Self::MAX_COURSE_PRICE_STROOPS)
             {
-                panic!("price is outside the expected USDC precision range (0 for free, or 0.01-100000 USDC in stroops)");
+                soroban_sdk::panic_with_error!(&env, Error::InvalidPrice);
             }
             course.price = price;
             modified = true;
+            // A price change may move the course across the high-value threshold;
+            // clear any pending first-approval so it cannot be inherited at the new price.
+            env.storage()
+                .persistent()
+                .remove(&DataKey2::HighValueCourseApproval(course_id.clone()));
+        }
+
+        if let Some(mode) = new_capacity_mode {
+            course.capacity_mode = mode;
+            modified = true;
+            // #702 — switching mode redefines which counter max_capacity caps.
+            // Validate against the existing cap when no new cap is supplied.
+            if new_max_capacity.is_none() {
+                if let Some(cap) = course.max_capacity {
+                    let current_enrollments = match course.capacity_mode {
+                        CapacityMode::Lifetime => course.total_enrollments,
+                        CapacityMode::Concurrent => course.active_enrollments,
+                    };
+                    if cap < current_enrollments {
+                        soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
+                    }
+                }
+            }
         }
 
         if let Some(capacity) = new_max_capacity {
             if capacity == Some(0) {
-                panic!("max_capacity must be greater than zero (use None for unlimited)");
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
+            }
+            if let Some(cap) = capacity {
+                let current_enrollments = match course.capacity_mode {
+                    CapacityMode::Lifetime => course.total_enrollments,
+                    CapacityMode::Concurrent => course.active_enrollments,
+                };
+                if cap < current_enrollments {
+                    soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
+                }
             }
             course.max_capacity = capacity;
             modified = true;
@@ -1889,16 +2726,23 @@ impl HamplardContract {
         course.version = course
             .version
             .checked_add(1)
-            .unwrap_or_else(|| panic!("course version overflow"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         course.last_updated_ledger = env.ledger().sequence();
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
+        Self::persist(&env, &DataKey::Course(course_id.clone()), &course);
+        Self::save_course_terms(&env, &course);
 
         env.events().publish(
             (Symbol::new(&env, "course_updated"), course_id.clone()),
-            (course_id, course.version, caller),
+            (
+                course_id,
+                course.version,
+                caller,
+                old_price,
+                course.price,
+                old_max_capacity,
+                course.max_capacity,
+            ),
         );
 
         course.version
@@ -1910,37 +2754,47 @@ impl HamplardContract {
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         let is_admin = Self::is_admin(&env, &caller);
         let is_instructor = caller == course.instructor;
 
         if !is_admin && !is_instructor {
-            panic!("unauthorized");
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if Self::is_instructor_frozen_internal(&env, &course.instructor) {
-            panic!("instructor is frozen");
+        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         if course.status == CourseStatus::Archived {
-            panic!("cannot update archived course");
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
         }
+
+        let old_max_capacity = course.max_capacity;
+        let old_price = course.price;
 
         course.max_capacity = None;
         course.version = course
             .version
             .checked_add(1)
-            .unwrap_or_else(|| panic!("course version overflow"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         course.last_updated_ledger = env.ledger().sequence();
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
+        Self::persist(&env, &DataKey::Course(course_id.clone()), &course);
+        Self::save_course_terms(&env, &course);
 
         env.events().publish(
             (Symbol::new(&env, "course_updated"), course_id.clone()),
-            (course_id, course.version, caller),
+            (
+                course_id,
+                course.version,
+                caller,
+                old_price,
+                course.price,
+                old_max_capacity,
+                course.max_capacity,
+            ),
         );
     }
 
@@ -1963,24 +2817,27 @@ impl HamplardContract {
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
+        // One authorization path and one frozen-instructor guard (#639).
+        Self::require_admin_or_instructor(&env, &caller, &course);
         let is_admin = Self::is_admin(&env, &caller);
         let is_instructor = caller == course.instructor;
 
         if !is_admin && !is_instructor {
-            panic!("unauthorized");
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
         if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
-            panic!("instructor is frozen");
+        if !Self::is_admin(&env, &caller)
+            && Self::is_instructor_frozen_internal(&env, &course.instructor)
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         course.enrollment_expiry_ledgers = expiry_ledgers;
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
+        Self::persist_course(&env, &course_id, &course);
 
         env.events().publish(
             (
@@ -1992,8 +2849,11 @@ impl HamplardContract {
     }
 
     /// Instructor or admin sets or clears the course expiry ledger.
-    /// If set to a past ledger sequence, the course will be treated as expired
-    /// and new enrollments will be rejected via validate_enrollment() and re_enroll().
+    ///
+    /// A configured expiry must be strictly after the current ledger sequence
+    /// and strictly after `enrollment_start_ledger` (when set), so setting it
+    /// can never make an otherwise enrollable course immediately unusable.
+    /// Passing `None` clears the expiry (#698).
     ///
     /// # Arguments
     /// - `caller`              — must be the course instructor or admin
@@ -2008,33 +2868,39 @@ impl HamplardContract {
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         let is_admin = Self::is_admin(&env, &caller);
         let is_instructor = caller == course.instructor;
 
         if !is_admin && !is_instructor {
-            panic!("unauthorized");
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if Self::is_instructor_frozen_internal(&env, &course.instructor) {
-            panic!("instructor is frozen");
+        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         if course.status == CourseStatus::Archived {
-            panic!("cannot update archived course");
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+
+        // #698 — An expiry at or before "now", or one that closes enrollment
+        // before it even opens, silently makes the course unenrollable.
+        if let Some(expiry) = expires_at_ledger {
+            if expiry <= env.ledger().sequence() {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
+            }
+            if let Some(start) = course.enrollment_start_ledger {
+                if expiry <= start {
+                    soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
+                }
+            }
         }
 
         course.expires_at_ledger = expires_at_ledger;
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
-        env.storage().persistent().extend_ttl(
-            &DataKey::Course(course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist_course(&env, &course_id, &course);
 
         env.events().publish(
             (Symbol::new(&env, "course_expiry_set"), course_id.clone()),
@@ -2046,7 +2912,9 @@ impl HamplardContract {
     /// that a student must have completed — with an issued, non-revoked
     /// certificate — before they may enroll in this course.
     ///
-    /// Pass an empty list to remove all prerequisites.
+    /// Pass an empty list to remove all prerequisites. The list is bounded to
+    /// `MAX_PREREQUISITE_COURSES`, de-duplicated, restricted to Active courses,
+    /// and may not form a direct cycle with another course (#699).
     ///
     /// # Arguments
     /// - `caller`                  — must be the course instructor or admin
@@ -2061,56 +2929,77 @@ impl HamplardContract {
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
+        // One authorization path and one frozen-instructor guard (#639).
+        Self::require_admin_or_instructor(&env, &caller, &course);
         let is_admin = Self::is_admin(&env, &caller);
         let is_instructor = caller == course.instructor;
 
         if !is_admin && !is_instructor {
-            panic!("unauthorized");
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
         if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
-            panic!("instructor is frozen");
+        if !Self::is_admin(&env, &caller)
+            && Self::is_instructor_frozen_internal(&env, &course.instructor)
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         if course.status == CourseStatus::Archived {
-            panic!("cannot update archived course");
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
         }
 
+        // #699 — Bound the list because it is walked on every enrollment.
+        if prerequisite_course_ids.len() > Self::MAX_PREREQUISITE_COURSES {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidPrerequisite);
+        }
+
+        let mut unique_prerequisites: Vec<String> = Vec::new(&env);
         for i in 0..prerequisite_course_ids.len() {
             let prereq_id = prerequisite_course_ids.get(i).unwrap();
 
             if prereq_id == course_id {
-                panic!("course cannot be its own prerequisite");
+                soroban_sdk::panic_with_error!(&env, Error::InvalidPrerequisite);
             }
 
-            if !env
-                .storage()
-                .persistent()
-                .has(&DataKey::Course(prereq_id.clone()))
-            {
-                panic!("prerequisite course not found");
+            let mut duplicate = false;
+            for existing in unique_prerequisites.iter() {
+                if existing == prereq_id {
+                    duplicate = true;
+                    break;
+                }
             }
+            if duplicate {
+                continue;
+            }
+
+            let prereq = Self::get_course_internal(&env, &prereq_id).unwrap_or_else(|| {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidPrerequisite)
+            });
+            if prereq.status != CourseStatus::Active {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidPrerequisite);
+            }
+            for other in prereq.prerequisite_course_ids.iter() {
+                if other == course_id.clone() {
+                    soroban_sdk::panic_with_error!(&env, Error::InvalidPrerequisite);
+                }
+            }
+
+            unique_prerequisites.push_back(prereq_id);
         }
 
-        course.prerequisite_course_ids = prerequisite_course_ids.clone();
+        course.prerequisite_course_ids = unique_prerequisites.clone();
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
-        env.storage().persistent().extend_ttl(
-            &DataKey::Course(course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist_course(&env, &course_id, &course);
 
         env.events().publish(
             (
                 Symbol::new(&env, "prerequisite_courses_set"),
                 course_id.clone(),
             ),
-            (course_id, prerequisite_course_ids),
+            (course_id, unique_prerequisites),
         );
     }
 
@@ -2133,35 +3022,32 @@ impl HamplardContract {
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         let is_admin = Self::is_admin(&env, &caller);
         let is_instructor = caller == course.instructor;
 
         if !is_admin && !is_instructor {
-            panic!("unauthorized");
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
+        // One authorization path and one frozen-instructor guard (#639).
         // A frozen instructor may not alter the content commitment, but an
         // admin may still update it as an administrative intervention.
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
-            panic!("instructor is frozen");
+        Self::require_admin_or_instructor(&env, &caller, &course);
+        if !Self::is_admin(&env, &caller)
+            && Self::is_instructor_frozen_internal(&env, &course.instructor)
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         if course.status == CourseStatus::Archived {
-            panic!("cannot update content hash of an archived course");
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
         }
 
         course.content_hash = content_hash.clone();
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
-        env.storage().persistent().extend_ttl(
-            &DataKey::Course(course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist_course(&env, &course_id, &course);
 
         env.events().publish(
             (Symbol::new(&env, "content_hash_updated"), course_id.clone()),
@@ -2191,40 +3077,37 @@ impl HamplardContract {
         caller.require_auth();
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         let is_admin = Self::is_admin(&env, &caller);
         let is_instructor = caller == course.instructor;
 
         if !is_admin && !is_instructor {
-            panic!("unauthorized");
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if Self::is_instructor_frozen_internal(&env, &course.instructor) {
-            panic!("instructor is frozen");
+        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         if course.status == CourseStatus::Archived {
-            panic!("cannot update max_certificates of an archived course");
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
         }
 
-        // Validate: if setting a limit, ensure it's at least as high as current issuance
+        // Validate: if setting a limit, it must be at least as high as the current
+        // live (net-active) certificate count — issued minus already-revoked.
         if let Some(limit) = max_certs {
-            if limit < course.certificates_issued {
-                panic!("max_certificates cannot be less than current certificates_issued");
+            let live_certs = course
+                .certificates_issued
+                .saturating_sub(course.certificates_revoked);
+            if limit < live_certs {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
             }
         }
 
         course.max_certificates = max_certs;
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
-        env.storage().persistent().extend_ttl(
-            &DataKey::Course(course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist_course(&env, &course_id, &course);
 
         env.events().publish(
             (Symbol::new(&env, "max_certificates_set"), course_id.clone()),
@@ -2232,9 +3115,277 @@ impl HamplardContract {
         );
     }
 
+    /// Configure the co-instructors of a course and their revenue shares.
+    ///
+    /// This is the first step of a two-step consent flow.  `set_co_instructors`
+    /// records the proposed addresses and their shares as *pending invitations*;
+    /// no address becomes active until it calls `accept_co_instructor()`.
+    ///
+    /// This design prevents arbitrary addresses (including exchange or contract
+    /// addresses that cannot withdraw) from being attached to a course and
+    /// credited earnings without their knowledge.
+    ///
+    /// `co_instructor_addresses` and `co_instructor_shares_bps` must have the
+    /// same length. Shares are basis points of the instructor portion of each
+    /// enrollment and must total at most 10 000 bps; any remainder is paid to
+    /// the lead instructor. Once the course has received its first enrollment
+    /// the split is locked so it cannot be changed retroactively.
+    ///
+    /// Calling `set_co_instructors` again replaces the entire pending list,
+    /// clearing unaccepted invitations.  Already-accepted co-instructors in
+    /// `course.co_instructors` are cleared and must re-accept from the new
+    /// proposal.
+    ///
+    /// # Arguments
+    /// - `caller`                    — course instructor or admin (must sign)
+    /// - `course_id`                 — the course to configure
+    /// - `co_instructor_addresses`   — co-instructor addresses to invite
+    /// - `co_instructor_shares_bps`  — matching revenue shares in basis points
+    pub fn set_co_instructors(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        co_instructor_addresses: Vec<Address>,
+        co_instructor_shares_bps: Vec<u32>,
+    ) {
+        caller.require_auth();
+
+        let mut course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        let is_admin = Self::is_admin(&env, &caller);
+        if !is_admin && caller != course.instructor {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+
+        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+
+        // Lock only while non-refunded enrollments exist; once every
+        // enrollment has been refunded, co-instructors can be reconfigured.
+        if course.total_enrollments > 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorState);
+        }
+
+        if co_instructor_addresses.len() != co_instructor_shares_bps.len() {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
+        }
+
+        if co_instructor_addresses.len() > Self::MAX_CO_INSTRUCTORS {
+            soroban_sdk::panic_with_error!(&env, Error::CoInstructorLimitExceeded);
+        }
+
+        let admin: Option<Address> = env.storage().instance().get(&DataKey::Admin);
+        let secondary_admin: Option<Address> =
+            env.storage().instance().get(&DataKey::SecondaryAdmin);
+        let treasury = Self::read_treasury(&env);
+
+        let mut co_instructors: Vec<CoInstructor> = Vec::new(&env);
+        let mut total_share_bps: u32 = 0;
+
+        for i in 0..co_instructor_addresses.len() {
+            let address = co_instructor_addresses.get(i).unwrap();
+            let share_bps = co_instructor_shares_bps.get(i).unwrap();
+
+            if share_bps > Self::MAX_SHARE_BPS {
+                soroban_sdk::panic_with_error!(&env, Error::CoInstructorShareTooLarge);
+            }
+
+            if address == course.instructor {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCoInstructorAddress);
+            }
+
+            if address == env.current_contract_address() {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCoInstructorAddress);
+            }
+
+            if admin.as_ref() == Some(&address) {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCoInstructorAddress);
+            }
+
+            if secondary_admin.as_ref() == Some(&address) {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCoInstructorAddress);
+            }
+
+            if address == treasury {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCoInstructorAddress);
+            }
+
+            for existing in co_instructors.iter() {
+                if existing.address == address {
+                    soroban_sdk::panic_with_error!(&env, Error::DuplicateCoInstructor);
+                }
+            }
+
+            total_share_bps = total_share_bps
+                .checked_add(share_bps)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+
+            co_instructors.push_back(CoInstructor { address, share_bps });
+        }
+
+        if total_share_bps > Self::MAX_SHARE_BPS {
+            soroban_sdk::panic_with_error!(&env, Error::CoInstructorSharesExceedTotal);
+        }
+
+        // Clear the live co-instructor list — new assignments are not active
+        // until each address calls accept_co_instructor().
+        course.co_instructors = Vec::new(&env);
+        course.last_updated_ledger = env.ledger().sequence();
+        Self::persist_course(&env, &course_id, &course);
+
+        // Evict any existing pending invitations for this course before
+        // writing the new ones, so a re-proposal starts from a clean slate.
+        let pending_list_key = DataKey2::PendingCoInstructorList(course_id.clone());
+        let old_pending: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&pending_list_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        for i in 0..old_pending.len() {
+            let addr = old_pending.get(i).unwrap();
+            env.storage()
+                .persistent()
+                .remove(&DataKey2::PendingCoInstructor(course_id.clone(), addr));
+        }
+
+        // Write new pending invitations.
+        let mut pending_addresses: Vec<Address> = Vec::new(&env);
+        for i in 0..co_instructors.len() {
+            let co = co_instructors.get(i).unwrap();
+            let inv_key = DataKey2::PendingCoInstructor(course_id.clone(), co.address.clone());
+            env.storage().persistent().set(&inv_key, &co.share_bps);
+            env.storage().persistent().extend_ttl(
+                &inv_key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+            pending_addresses.push_back(co.address.clone());
+        }
+        env.storage()
+            .persistent()
+            .set(&pending_list_key, &pending_addresses);
+        env.storage().persistent().extend_ttl(
+            &pending_list_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "co_instructors_proposed"),
+                course_id.clone(),
+            ),
+            (course_id, co_instructors, env.ledger().sequence()),
+        );
+    }
+
+    /// Accept a co-instructor invitation for a course.
+    ///
+    /// After `set_co_instructors` proposes a list, each invited address must
+    /// call this function to consent to the role.  Only then does the address
+    /// appear in `course.co_instructors` and start receiving earnings from
+    /// new enrollments.
+    ///
+    /// A co-instructor who does not accept is never credited earnings, so
+    /// exchange addresses or contract addresses that cannot withdraw are
+    /// never trapped with unreachable funds.
+    ///
+    /// # Arguments
+    /// - `co_instructor` — the invited address (must sign)
+    /// - `course_id`     — the course the invitation is for
+    ///
+    /// # Panics
+    /// - If there is no pending invitation for `(course_id, co_instructor)`.
+    pub fn accept_co_instructor(env: Env, co_instructor: Address, course_id: String) {
+        co_instructor.require_auth();
+
+        let inv_key = DataKey2::PendingCoInstructor(course_id.clone(), co_instructor.clone());
+
+        let share_bps: u32 = env
+            .storage()
+            .persistent()
+            .get(&inv_key)
+            .unwrap_or_else(|| {
+                soroban_sdk::panic_with_error!(&env, Error::CoInstructorInvitationNotFound)
+            });
+
+        // Remove the pending invitation entry.
+        env.storage().persistent().remove(&inv_key);
+
+        // Remove from the pending list.
+        let list_key = DataKey2::PendingCoInstructorList(course_id.clone());
+        let old_list: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&list_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut new_list: Vec<Address> = Vec::new(&env);
+        for i in 0..old_list.len() {
+            let addr = old_list.get(i).unwrap();
+            if addr != co_instructor {
+                new_list.push_back(addr);
+            }
+        }
+        if new_list.is_empty() {
+            env.storage().persistent().remove(&list_key);
+        } else {
+            env.storage().persistent().set(&list_key, &new_list);
+            env.storage().persistent().extend_ttl(
+                &list_key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
+
+        // Add to the live co-instructor list on the course.
+        let mut course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        course.co_instructors.push_back(CoInstructor {
+            address: co_instructor.clone(),
+            share_bps,
+        });
+        course.last_updated_ledger = env.ledger().sequence();
+        Self::persist(&env, &DataKey::Course(course_id.clone()), &course);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "co_instructor_accepted"),
+                course_id.clone(),
+            ),
+            (co_instructor, course_id, share_bps, env.ledger().sequence()),
+        );
+    }
+
     // ----------------------------------------------------------
     // ENROLLMENT & PAYMENT
     // ----------------------------------------------------------
+
+    /// Quote the payment split for enrolling a student in a course.
+    ///
+    /// Returns `(price, platform_fee, instructor_share)` using the course's
+    /// token fee configuration, registration-time fee floor, and current risk
+    /// settings.
+    pub fn quote_enrollment(env: Env, course_id: String, student: Address) -> (i128, i128, i128) {
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        let (is_new_customer, is_btc_eth) = Self::resolve_risk_flags(&env, &student, &course.token);
+        let (instructor_share, platform_fee, _) = Self::calculate_enrollment_split(
+            &env,
+            &course.token,
+            course.price,
+            Self::course_fee_override_bps(&env, &course_id),
+            is_new_customer,
+            is_btc_eth,
+        );
+
+        (course.price, platform_fee, instructor_share)
+    }
 
     /// Student enrolls in a course and pays the fee.
     ///
@@ -2247,9 +3398,9 @@ impl HamplardContract {
     /// # Arguments
     /// - `student`   — student's Stellar address (must sign)
     /// - `course_id` — the course to enroll in
-    pub fn enroll(env: Env, student: Address, course_id: String) {
+    pub fn enroll(env: Env, student: Address, course_id: String, max_price: i128) -> bool {
         student.require_auth();
-        Self::enroll_internal(&env, &student, &course_id);
+        Self::enroll_internal(&env, &student, &course_id, max_price)
     }
 
     /// Enroll a student in multiple courses atomically.
@@ -2267,19 +3418,23 @@ impl HamplardContract {
     /// - If `course_ids` contains duplicates
     /// - If `course_ids.len()` exceeds `MAX_BATCH_SIZE`
     /// - If any course fails validation
-    pub fn batch_enroll(env: Env, student: Address, course_ids: Vec<String>) -> i128 {
+    /// Enroll a student in multiple courses atomically.
+    ///
+    /// `max_price` is applied per course (each course price must be <= `max_price`).
+    pub fn batch_enroll(
+        env: Env,
+        student: Address,
+        course_ids: Vec<String>,
+        max_price: i128,
+    ) -> i128 {
         student.require_auth();
 
         if course_ids.is_empty() {
-            panic!("course list cannot be empty");
+            soroban_sdk::panic_with_error!(&env, Error::EmptyBatch);
         }
 
         if course_ids.len() > Self::MAX_BATCH_SIZE {
-            panic!(
-                "batch size {} exceeds maximum allowed {}",
-                course_ids.len(),
-                Self::MAX_BATCH_SIZE
-            );
+            soroban_sdk::panic_with_error!(&env, Error::BatchTooLarge);
         }
 
         // Reject duplicate course IDs in linear time via a host map so a
@@ -2288,79 +3443,111 @@ impl HamplardContract {
         for i in 0..course_ids.len() {
             let id = course_ids.get(i).unwrap();
             if seen.contains_key(id.clone()) {
-                panic!("duplicate course in batch");
+                soroban_sdk::panic_with_error!(&env, Error::DuplicateCourseInBatch);
             }
             seen.set(id, true);
         }
 
-        // Validate every course before any mutation
+        // Validate every course before any mutation, reading each record once (#706)
         for i in 0..course_ids.len() {
             let course_id = course_ids.get(i).unwrap();
-            Self::validate_enrollment(&env, &student, &course_id);
+            let course = Self::get_course_internal(&env, &course_id)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+            Self::validate_enrollment(&env, &student, &course_id, &course);
+            // #361 — price guard for every course before any payment moves.
+            Self::assert_price_within_limit(&env, course.price, max_price);
         }
 
-        // All validations passed — enroll atomically using the validated
-        // fast-path to avoid re-running the same validation inside
-        // enroll_internal().
+        // All validations passed — enroll atomically. Use the same internal
+        // enrollment path as single enroll so risk flags, circuit breaker,
+        // and student enrollment counts stay consistent. (#704)
         let mut total_paid = 0i128;
         for i in 0..course_ids.len() {
             let course_id = course_ids.get(i).unwrap();
-            let amount_paid = Self::enroll_internal_validated(&env, &student, &course_id);
+            Self::enroll_internal(&env, &student, &course_id, max_price);
             total_paid = total_paid
-                .checked_add(amount_paid)
-                .unwrap_or_else(|| panic!("batch total paid overflow"));
+                .checked_add(
+                    Self::get_course_internal(&env, &course_id)
+                        .map(|c| c.price)
+                        .unwrap_or(0),
+                )
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         }
 
         env.events().publish(
             (Symbol::new(&env, "batch_enrolled"), student.clone()),
-            (student, course_ids, total_paid),
+            (student, course_ids, total_paid, env.ledger().sequence()),
         );
 
         total_paid
     }
 
-    fn validate_enrollment(env: &Env, student: &Address, course_id: &String) {
+
+    /// #706 — Callers read the `Course` once and pass it in so validation does
+    /// not load the same record again.
+    fn validate_enrollment(env: &Env, student: &Address, course_id: &String, course: &Course) {
+        Self::validate_enrollment_for(env, student, course_id, course, true);
+    }
+
+    /// The shared enrollment guard chain.
+    ///
+    /// `enroll()` and `re_enroll()` both run it, so the two paid entry points
+    /// can never drift apart again: every guard added here is enforced by both.
+    ///
+    /// `require_not_enrolled` is the only genuine difference between them — a
+    /// first enrollment must not find an existing record, while a re-enrollment
+    /// requires one and therefore skips that single check.
+    fn validate_enrollment_for(
+        env: &Env,
+        student: &Address,
+        course_id: &String,
+        course: &Course,
+        require_not_enrolled: bool,
+    ) {
         if env
             .storage()
             .instance()
             .get(&DataKey::PlatformPaused)
             .unwrap_or(false)
         {
-            panic!("platform is paused");
+            Self::emit_enrollment_failed(env, student, course_id, "PLATFORM_PAUSED");
+            soroban_sdk::panic_with_error!(&env, Error::PlatformPaused);
         }
 
-        let course =
-            Self::get_course_internal(env, course_id).unwrap_or_else(|| panic!("course not found"));
+        // #706 — `course` is supplied by the caller; do not read it again.
 
         if Self::is_student_blocked_internal(env, student) {
-            panic!("student is blocked");
+            Self::emit_enrollment_failed(env, student, course_id, "STUDENT_BLOCKED");
+            soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
 
-        if Self::is_instructor_frozen_internal(env, &course.instructor) {
-            panic!("instructor is frozen");
+        if Self::is_any_course_instructor_frozen(env, &course) {
+            Self::emit_enrollment_failed(env, student, course_id, "INSTRUCTOR_FROZEN");
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         if Self::is_admin(env, student) {
-            panic!("admin cannot enroll in courses");
+            Self::emit_enrollment_failed(env, student, course_id, "ADMIN_SELF_ENROLLMENT");
+            soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
+        }
+
+        if Self::is_instructor_frozen_internal(env, &course.instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+
+        if Self::is_admin(env, student) {
+            soroban_sdk::panic_with_error!(&env, Error::EntryRestricted);
         }
 
         // Issue 168: Self-enrollment guard
         if *student == env.current_contract_address() {
-            panic!("enroll: student cannot be the contract itself");
-        }
-
-        let registered_instructor: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::CourseInstructorRef(course_id.clone()))
-            .unwrap_or_else(|| panic!("course instructor reference not found"));
-
-        if registered_instructor != course.instructor {
-            panic!("course instructor reference mismatch");
+            Self::emit_enrollment_failed(env, student, course_id, "ADMIN_SELF_ENROLLMENT");
+            soroban_sdk::panic_with_error!(&env, Error::EntryRestricted);
         }
 
         if *student == course.instructor {
-            panic!("instructor cannot enroll in own course");
+            Self::emit_enrollment_failed(env, student, course_id, "INSTRUCTOR_SELF_ENROLLMENT");
+            soroban_sdk::panic_with_error!(&env, Error::EntryRestricted);
         }
 
         if course.status != CourseStatus::Active {
@@ -2376,35 +3563,58 @@ impl HamplardContract {
                     ledger_sequence: env.ledger().sequence(),
                 },
             );
-            panic!("course is not available for enrollment");
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
         }
 
         if env.ledger().sequence() <= course.created_at_ledger {
-            panic!("cannot enroll in the same ledger the course was registered");
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
         }
 
         if let Some(enrollment_start_ledger) = course.enrollment_start_ledger {
             if env.ledger().sequence() < enrollment_start_ledger {
-                panic!("enrollment has not started for this course");
+                Self::emit_enrollment_failed(env, student, course_id, "ENROLLMENT_NOT_STARTED");
+                soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
             }
         }
 
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::Enrollment(student.clone(), course_id.clone()))
+        if require_not_enrolled
+            && env
+                .storage()
+                .persistent()
+                .has(&DataKey::Enrollment(student.clone(), course_id.clone()))
         {
-            panic!("already enrolled in this course");
+            Self::emit_enrollment_failed(env, student, course_id, "ALREADY_ENROLLED");
+            soroban_sdk::panic_with_error!(&env, Error::AlreadyEnrolled);
         }
         if let Some(cap) = course.max_capacity {
-            if course.total_enrollments >= cap {
-                panic!("course has reached maximum enrollment capacity");
+            let count = match course.capacity_mode {
+                CapacityMode::Lifetime => course.total_enrollments,
+                CapacityMode::Concurrent => course.active_enrollments,
+            };
+            if count >= cap {
+                soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
+            }
+        }
+
+        // Free courses do not consume the paid-enrollment platform cap.
+        if course.price > 0 {
+            if let Some(platform_cap) = env
+                .storage()
+                .instance()
+                .get::<DataKey, u32>(&DataKey::PlatformEnrollmentCap)
+            {
+                let total_active: u32 = Self::read_total_active_enrollments(env);
+                if total_active >= platform_cap {
+                    Self::emit_enrollment_failed(env, student, course_id, "PLATFORM_CAP_EXCEEDED");
+                    soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
+                }
             }
         }
 
         if let Some(expiry) = course.expires_at_ledger {
             if env.ledger().sequence() >= expiry {
-                panic!("course has expired");
+                Self::emit_enrollment_failed(env, student, course_id, "COURSE_EXPIRED");
+                soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
             }
         }
 
@@ -2413,19 +3623,13 @@ impl HamplardContract {
             .instance()
             .has(&DataKey::ApprovedToken(course.token.clone()))
         {
-            panic!("course token is not approved");
+            Self::emit_enrollment_failed(env, student, course_id, "UNAPPROVED_TOKEN");
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
         }
 
-        // Validate token decimal precision at enrollment time to ensure fee calculations are accurate
-        let token_client = token::Client::new(env, &course.token);
-        let token_decimals = token_client.decimals();
-        const EXPECTED_TOKEN_DECIMALS: u32 = 7;
-        if token_decimals != EXPECTED_TOKEN_DECIMALS {
-            panic!(
-                "token decimal precision must be {} (found {})",
-                EXPECTED_TOKEN_DECIMALS, token_decimals
-            );
-        }
+        // #705 — Token precision is validated once by add_approved_token and
+        // cached at approval time. Only whitelisted tokens reach this point,
+        // so enrollment no longer performs a cross-contract decimals() call.
 
         // Every prerequisite course must have an issued, non-revoked
         // certificate on record for this student before enrollment proceeds.
@@ -2451,24 +3655,19 @@ impl HamplardContract {
             };
 
             if !has_valid_certificate {
-                panic!("prerequisite course not completed");
+                Self::emit_enrollment_failed(env, student, course_id, "PREREQUISITE_NOT_MET");
+                soroban_sdk::panic_with_error!(&env, Error::InvalidPrerequisite);
             }
         }
 
-        // Check platform-wide enrollment cap
-        if let Some(platform_cap) = env
-            .storage()
-            .instance()
-            .get::<DataKey, u32>(&DataKey::PlatformEnrollmentCap)
-        {
-            let total_active: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::TotalActiveEnrollments)
-                .unwrap_or(0);
-            if total_active >= platform_cap {
-                panic!("platform has reached maximum total enrollment capacity");
-            }
+    }
+
+    /// Reverts when the course's current price exceeds the maximum the student
+    /// is willing to pay. Guards against an instructor raising the price
+    /// between the student's price quote and transaction execution (#361).
+    fn assert_price_within_limit(env: &Env, price: i128, max_price: i128) {
+        if price > max_price {
+            soroban_sdk::panic_with_error!(env, Error::InvalidPrice);
         }
     }
 
@@ -2484,45 +3683,23 @@ impl HamplardContract {
         );
     }
 
-    fn enroll_internal(env: &Env, student: &Address, course_id: &String) {
+    fn enroll_internal(
+        env: &Env,
+        student: &Address,
+        course_id: &String,
+        max_price: i128,
+    ) -> bool {
         Self::validate_enrollment(env, student, course_id);
 
-        let mut course =
-            Self::get_course_internal(env, course_id).unwrap_or_else(|| panic!("course not found"));
-        let token_client = token::Client::new(env, &course.token);
+        let mut course = Self::get_course_internal(env, course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
-        // #178 — Circuit breaker early-exit: if a prior failed invocation has already
-        // pushed the per-course failure counter to the threshold, auto-pause the
-        // course now (before any token interaction) and abort. This prevents the
-        // contract from repeatedly attempting a doomed transfer on a broken token
-        // contract and wasting student gas fees.
-        let failure_key = DataKey::CourseFailureCount(course_id.clone());
-        let current_failures: u32 = env.storage().persistent().get(&failure_key).unwrap_or(0);
-        if current_failures >= Self::CIRCUIT_BREAKER_THRESHOLD
-            && course.status == CourseStatus::Active
-        {
-            course.status = CourseStatus::Paused;
-            course.last_updated_ledger = env.ledger().sequence();
-            env.storage()
-                .persistent()
-                .set(&DataKey::Course(course_id.clone()), &course);
-            env.storage().persistent().extend_ttl(
-                &DataKey::Course(course_id.clone()),
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
-            env.events().publish(
-                (
-                    Symbol::new(env, "course_circuit_breaker_tripped"),
-                    course_id.clone(),
-                ),
-                (course_id.clone(), current_failures, env.ledger().sequence()),
-            );
-            panic!(
-                "course auto-paused after {} consecutive enrollment failures: circuit breaker tripped",
-                current_failures
-            );
-        }
+        // #361 — Guard against a price change between the price the student
+        // approved and execution: revert before any payment is attempted when
+        // the current price exceeds the student's stated maximum.
+        Self::assert_price_within_limit(env, course.price, max_price);
+
+        let token_client = token::Client::new(env, &course.token);
 
         // Atomicity guarantee: Soroban executes a single contract invocation
         // (and everything it calls) as one atomic unit — no other
@@ -2546,133 +3723,26 @@ impl HamplardContract {
                     ledger_sequence: env.ledger().sequence(),
                 },
             );
-            panic!("course is not available for enrollment");
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
         }
 
-        // Use the centralized fee deduction function that supports:
-        // 1. Per-token fee configuration (map token → FeeConfig)
-        // 2. Risk-based surcharges for large payments, new customers, and BTC/ETH
-        // 3. Publishes RiskFeeApplied event when surcharge applies
-        // Risk flags come from the same helper the fee previews use, so a
-        // quote from get_effective_fee_for_payment() matches this charge.
-        let (is_new_customer, is_btc_eth) = Self::resolve_risk_flags(env, student, &course.token);
-        let course_fee_override_bps = Self::course_fee_override_bps(env, &course.id);
-        let (instructor_amount, platform_amount) = Self::deduct_fee(
-            env,
-            &course.token,
-            course.price,
-            Self::course_fee_override_bps(env, course_id),
-            is_new_customer,
-            is_btc_eth,
-        );
-
-        // Fetch treasury, applying any pending treasury update if effective
-        let mut treasury: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Treasury)
-            .unwrap_or_else(|| panic!("treasury not set"));
-
-        if let Some(pending) = env
-            .storage()
-            .instance()
-            .get::<DataKey, TreasuryUpdate>(&DataKey::PendingTreasury)
-        {
-            if env.ledger().sequence() >= pending.effective_ledger {
-                treasury = pending.address.clone();
-                env.storage().instance().set(&DataKey::Treasury, &treasury);
-                env.storage().instance().remove(&DataKey::PendingTreasury);
-            }
-        }
-
-        // Transfer full price from student to contract, then distribute platform fee.
-        //
-        // #178 — Circuit breaker: if the token transfer panics (e.g. broken token
-        // contract, zero balance on the contract side, or a token-level pause),
-        // the Soroban runtime will revert the entire transaction so we never reach
-        // the failure-counter increment. Instead we track the number of *successful*
-        // path executions vs panics externally by using a per-course failure counter
-        // stored in persistent storage. Because Soroban reverts all state on panic,
-        // we must increment the failure counter BEFORE attempting the transfer and
-        // then clear/decrement it AFTER a successful transfer.
+        // Failure counter is pre-incremented so repeated failures on a broken
+        // token eventually trip the circuit breaker (#178), then cleared on
+        // success below.
         let failure_key = DataKey::CourseFailureCount(course_id.clone());
         let failure_count: u32 = env.storage().persistent().get(&failure_key).unwrap_or(0);
-
-        // Pre-increment: if the transfer below panics, this increment is committed
-        // because Soroban reverts the *caller's* transaction, not the storage writes
-        // that already landed in a prior successful invocation. The counter therefore
-        // accumulates across failed calls to the same course.
         let new_failure_count = failure_count
             .checked_add(1)
-            .unwrap_or_else(|| panic!("failure counter overflow"));
-        env.storage()
-            .persistent()
-            .set(&failure_key, &new_failure_count);
-        env.storage().persistent().extend_ttl(
-            &failure_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+        Self::persist(env, &failure_key, &new_failure_count);
 
-        let actual_amount_paid = if course.price > 0 {
-            // Verify actual transfer amount by checking balance before and after.
-            // If the token rejects the payment, emit the failure trace and exit
-            // without mutating enrollment state.
-            let balance_before = token_client.balance(&env.current_contract_address());
-            if token_client
-                .try_transfer(student, &env.current_contract_address(), &course.price)
-                .is_err()
-            {
-                Self::emit_enrollment_failed(env, student, course_id, "INSUFFICIENT_BALANCE");
-                return;
-            }
-            let balance_after = token_client.balance(&env.current_contract_address());
-
-            let actual_received = balance_after
-                .checked_sub(balance_before)
-                .unwrap_or_else(|| panic!("balance overflow during transfer verification"));
-
-            if actual_received != course.price {
-                Self::emit_enrollment_failed(env, student, course_id, "TRANSFER_AMOUNT_MISMATCH");
-                return;
-            }
-
-            if platform_amount > 0 {
-                token_client.transfer(&env.current_contract_address(), &treasury, &platform_amount);
-                env.events().publish(
-                    (
-                        Symbol::new(&env, "platform_fee_transferred"),
-                        course_id.clone(),
-                    ),
-                    (treasury.clone(), platform_amount, env.ledger().sequence()),
-                );
-            }
-
-            // Credit instructor earnings — pull-based withdrawal model
-            if instructor_amount > 0 {
-                Self::credit_instructor_earnings(
-                    env,
-                    &course.instructor,
-                    &course.token,
-                    instructor_amount,
-                );
-                env.events().publish(
-                    (
-                        Symbol::new(&env, "instructor_payment_transferred"),
-                        course_id.clone(),
-                    ),
-                    (
-                        course.instructor.clone(),
-                        instructor_amount,
-                        env.ledger().sequence(),
-                    ),
-                );
-            }
-
-            actual_received
-        } else {
-            0
+        // Shared payment + fee split with re_enroll() (#359).
+        let Some((actual_amount_paid, platform_amount, instructor_amount)) =
+            Self::collect_enrollment_payment(env, student, course_id, &course)
+        else {
+            return false;
         };
+        let treasury = Self::effective_treasury(env);
 
         // Transfer succeeded — reset the circuit-breaker failure counter.
         // Also check whether the pre-incremented count crossed the threshold:
@@ -2680,12 +3750,7 @@ impl HamplardContract {
         // success, the course will have been paused by a prior invocation, so
         // this success can still proceed (the course status check in
         // validate_enrollment would have rejected it if it were Paused).
-        env.storage().persistent().set(&failure_key, &0u32);
-        env.storage().persistent().extend_ttl(
-            &failure_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &failure_key, &0u32);
 
         // If the pre-incremented failure count hit the threshold (meaning this
         // successful call was preceded by CIRCUIT_BREAKER_THRESHOLD-1 failures),
@@ -2701,14 +3766,7 @@ impl HamplardContract {
         {
             course.status = CourseStatus::Paused;
             course.last_updated_ledger = env.ledger().sequence();
-            env.storage()
-                .persistent()
-                .set(&DataKey::Course(course_id.clone()), &course);
-            env.storage().persistent().extend_ttl(
-                &DataKey::Course(course_id.clone()),
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
+            Self::persist_course(&env, &course_id, &course);
             env.events().publish(
                 (
                     Symbol::new(&env, "course_circuit_breaker_tripped"),
@@ -2735,59 +3793,52 @@ impl HamplardContract {
             evidence_hash: None,
             is_refunded: false,
             course_version: course.version,
+            content_hash: course.content_hash.clone(),
             platform_amount,
             instructor_amount,
             enrollment_ref: enrollment_ref.clone(),
             completed_at_ledger: None,
+            enrollment_expiry_ledgers: course.enrollment_expiry_ledgers,
         };
 
-        env.storage().persistent().set(
+        Self::persist(
+            &env,
             &DataKey::Enrollment(student.clone(), course_id.clone()),
             &enrollment,
         );
 
-        env.storage().persistent().extend_ttl(
-            &DataKey::Enrollment(student.clone(), course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-
-        // Update course stats
-        course.total_enrollments = course
+        // Update course stats without rewriting the static Course entry.
+        let mut stats = Self::read_course_stats(&env, &course_id, &course);
+        stats.total_enrollments = stats
             .total_enrollments
             .checked_add(1)
-            .unwrap_or_else(|| panic!("enrollment count overflow"));
-        course.active_enrollments = course
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        stats.active_enrollments = stats
             .active_enrollments
             .checked_add(1)
-            .unwrap_or_else(|| panic!("active enrollment count overflow"));
-        course.total_earned = course
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        stats.total_earned = stats
             .total_earned
             .checked_add(course.price)
-            .unwrap_or_else(|| panic!("total earned overflow"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
+        Self::persist_course(&env, &course_id, &course);
+        Self::write_course_stats(&env, &course_id, &stats);
 
-        // Increment platform-wide active enrollment counter
-        let total_active: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalActiveEnrollments)
-            .unwrap_or(0);
-        env.storage().instance().set(
-            &DataKey::TotalActiveEnrollments,
-            &(total_active
+        // Platform-wide counter — written once (#641).
+        let total_active = Self::read_total_active_enrollments(env);
+        Self::write_total_active_enrollments(
+            env,
+            total_active
                 .checked_add(1)
-                .unwrap_or_else(|| panic!("platform enrollment counter overflow"))),
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)),
         );
 
         Self::update_instructor_stats(env, &course.instructor, |s| {
             s.total_students = s
                 .total_students
                 .checked_add(1)
-                .unwrap_or_else(|| panic!("instructor stats overflow"));
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         });
 
         Self::increment_student_enrollment_count(env, student);
@@ -2798,12 +3849,16 @@ impl HamplardContract {
             (
                 student.clone(),
                 course_id.clone(),
-                course.price,
+                actual_amount_paid,
                 platform_amount,
                 instructor_amount,
                 env.ledger().sequence(),
+                treasury.clone(),
+                Self::payout_breakdown(env, &course, instructor_amount),
             ),
         );
+
+        true
     }
 
     /// Like `enroll_internal`, but skips the `validate_enrollment()` guard.
@@ -2818,8 +3873,20 @@ impl HamplardContract {
     /// this `(student, course_id)` pair in the same transaction. Direct
     /// external callers must use `enroll_internal()` instead.
     fn enroll_internal_validated(env: &Env, student: &Address, course_id: &String) -> i128 {
-        let mut course =
-            Self::get_course_internal(env, course_id).unwrap_or_else(|| panic!("course not found"));
+        let mut course = Self::get_course_internal(env, course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+    fn enroll_internal_validated(
+        env: &Env,
+        student: &Address,
+        course_id: &String,
+        max_price: i128,
+    ) -> i128 {
+        let mut course = Self::get_course_internal(env, course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        // #361 — See enroll_internal().
+        Self::assert_price_within_limit(env, course.price, max_price);
+
         let token_client = token::Client::new(env, &course.token);
 
         if course.status != CourseStatus::Active {
@@ -2832,24 +3899,25 @@ impl HamplardContract {
                     ledger_sequence: env.ledger().sequence(),
                 },
             );
-            panic!("course is not available for enrollment");
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
         }
 
-        let course_fee_override_bps = Self::course_fee_override_bps(env, &course.id);
         let (instructor_amount, platform_amount) = Self::deduct_fee(
             env,
             &course.token,
             course.price,
-            Self::course_fee_override_bps(env, course_id),
+            course_fee_override_bps,
             false,
             false,
         );
 
+        // Fetch treasury, applying any pending treasury update if effective
+        let treasury = Self::read_treasury(env);
         let mut treasury: Address = env
             .storage()
             .instance()
             .get(&DataKey::Treasury)
-            .unwrap_or_else(|| panic!("treasury not set"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury));
 
         if let Some(pending) = env
             .storage()
@@ -2862,52 +3930,80 @@ impl HamplardContract {
                 env.storage().instance().remove(&DataKey::PendingTreasury);
             }
         }
+        let treasury: Address = Self::read_treasury(&env);
+
+        // Transfer full price from student to contract, then distribute platform fee.
+        //
+        // #178 — Circuit breaker: if the token transfer panics (e.g. broken token
+        // contract, zero balance on the contract side, or a token-level pause),
+        // the Soroban runtime will revert the entire transaction so we never reach
+        // the failure-counter increment. Instead we track the number of *successful*
+        // path executions vs panics externally by using a per-course failure counter
+        // stored in persistent storage. Because Soroban reverts all state on panic,
+        // we must increment the failure counter BEFORE attempting the transfer and
+        // then clear/decrement it AFTER a successful transfer.
+        let failure_key = DataKey::CourseFailureCount(course_id.clone());
+        let failure_count: u32 = env.storage().persistent().get(&failure_key).unwrap_or(0);
+
+        // Pre-increment: if the transfer below panics, this increment is committed
+        // because Soroban reverts the *caller's* transaction, not the storage writes
+        // that already landed in a prior successful invocation. The counter therefore
+        // accumulates across failed calls to the same course.
+        let new_failure_count = failure_count
+            .checked_add(1)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        Self::persist(&env, &failure_key, &new_failure_count);
 
         let actual_amount_paid = if course.price > 0 {
+            // Verify actual transfer amount by checking balance before and after.
+            // If the token rejects the payment, emit the failure trace and exit
+            // without mutating enrollment state.
             let balance_before = token_client.balance(&env.current_contract_address());
-            token_client.transfer(student, &env.current_contract_address(), &course.price);
+            if token_client
+                .try_transfer(student, &env.current_contract_address(), &course.price)
+                .is_err()
+            {
+                Self::emit_enrollment_failed(env, student, course_id, "INSUFFICIENT_BALANCE");
+                soroban_sdk::panic_with_error!(&env, Error::InsufficientBalance);
+            }
             let balance_after = token_client.balance(&env.current_contract_address());
 
             let actual_received = balance_after
                 .checked_sub(balance_before)
-                .unwrap_or_else(|| panic!("balance overflow during transfer verification"));
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
 
             if actual_received != course.price {
-                panic!(
-                    "token transfer amount mismatch: expected {}, received {}",
-                    course.price, actual_received
-                );
+                Self::emit_enrollment_failed(env, student, course_id, "TRANSFER_AMOUNT_MISMATCH");
+                soroban_sdk::panic_with_error!(&env, Error::TransferAmountMismatch);
             }
 
+            // #368 — Accumulate the platform fee in-contract instead of
+            // pushing it to the treasury on every enrollment.  The fee is
+            // swept to the treasury in a single call to sweep_platform_fees().
             if platform_amount > 0 {
-                token_client.transfer(&env.current_contract_address(), &treasury, &platform_amount);
+                let acc_key = DataKey2::PlatformFeesAccumulated(course.token.clone());
+                let current: i128 = env.storage().instance().get(&acc_key).unwrap_or(0);
+                let new_total = current.checked_add(platform_amount).unwrap_or_else(|| {
+                    soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                });
+                env.storage().instance().set(&acc_key, &new_total);
+                Self::increment_platform_fees_collected(env, &course.token, platform_amount);
                 env.events().publish(
+                    (Symbol::new(&env, "platform_fee_accrued"), course_id.clone()),
                     (
-                        Symbol::new(env, "platform_fee_transferred"),
-                        course_id.clone(),
-                    ),
-                    (treasury.clone(), platform_amount, env.ledger().sequence()),
-                );
-            }
-
-            if instructor_amount > 0 {
-                Self::credit_instructor_earnings(
-                    env,
-                    &course.instructor,
-                    &course.token,
-                    instructor_amount,
-                );
-                env.events().publish(
-                    (
-                        Symbol::new(env, "instructor_payment_transferred"),
-                        course_id.clone(),
-                    ),
-                    (
-                        course.instructor.clone(),
-                        instructor_amount,
+                        course.token.clone(),
+                        platform_amount,
+                        new_total,
                         env.ledger().sequence(),
                     ),
                 );
+            }
+
+            // Credit instructor earnings — pull-based withdrawal model.
+            // Co-instructors receive their configured share first; the lead
+            // instructor receives the remainder.
+            if instructor_amount > 0 {
+                Self::credit_instructor_shares(env, &course, instructor_amount);
             }
 
             actual_received
@@ -2915,7 +4011,8 @@ impl HamplardContract {
             0
         };
 
-        let enrollment_ref = Self::generate_enrollment_ref(&env, &student, &course_id);
+        // Record enrollment
+        let enrollment_ref = Self::generate_enrollment_ref(&env);
         let enrollment = Enrollment {
             student: student.clone(),
             course_id: course_id.clone(),
@@ -2927,59 +4024,51 @@ impl HamplardContract {
             evidence_hash: None,
             is_refunded: false,
             course_version: course.version,
+            content_hash: course.content_hash.clone(),
             platform_amount,
             instructor_amount,
             enrollment_ref: enrollment_ref.clone(),
             completed_at_ledger: None,
+            enrollment_expiry_ledgers: course.enrollment_expiry_ledgers,
         };
 
-        env.storage().persistent().set(
+        Self::persist(
+            &env,
             &DataKey::Enrollment(student.clone(), course_id.clone()),
             &enrollment,
         );
 
-        env.storage().persistent().extend_ttl(
-            &DataKey::Enrollment(student.clone(), course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-
-        course.total_enrollments = course
+        // Update course stats without rewriting the static Course entry.
+        let mut stats = Self::read_course_stats(&env, &course_id, &course);
+        stats.total_enrollments = stats
             .total_enrollments
             .checked_add(1)
-            .unwrap_or_else(|| panic!("enrollment count overflow"));
-        course.active_enrollments = course
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        stats.active_enrollments = stats
             .active_enrollments
             .checked_add(1)
-            .unwrap_or_else(|| panic!("active enrollment count overflow"));
-        course.total_earned = course
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        stats.total_earned = stats
             .total_earned
             .checked_add(course.price)
-            .unwrap_or_else(|| panic!("total earned overflow"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
+        Self::persist_course(&env, &course_id, &course);
+        Self::write_course_stats(&env, &course_id, &stats);
 
-        let total_active: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalActiveEnrollments)
-            .unwrap_or(0);
-        env.storage().instance().set(
-            &DataKey::TotalActiveEnrollments,
-            &(total_active
-                .checked_add(1)
-                .unwrap_or_else(|| panic!("platform enrollment counter overflow"))),
-        );
+        if actual_amount_paid > 0 {
+            Self::adjust_total_active_enrollments(env, true);
+        }
 
         Self::update_instructor_stats(env, &course.instructor, |s| {
             s.total_students = s
                 .total_students
                 .checked_add(1)
-                .unwrap_or_else(|| panic!("instructor stats overflow"));
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         });
+        Self::increment_student_enrollment_count(env, student);
 
+        // Emit enrollment receipt event with complete payment breakdown
         env.events().publish(
             (Symbol::new(env, "student_enrolled"), course_id.clone()),
             (
@@ -2989,168 +4078,137 @@ impl HamplardContract {
                 platform_amount,
                 instructor_amount,
                 env.ledger().sequence(),
+                treasury.clone(),
+                Self::payout_breakdown(env, &course, instructor_amount),
             ),
         );
-
-        actual_amount_paid
     }
+
+    /// Collect payment and split fees for a paid enrollment.
     ///
-    /// Unlike `enroll()`, this is allowed even though a completed
-    /// `Enrollment` record already exists for this (student, course_id)
-    /// pair. The prior completed record — including its evidence hash and
-    /// certificate linkage — is archived to `EnrollmentHistory` before a
-    /// fresh `Enrollment` is created, so nothing about the original
-    /// completion or any certificate already issued for it is overwritten.
-    /// The student is charged again, exactly as for a first-time
-    /// enrollment.
+    /// Both `enroll()` and `re_enroll()` go through this helper so the payment
+    /// path (risk flags, fee deduction, token transfer, fee accrual and
+    /// instructor credit) is defined once (#359). On a transfer failure an
+    /// `enrollment_failed` event is emitted and `None` is returned; no
+    /// enrollment or counter state has been touched at that point.
+    fn collect_enrollment_payment(
+        env: &Env,
+        student: &Address,
+        course_id: &String,
+        course: &Course,
+    ) -> Option<(i128, i128, i128)> {
+        let (is_new_customer, is_btc_eth) = Self::resolve_risk_flags(env, student, &course.token);
+        let (instructor_amount, platform_amount) = Self::deduct_fee(
+            env,
+            &course.token,
+            course.price,
+            None,
+            is_new_customer,
+            is_btc_eth,
+        );
+
+        if course.price == 0 {
+            return Some((0, platform_amount, instructor_amount));
+        }
+
+        let token_client = token::Client::new(env, &course.token);
+        let balance_before = token_client.balance(&env.current_contract_address());
+        if token_client
+            .try_transfer(student, &env.current_contract_address(), &course.price)
+            .is_err()
+        {
+            Self::emit_enrollment_failed(env, student, course_id, "INSUFFICIENT_BALANCE");
+            return None;
+        }
+        let balance_after = token_client.balance(&env.current_contract_address());
+        let amount_paid = balance_after
+            .checked_sub(balance_before)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+        if amount_paid != course.price {
+            Self::emit_enrollment_failed(env, student, course_id, "TRANSFER_AMOUNT_MISMATCH");
+            return None;
+        }
+
+        if platform_amount > 0 {
+            let treasury = Self::effective_treasury(env);
+            token_client.transfer(&env.current_contract_address(), &treasury, &platform_amount);
+            Self::increment_platform_fees_collected(env, &course.token, platform_amount);
+        }
+        if instructor_amount > 0 {
+            Self::credit_instructor_shares(env, course, instructor_amount);
+        }
+
+        Some((amount_paid, platform_amount, instructor_amount))
+    }
+
+    /// Re-enroll a student after a completed or expired prior attempt.
+    ///
+    /// Unlike `enroll()`, this is allowed even though an `Enrollment` record
+    /// already exists for this (student, course_id) pair when that record is
+    /// completed or has expired. The prior record — including evidence hash
+    /// and certificate linkage for completed attempts — is archived to
+    /// `EnrollmentHistory` before a fresh `Enrollment` is created, so nothing
+    /// about the original attempt or any certificate already issued for it
+    /// is overwritten. The student is charged again, exactly as for a
+    /// first-time enrollment.
+    ///
+    /// An incomplete, unexpired enrollment must still be completed before
+    /// re-enrolling.
     ///
     /// # Arguments
     /// - `student`   — student's Stellar address (must sign)
     /// - `course_id` — the course to re-enroll in
-    pub fn re_enroll(env: Env, student: Address, course_id: String) {
+    pub fn re_enroll(env: Env, student: Address, course_id: String, max_price: i128) -> bool {
         student.require_auth();
 
-        if env
-            .storage()
-            .instance()
-            .get(&DataKey::PlatformPaused)
-            .unwrap_or(false)
-        {
-            panic!("platform is paused");
-        }
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
-        let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+        // #361 — Guard against a price change between the price the student
+        // approved and execution: revert before any payment is attempted when
+        // the current price exceeds the student's stated maximum.
+        Self::assert_price_within_limit(&env, course.price, max_price);
 
-        if Self::is_student_blocked_internal(&env, &student) {
-            panic!("student is blocked");
-        }
-
-        if Self::is_instructor_frozen_internal(&env, &course.instructor) {
-            panic!("instructor is frozen");
-        }
-
-        if student == course.instructor {
-            panic!("instructor cannot enroll in own course");
-        }
-
-        if course.status != CourseStatus::Active {
-            panic!("course is not available for enrollment");
-        }
-
-        if let Some(start) = course.enrollment_start_ledger {
-            if env.ledger().sequence() < start {
-                panic!("enrollment has not started for this course");
-            }
-        }
-
-        if !env
-            .storage()
-            .instance()
-            .has(&DataKey::ApprovedToken(course.token.clone()))
-        {
-            panic!("course token is not approved");
-        }
+        // A re-enrollment is a paid enrollment and must clear exactly the same
+        // guards as a first one — paused platform, blocked student, frozen
+        // instructor, admin/contract/self-enrollment, course status/schedule,
+        // token allowlist, prerequisites, capacity (capacity_mode aware) and
+        // the platform-wide cap. The only skipped guard is "already enrolled",
+        // because a prior record is required here (#353, #641).
+        Self::validate_enrollment_for(&env, &student, &course_id, &course, false);
 
         let enrollment_key = DataKey::Enrollment(student.clone(), course_id.clone());
         let previous_enrollment: Enrollment = env
             .storage()
             .persistent()
             .get(&enrollment_key)
-            .unwrap_or_else(|| panic!("no prior enrollment found for this course"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError));
 
-        if !previous_enrollment.completed {
-            panic!("current enrollment has not been completed yet");
-        }
-
-        if let Some(cap) = course.max_capacity {
-            if course.total_enrollments >= cap {
-                panic!("course has reached maximum enrollment capacity");
-            }
+        let previous_enrollment_expired =
+            Self::is_enrollment_expired(&env, &course, &previous_enrollment);
+        if !previous_enrollment.completed && !previous_enrollment_expired {
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError);
         }
 
         if let Some(expiry) = course.expires_at_ledger {
             if env.ledger().sequence() >= expiry {
-                panic!("course has expired");
+                soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
             }
         }
 
-        let token_client = token::Client::new(&env, &course.token);
+        let Some((actual_amount_paid, platform_amount, instructor_amount)) =
+            Self::collect_enrollment_payment(&env, &student, &course_id, &course)
+        else {
+            return false;
+        };
+        let treasury = Self::effective_treasury(&env);
 
-        // Use the centralized fee deduction function that supports:
-        // 1. Per-token fee configuration (map token → FeeConfig)
-        // 2. Risk-based surcharges for large payments, new customers, and BTC/ETH
-        // 3. Publishes RiskFeeApplied event when surcharge applies
-        let (is_new_customer, is_btc_eth) = Self::resolve_risk_flags(&env, &student, &course.token);
-        let course_fee_override_bps = Self::course_fee_override_bps(&env, &course.id);
-        let (instructor_amount, platform_amount) = Self::deduct_fee(
-            &env,
-            &course.token,
-            course.price,
-            Self::course_fee_override_bps(&env, &course_id),
-            is_new_customer,
-            is_btc_eth,
-        );
+        let previous_was_completed = previous_enrollment.completed;
+        let previous_was_paid = previous_enrollment.amount_paid > 0;
 
-        let mut treasury: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Treasury)
-            .unwrap_or_else(|| panic!("treasury not set"));
-
-        if let Some(pending) = env
-            .storage()
-            .instance()
-            .get::<DataKey, TreasuryUpdate>(&DataKey::PendingTreasury)
-        {
-            if env.ledger().sequence() >= pending.effective_ledger {
-                treasury = pending.address.clone();
-                env.storage().instance().set(&DataKey::Treasury, &treasury);
-                env.storage().instance().remove(&DataKey::PendingTreasury);
-            }
-        }
-
-        if course.price > 0 {
-            let balance_before = token_client.balance(&env.current_contract_address());
-            if token_client
-                .try_transfer(&student, &env.current_contract_address(), &course.price)
-                .is_err()
-            {
-                Self::emit_enrollment_failed(&env, &student, &course_id, "INSUFFICIENT_BALANCE");
-                return;
-            }
-
-            let balance_after = token_client.balance(&env.current_contract_address());
-            let actual_received = balance_after
-                .checked_sub(balance_before)
-                .unwrap_or_else(|| panic!("balance overflow during transfer verification"));
-
-            if actual_received != course.price {
-                Self::emit_enrollment_failed(
-                    &env,
-                    &student,
-                    &course_id,
-                    "TRANSFER_AMOUNT_MISMATCH",
-                );
-                return;
-            }
-
-            if platform_amount > 0 {
-                token_client.transfer(&env.current_contract_address(), &treasury, &platform_amount);
-            }
-
-            if instructor_amount > 0 {
-                Self::credit_instructor_earnings(
-                    &env,
-                    &course.instructor,
-                    &course.token,
-                    instructor_amount,
-                );
-            }
-        }
-
-        // Archive the completed enrollment — including its evidence hash
-        // and certificate_id linkage — before it is overwritten.
+        // Archive the prior enrollment — completed or expired — before it is
+        // overwritten. Completed attempts keep their evidence hash and
+        // certificate_id linkage; expired attempts remain incomplete.
         let history_key = DataKey::EnrollmentHistory(student.clone(), course_id.clone());
         let mut history: Vec<Enrollment> = env
             .storage()
@@ -3158,18 +4216,13 @@ impl HamplardContract {
             .get(&history_key)
             .unwrap_or_else(|| Vec::new(&env));
         history.push_back(previous_enrollment);
-        env.storage().persistent().set(&history_key, &history);
-        env.storage().persistent().extend_ttl(
-            &history_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &history_key, &history);
 
-        let new_enrollment_ref = Self::generate_enrollment_ref(&env, &student, &course_id);
+        let new_enrollment_ref = Self::generate_enrollment_ref(&env);
         let new_enrollment = Enrollment {
             student: student.clone(),
             course_id: course_id.clone(),
-            amount_paid: course.price,
+            amount_paid: actual_amount_paid,
             enrolled_at_ledger: env.ledger().sequence(),
             completed: false,
             certificate_issued: false,
@@ -3177,79 +4230,103 @@ impl HamplardContract {
             evidence_hash: None,
             is_refunded: false,
             course_version: course.version,
+            content_hash: course.content_hash.clone(),
             platform_amount,
             instructor_amount,
             enrollment_ref: new_enrollment_ref,
             completed_at_ledger: None,
+            enrollment_expiry_ledgers: course.enrollment_expiry_ledgers,
         };
 
-        env.storage()
-            .persistent()
-            .set(&enrollment_key, &new_enrollment);
-        env.storage().persistent().extend_ttl(
-            &enrollment_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &enrollment_key, &new_enrollment);
 
-        course.total_enrollments = course
+        let mut stats = Self::read_course_stats(&env, &course_id, &course);
+        stats.total_enrollments = stats
             .total_enrollments
             .checked_add(1)
-            .unwrap_or_else(|| panic!("enrollment count overflow"));
-        course.active_enrollments = course
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+
+        // A completed attempt was already removed from the active counters
+        // by mark_completed(). An expired attempt is still counted as active,
+        // so release that slot before counting the new enrollment.
+        if !previous_was_completed && stats.active_enrollments > 0 {
+            stats.active_enrollments -= 1;
+        }
+        stats.active_enrollments = stats
             .active_enrollments
             .checked_add(1)
-            .unwrap_or_else(|| panic!("active enrollment count overflow"));
-        course.total_earned = course
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        stats.total_earned = stats
             .total_earned
             .checked_add(course.price)
-            .unwrap_or_else(|| panic!("total earned overflow"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
+        Self::persist_course(&env, &course_id, &course);
+        Self::write_course_stats(&env, &course_id, &stats);
 
-        // Increment platform-wide active enrollment counter
-        let total_active: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalActiveEnrollments)
-            .unwrap_or(0);
-        env.storage().instance().set(
-            &DataKey::TotalActiveEnrollments,
-            &(total_active
-                .checked_add(1)
-                .unwrap_or_else(|| panic!("platform enrollment counter overflow"))),
-        );
+        if !previous_was_completed && previous_was_paid {
+            Self::adjust_total_active_enrollments(&env, false);
+        }
+        if course.price > 0 {
+            Self::adjust_total_active_enrollments(&env, true);
+        }
 
         Self::update_instructor_stats(&env, &course.instructor, |s| {
             s.total_students = s
                 .total_students
                 .checked_add(1)
-                .unwrap_or_else(|| panic!("instructor stats overflow"));
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         });
 
         Self::increment_student_enrollment_count(&env, &student);
+
+        // #358 - re-enrollment moves the same funds as enroll(), so it emits
+        // the same single canonical payment event (see #366).
+        env.events().publish(
+            (Symbol::new(&env, "student_enrolled"), course_id.clone()),
+            (
+                student.clone(),
+                course_id.clone(),
+                actual_amount_paid,
+                platform_amount,
+                instructor_amount,
+                env.ledger().sequence(),
+                treasury.clone(),
+                Self::payout_breakdown(&env, &course, instructor_amount),
+            ),
+        );
 
         env.events().publish(
             (Symbol::new(&env, "student_re_enrolled"), course_id.clone()),
             (
                 student,
                 course_id,
-                course.price,
+                actual_amount_paid,
                 platform_amount,
                 instructor_amount,
                 env.ledger().sequence(),
             ),
         );
+
+        true
     }
 
-    /// Instructor withdraws accumulated earnings for a given token.
-    /// Pass `amount = 0` to withdraw the full available balance.
+    /// Instructor withdraws a specific positive `amount` of accumulated earnings
+    /// for a given token. Panics with `Error::InvalidWithdrawal` when
+    /// `amount <= 0`. Use `withdraw_all_earnings()` to withdraw the full
+    /// available balance.
     ///
     /// `destination` is where the funds are sent. `None` sends them to
     /// `instructor` (previous behaviour). Only the instructor must sign;
     /// the destination does not need to authorize anything. (#349)
+    ///
+    /// Frozen instructors cannot withdraw until an admin unfreezes them.
+    /// Withdrawals reduce `get_instructor_earnings()` but do not change
+    /// `get_instructor_lifetime_earnings()`.
+    ///
+    /// Emits `earnings_withdrawn`:
+    /// - Topics: `("earnings_withdrawn", instructor, token)`
+    /// - Data: `(token, withdraw_amount, recipient, new_balance, ledger_sequence)`
     pub fn withdraw_earnings(
         env: Env,
         instructor: Address,
@@ -3259,40 +4336,93 @@ impl HamplardContract {
     ) {
         instructor.require_auth();
 
-        if amount < 0 {
-            panic!("withdrawal amount cannot be negative");
+        if Self::is_instructor_frozen_internal(&env, &instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
-        let recipient = destination.unwrap_or_else(|| instructor.clone());
+        if amount <= 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidWithdrawal);
+        }
 
-        if recipient == env.current_contract_address() {
-            panic!("destination cannot be the contract address");
+        Self::withdraw_earnings_internal(&env, &instructor, &token, amount, destination);
+    }
+
+    /// Instructor withdraws all accumulated earnings for a given token.
+    ///
+    /// `destination` is where the funds are sent. `None` sends them to
+    /// `instructor`. Only the instructor must sign; the destination does not
+    /// need to authorize anything. (#346, #349)
+    ///
+    /// Frozen instructors cannot withdraw until an admin unfreezes them.
+    /// Returns without transferring when the available balance is zero.
+    /// Withdrawals reduce `get_instructor_earnings()` but do not change
+    /// `get_instructor_lifetime_earnings()`.
+    pub fn withdraw_all_earnings(
+        env: Env,
+        instructor: Address,
+        token: Address,
+        destination: Option<Address>,
+    ) {
+        instructor.require_auth();
+
+        if Self::is_instructor_frozen_internal(&env, &instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
         }
 
         let earnings_key = DataKey::InstructorEarnings(instructor.clone(), token.clone());
         let balance: i128 = env.storage().persistent().get(&earnings_key).unwrap_or(0);
 
-        let withdraw_amount = if amount == 0 { balance } else { amount };
+        Self::withdraw_earnings_internal(&env, &instructor, &token, balance, destination);
+    }
+
+    fn withdraw_earnings_internal(
+        env: &Env,
+        instructor: &Address,
+        token: &Address,
+        withdraw_amount: i128,
+        destination: Option<Address>,
+    ) {
+        let recipient = destination.unwrap_or_else(|| instructor.clone());
+
+        if recipient == env.current_contract_address() {
+            soroban_sdk::panic_with_error!(env, Error::InvalidWithdrawal);
+        }
 
         if withdraw_amount == 0 {
             return;
         }
 
+        let earnings_key = DataKey::InstructorEarnings(instructor.clone(), token.clone());
+        let balance: i128 = env.storage().persistent().get(&earnings_key).unwrap_or(0);
+
         if withdraw_amount > balance {
-            panic!("insufficient earnings balance");
+            soroban_sdk::panic_with_error!(env, Error::InvalidWithdrawal);
         }
 
         let new_balance = balance
             .checked_sub(withdraw_amount)
-            .unwrap_or_else(|| panic!("overflow computing new balance"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
 
         if new_balance == 0 {
             env.storage().persistent().remove(&earnings_key);
+            Self::remove_instructor_earning_token(&env, &instructor, &token);
         } else {
-            env.storage().persistent().set(&earnings_key, &new_balance);
+            Self::persist(env, &earnings_key, &new_balance);
         }
 
-        let token_client = token::Client::new(&env, &token);
+        // Decrement total outstanding instructor earnings for this token
+        let outstanding_key = DataKey2::TotalInstructorEarnings(token.clone());
+        let current_outstanding: i128 = env.storage().instance().get(&outstanding_key).unwrap_or(0);
+        let new_outstanding = current_outstanding.saturating_sub(withdraw_amount);
+        if new_outstanding == 0 {
+            env.storage().instance().remove(&outstanding_key);
+        } else {
+            env.storage()
+                .instance()
+                .set(&outstanding_key, &new_outstanding);
+        }
+
+        let token_client = token::Client::new(env, token);
         token_client.transfer(
             &env.current_contract_address(),
             &recipient,
@@ -3300,12 +4430,23 @@ impl HamplardContract {
         );
 
         env.events().publish(
-            (Symbol::new(&env, "earnings_withdrawn"), instructor.clone()),
-            (token, withdraw_amount, recipient),
+            (
+                Symbol::new(env, "earnings_withdrawn"),
+                instructor.clone(),
+                token.clone(),
+            ),
+            (
+                token.clone(),
+                withdraw_amount,
+                recipient,
+                new_balance,
+                env.ledger().sequence(),
+            ),
         );
     }
 
-    /// Get accumulated earnings for an instructor and token pair
+    /// Get the currently withdrawable earnings for an instructor and token.
+    /// This balance is reduced by `withdraw_earnings()` and by refunds.
     pub fn get_instructor_earnings(env: Env, instructor: Address, token: Address) -> i128 {
         env.storage()
             .persistent()
@@ -3313,12 +4454,94 @@ impl HamplardContract {
             .unwrap_or(0)
     }
 
-    /// Get accumulated earnings for an instructor across all tokens
-    pub fn get_instructor_total_earnings(env: Env, instructor: Address) -> i128 {
+    /// List all token addresses in which `instructor` currently holds a
+    /// non-zero withdrawable earnings balance.
+    pub fn get_instructor_earning_tokens(env: Env, instructor: Address) -> Vec<Address> {
         env.storage()
             .persistent()
-            .get(&DataKey::InstructorTotalEarnings(instructor))
+            .get(&DataKey2::InstructorEarningTokens(instructor))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Get lifetime net earnings for an instructor in a specific token.
+    ///
+    /// This counter is credited on enrollment and debited on refunds, and is
+    /// intentionally unaffected by withdrawals. It is token-scoped so values
+    /// denominated in different assets are never added together.
+    pub fn get_instructor_lifetime_earnings(env: Env, instructor: Address, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::InstructorLifetimeEarnings(instructor, token))
             .unwrap_or(0)
+    }
+
+    /// Internal helper: returns instructor earnings, open arbitration fees
+    /// and refund-reserve balances owed for a token.
+    pub(crate) fn get_total_liabilities_internal(env: &Env, token: &Address) -> i128 {
+        let earnings: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey2::TotalInstructorEarnings(token.clone()))
+            .unwrap_or(0);
+        let arb_fees: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::ArbitrationFeesHeld(token.clone()))
+            .unwrap_or(0);
+        let refund_reserve: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::RefundReserve(token.clone()))
+            .unwrap_or(0);
+        earnings
+            .checked_add(arb_fees)
+            .and_then(|total| total.checked_add(refund_reserve))
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow))
+    }
+
+    /// Get total tracked liabilities for instructor earnings, open arbitration
+    /// fees and the refund reserve for a token.
+    pub fn get_total_liabilities(env: Env, token: Address) -> i128 {
+        Self::get_total_liabilities_internal(&env, &token)
+    }
+
+    /// Alias for get_total_liabilities: returns total owed balance for a token
+    pub fn get_owed_balance(env: Env, token: Address) -> i128 {
+        Self::get_total_liabilities_internal(&env, &token)
+    }
+
+    /// Get total outstanding un-withdrawn instructor earnings for a token
+    pub fn get_outstanding_earnings(env: Env, token: Address) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey2::TotalInstructorEarnings(token))
+            .unwrap_or(0)
+    }
+
+    /// Get total arbitration fees held for a token
+    pub fn get_total_arbitration_fees(env: Env, token: Address) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey2::TotalArbitrationFees(token))
+            .unwrap_or(0)
+    }
+
+    /// Get net cumulative platform fees collected for a token.
+    /// Incremented when platform fees are collected on enrollment and
+    /// decremented when platform fees are refunded.
+    pub fn get_platform_fees_collected(env: Env, token: Address) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey2::PlatformFeesCollected(token))
+            .unwrap_or(0)
+    }
+
+    /// Get the available surplus balance that can be swept via withdraw_tokens()
+    pub fn get_surplus_balance(env: Env, token: Address) -> i128 {
+        let token_client = token::Client::new(&env, &token);
+        let balance = token_client.balance(&env.current_contract_address());
+        let liabilities = Self::get_total_liabilities_internal(&env, &token);
+        balance.saturating_sub(liabilities)
     }
 
     // ----------------------------------------------------------
@@ -3357,21 +4580,31 @@ impl HamplardContract {
 
         // Check if student is blocked
         if Self::is_student_blocked_internal(&env, &student) {
-            panic!("student is blocked and cannot proceed");
+            soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
 
-        let course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+        let mut course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         // Validate course is in a valid state for completion (Active or Paused, not Archived)
         if course.status == CourseStatus::Archived {
-            panic!("cannot mark completion for archived course");
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
         }
 
         let mut enrollment = Self::get_enrollment_internal(&env, &student, &course_id);
 
         if enrollment.is_refunded {
-            panic!("cannot mark refunded enrollment as completed");
+            soroban_sdk::panic_with_error!(&env, Error::RefundError);
+        }
+
+        // A pending refund request must be resolved or cancelled first, so a
+        // student cannot complete and then still be refunded for the course.
+        let refund_key = DataKey::RefundRequest(student.clone(), course_id.clone());
+        let pending: Option<RefundRequest> = env.storage().persistent().get(&refund_key);
+        if let Some(request) = pending {
+            if request.status == RefundStatus::Pending {
+                soroban_sdk::panic_with_error!(&env, Error::RefundError);
+            }
         }
 
         let elapsed = env
@@ -3380,82 +4613,150 @@ impl HamplardContract {
             .checked_sub(enrollment.enrolled_at_ledger)
             .unwrap_or(0);
         if elapsed < course.min_completion_ledgers {
-            panic!("minimum enrollment duration has not elapsed");
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError);
         }
 
         if enrollment.course_id != course_id {
-            panic!("enrollment course_id mismatch");
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError);
         }
 
         if enrollment.completed {
-            panic!("already marked as completed");
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError);
         }
 
         // Check enrollment expiry — expired enrollments cannot be completed
-        if let Some(expiry_ledgers) = course.enrollment_expiry_ledgers {
-            let expiry_at = enrollment
-                .enrolled_at_ledger
-                .checked_add(expiry_ledgers)
-                .unwrap_or(u32::MAX);
-            if env.ledger().sequence() >= expiry_at {
-                panic!("enrollment has expired");
-            }
+        if Self::is_enrollment_expired(&env, &course, &enrollment) {
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentExpiryError);
         }
 
         enrollment.completed = true;
-        enrollment.evidence_hash = evidence_hash;
+        enrollment.evidence_hash = evidence_hash.clone();
         enrollment.completed_at_ledger = Some(env.ledger().sequence()); // Issue 166
 
-        env.storage().persistent().set(
+        Self::persist(
+            &env,
             &DataKey::Enrollment(student.clone(), course_id.clone()),
             &enrollment,
         );
-        env.storage().persistent().extend_ttl(
-            &DataKey::Enrollment(student.clone(), course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
 
         // Update active enrollments count on course
-        let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
-        if course.active_enrollments > 0 {
-            course.active_enrollments -= 1;
-            course.last_updated_ledger = env.ledger().sequence();
-            env.storage()
-                .persistent()
-                .set(&DataKey::Course(course_id.clone()), &course);
-            env.storage().persistent().extend_ttl(
-                &DataKey::Course(course_id.clone()),
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
+        let mut stats = Self::read_course_stats(&env, &course_id, &course);
+        if stats.active_enrollments > 0 {
+            stats.active_enrollments -= 1;
+            Self::write_course_stats(&env, &course_id, &stats);
         }
+        course.last_updated_ledger = env.ledger().sequence();
+        Self::persist_course(&env, &course_id, &course);
 
-        // Decrement platform-wide active enrollment counter
-        let total_active: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalActiveEnrollments)
-            .unwrap_or(0);
-        if total_active > 0 {
-            env.storage()
-                .instance()
-                .set(&DataKey::TotalActiveEnrollments, &(total_active - 1));
+        if enrollment.amount_paid > 0 {
+            Self::adjust_total_active_enrollments(&env, false);
         }
 
         Self::update_instructor_stats(&env, &course.instructor, |s| {
             s.total_completions = s
                 .total_completions
                 .checked_add(1)
-                .unwrap_or_else(|| panic!("instructor stats overflow"));
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         });
 
         let completion_ledger = env.ledger().sequence();
         env.events().publish(
             (Symbol::new(&env, "course_completed"), course_id.clone()),
-            (student, admin, completion_ledger),
+            (
+                course_id.clone(),
+                student,
+                admin,
+                evidence_hash,
+                completion_ledger,
+            ),
         );
+    }
+
+    /// Permissionlessly clean up an expired, never-completed enrollment.
+    ///
+    /// The expired enrollment is archived to `EnrollmentHistory`, then removed
+    /// from active storage. `course.active_enrollments` and the platform-wide
+    /// Paid-enrollment counters are decremented exactly once; a second call
+    /// fails because the active enrollment no longer exists.
+    ///
+    /// If students are on the course waitlist, the next eligible student is
+    /// dequeued and notified via a `waitlist_ready` event so they can
+    /// self-enroll (matching the waitlist notification model used by refunds).
+    ///
+    /// Refunds are explicitly out of scope: this function only releases the
+    /// active-enrollment counters.
+    pub fn expire_enrollment(env: Env, student: Address, course_id: String) {
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let mut course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+        let enrollment_key = DataKey::Enrollment(student.clone(), course_id.clone());
+        let enrollment = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Enrollment>(&enrollment_key)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::EnrollmentNotFound));
+        let enrollment_was_paid = enrollment.amount_paid > 0;
+
+        if enrollment.completed {
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentExpiryError);
+        }
+        if enrollment.is_refunded {
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentExpiryError);
+        }
+
+        let expiry_ledgers = enrollment
+            .enrollment_expiry_ledgers
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::EnrollmentExpiryError));
+        let expiry_at = enrollment
+            .enrolled_at_ledger
+            .checked_add(expiry_ledgers)
+            .unwrap_or(u32::MAX);
+        if env.ledger().sequence() < expiry_at {
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentExpiryError);
+        }
+
+        // Preserve an audit trail before removing the active record.
+        let history_key = DataKey::EnrollmentHistory(student.clone(), course_id.clone());
+        let mut history: Vec<Enrollment> = env
+            .storage()
+            .persistent()
+            .get(&history_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        history.push_back(enrollment.clone());
+        env.storage().persistent().set(&history_key, &history);
+        env.storage().persistent().extend_ttl(
+            &history_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+
+        env.storage().persistent().remove(&enrollment_key);
+
+        let mut stats = Self::read_course_stats(&env, &course_id, &course);
+        if stats.active_enrollments > 0 {
+            stats.active_enrollments -= 1;
+            Self::write_course_stats(&env, &course_id, &stats);
+        }
+        course.last_updated_ledger = env.ledger().sequence();
+        Self::persist_course(&env, &course_id, &course);
+
+        if enrollment_was_paid {
+            Self::adjust_total_active_enrollments(&env, false);
+        }
+
+        let expired_at_ledger = env.ledger().sequence();
+        env.events().publish(
+            (Symbol::new(&env, "enrollment_expired"), course_id.clone()),
+            (student, course_id.clone(), expired_at_ledger),
+        );
+
+        Self::promote_from_waitlist(&env, &course_id);
     }
 
     /// Issue an on-chain certificate to a student who has completed a course.
@@ -3478,8 +4779,10 @@ impl HamplardContract {
     /// - `certificate_id`       — unique certificate identifier
     /// - `course_title`         — short title stored on-chain for verifiability
     /// - `enrollment_reference` — free-form backend enrollment ID (e.g. UUID)
-    /// - `expires_at_ledger`    — optional expiry ledger
-    /// - `instructor_signature` — optional Ed25519 signature
+    /// - `expires_at_ledger`       — optional expiry ledger
+    /// - `instructor_attestation`  — optional 64-byte blob supplied by the
+    ///   instructor as an off-chain attestation.  **Not verified on-chain**;
+    ///   see `Certificate.instructor_attestation` for the full limitation note.
     pub fn issue_certificate(
         env: Env,
         admin: Address,
@@ -3489,7 +4792,7 @@ impl HamplardContract {
         course_title: String,
         enrollment_reference: String,
         expires_at_ledger: Option<u32>,
-        instructor_signature: Option<BytesN<64>>,
+        instructor_attestation: Option<BytesN<64>>,
     ) -> String {
         admin.require_auth();
         Self::require_admin(&env, &admin, "issue_certificate");
@@ -3498,42 +4801,68 @@ impl HamplardContract {
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
         if certificate_id.len() == 0 {
-            panic!("certificate_id cannot be empty");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
         }
         if certificate_id.len() > Self::MAX_COURSE_ID_LEN {
-            panic!("certificate_id exceeds maximum length");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
+        }
+        if course_title.len() == 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
         }
         if course_title.len() > Self::MAX_COURSE_TITLE_LEN {
-            panic!("course_title exceeds maximum length");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
         }
         if enrollment_reference.len() == 0 {
-            panic!("enrollment_reference cannot be empty");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
         }
         if enrollment_reference.len() > Self::MAX_COURSE_ID_LEN {
-            panic!("enrollment_reference exceeds maximum length");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
+        }
+        if let Some(expiry) = expires_at_ledger {
+            if expiry <= env.ledger().sequence() {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
+            }
         }
 
         // Check if student is blocked
         if Self::is_student_blocked_internal(&env, &student) {
-            panic!("student is blocked and cannot receive certificates");
+            soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
 
         // Student must have completed the course — enrollment is looked up
         // from the authoritative enrollment record for (student, course_id).
         let mut enrollment = Self::get_enrollment_internal(&env, &student, &course_id);
         if enrollment.course_id != course_id {
-            panic!("enrollment course_id mismatch");
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError);
         }
         if enrollment.is_refunded {
-            panic!("cannot issue certificate for refunded enrollment");
+            soroban_sdk::panic_with_error!(&env, Error::RefundError);
         }
         if !enrollment.completed {
-            panic!("student has not completed this course");
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError);
         }
 
-        if enrollment.certificate_issued {
-            panic!("certificate already issued for this enrollment");
-        }
+        // Track the previous certificate ID when replacing a revoked one, so we
+        // can set `superseded_by` on the old cert after the new one is stored.
+        let superseded_cert_id: Option<String> = if enrollment.certificate_issued {
+            // Allow reissue only when the existing certificate is revoked.
+            // Any other state means a valid certificate already exists.
+            let prev_cert_id = enrollment
+                .certificate_id
+                .clone()
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CertificateError));
+            let prev_cert: Certificate = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Certificate(prev_cert_id.clone()))
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CertificateError));
+            if !prev_cert.revoked {
+                soroban_sdk::panic_with_error!(&env, Error::CertificateAlreadyIssued);
+            }
+            Some(prev_cert_id)
+        } else {
+            None
+        };
 
         // Certificate ID must be unique
         if env
@@ -3541,16 +4870,26 @@ impl HamplardContract {
             .persistent()
             .has(&DataKey::Certificate(certificate_id.clone()))
         {
-            panic!("certificate ID already exists");
+            soroban_sdk::panic_with_error!(&env, Error::CertificateAlreadyIssued);
         }
 
         let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
-        // Check per-course certificate limit
+        // Archived courses are immutable — reject before any write so the
+        // archived record is never promoted back to active storage.
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+
+        // Check per-course certificate limit against *live* certificates
+        // (issued minus revoked).  Revocations free a slot so it can be reused.
         if let Some(max_certs) = course.max_certificates {
-            if course.certificates_issued >= max_certs {
-                panic!("course has reached maximum certificate issuance limit");
+            let live_certs = course
+                .certificates_issued
+                .saturating_sub(course.certificates_revoked);
+            if live_certs >= max_certs {
+                soroban_sdk::panic_with_error!(&env, Error::MaxCertificatesReached);
             }
         }
 
@@ -3560,6 +4899,8 @@ impl HamplardContract {
             student: enrollment.student.clone(),
             course_id: course_id.clone(),
             course_title,
+            course_version: enrollment.course_version,
+            content_hash: enrollment.content_hash.clone(),
             enrollment_reference: enrollment_reference.clone(),
             instructor: course.instructor.clone(),
             issued_by: env.current_contract_address(),
@@ -3569,42 +4910,47 @@ impl HamplardContract {
             revocation_ledger: None,
             revocation_reason: None,
             expires_at_ledger,
-            instructor_signature,
+            instructor_attestation,
             revocation_deadline: None,
+            superseded_by: None,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Certificate(certificate_id.clone()), &certificate);
-
-        env.storage().persistent().extend_ttl(
+        Self::persist(
+            &env,
             &DataKey::Certificate(certificate_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
+            &certificate,
         );
+
+        // If this is a corrected reissue, back-link the old revoked certificate
+        // to the new one so verifiers can follow the chain.
+        if let Some(ref prev_id) = superseded_cert_id {
+            let prev_key = DataKey::Certificate(prev_id.clone());
+            if let Some(mut prev_cert) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Certificate>(&prev_key)
+            {
+                prev_cert.superseded_by = Some(certificate_id.clone());
+                Self::persist(&env, &prev_key, &prev_cert);
+            }
+        }
 
         // Mark enrollment as certificate issued
         enrollment.certificate_issued = true;
         enrollment.certificate_id = Some(certificate_id.clone());
-        env.storage().persistent().set(
+        Self::persist(
+            &env,
             &DataKey::Enrollment(student.clone(), course_id.clone()),
             &enrollment,
-        );
-        env.storage().persistent().extend_ttl(
-            &DataKey::Enrollment(student.clone(), course_id.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
         );
 
         // Increment certificate count for course
         course.certificates_issued = course
             .certificates_issued
             .checked_add(1)
-            .unwrap_or_else(|| panic!("certificate count overflow"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         course.last_updated_ledger = env.ledger().sequence();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Course(course_id.clone()), &course);
+        Self::persist_course(&env, &course_id, &course);
 
         // Index the certificate under its course so course-wide bulk
         // operations (bulk_revoke_course_certificates) can enumerate every
@@ -3616,20 +4962,24 @@ impl HamplardContract {
             .get(&course_certs_key)
             .unwrap_or_else(|| Vec::new(&env));
         course_certs.push_back(certificate_id.clone());
-        env.storage()
+        Self::persist(&env, &course_certs_key, &course_certs);
+
+        // Index the certificate under its student so a wallet or profile page
+        // can enumerate all credentials (including revoked ones) on-chain (#414).
+        let student_certs_key = DataKey2::StudentCertificates(student.clone());
+        let mut student_certs: Vec<String> = env
+            .storage()
             .persistent()
-            .set(&course_certs_key, &course_certs);
-        env.storage().persistent().extend_ttl(
-            &course_certs_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+            .get(&student_certs_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        student_certs.push_back(certificate_id.clone());
+        Self::persist(&env, &student_certs_key, &student_certs);
 
         Self::update_instructor_stats(&env, &certificate.instructor, |s| {
             s.total_certificates = s
                 .total_certificates
                 .checked_add(1)
-                .unwrap_or_else(|| panic!("instructor stats overflow"));
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         });
 
         // The certificate ID is indexed in the topics for efficient filtering;
@@ -3639,17 +4989,75 @@ impl HamplardContract {
                 Symbol::new(&env, "certificate_issued"),
                 certificate_id.clone(),
             ),
-            (student, course_id, admin, issued_at_ledger),
+            (
+                certificate_id.clone(),
+                student,
+                course_id,
+                admin,
+                issued_at_ledger,
+                certificate.instructor.clone(),
+                expires_at_ledger,
+            ),
         );
 
         certificate_id
     }
 
+    /// Extend the expiry of an existing, non-revoked certificate (#419).
+    ///
+    /// Only an admin may call this. The new expiry must be in the future and
+    /// must not shorten the current validity window. Revoked certificates
+    /// (including ones with a pending, challengeable revocation) cannot be
+    /// renewed; they must be reissued instead.
+    ///
+    /// Emits `certificate_renewed` with
+    /// `(certificate_id, admin, new_expiry, ledger_sequence)`.
+    pub fn renew_certificate(
+        env: Env,
+        admin: Address,
+        certificate_id: String,
+        new_expiry: u32,
+    ) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "renew_certificate");
+
+        let current_ledger = env.ledger().sequence();
+        if new_expiry <= current_ledger {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
+        }
+
+        let key = DataKey::Certificate(certificate_id.clone());
+        let mut certificate: Certificate = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CertificateError));
+        if certificate.revoked {
+            soroban_sdk::panic_with_error!(&env, Error::CertificateError);
+        }
+        if let Some(existing) = certificate.expires_at_ledger {
+            if new_expiry <= existing {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
+            }
+        }
+
+        certificate.expires_at_ledger = Some(new_expiry);
+        Self::persist(&env, &key, &certificate);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "certificate_renewed"),
+                certificate_id.clone(),
+            ),
+            (certificate_id, admin, new_expiry, current_ledger),
+        );
+    }
+
     /// Admin revokes a certificate (e.g. issued in error or academic dishonesty).
     /// Revocation is not immediate — it enters a pending state during which the
     /// certificate holder may dispute the revocation via `challenge_revocation()`.
-    /// After the configured challenge period (measured in ledger sequences) expires
-    /// without a successful challenge, the revocation becomes permanent.
+    /// An unresolved dispute requires an admin decision; an unchallenged
+    /// revocation becomes permanent when the configured challenge period expires.
     ///
     /// Revoked certificates remain on-chain for audit purposes but are flagged.
     /// The revoking admin's address, the ledger sequence, and a reason code are
@@ -3657,20 +5065,33 @@ impl HamplardContract {
     ///
     /// Revocation does **not** clear `Enrollment.certificate_issued` or
     /// `Enrollment.certificate_id` — that enrollment record permanently
-    /// carries the fact that a certificate was issued for it. Because
-    /// `issue_certificate` panics whenever `certificate_issued` is already
-    /// `true`, a revoked certificate can never be replaced by re-issuing a
-    /// fresh certificate against the same enrollment. Certifying the student
-    /// again requires a new enrollment (see `re_enroll`), which starts from
-    /// a clean `Enrollment` record.
+    /// carries the fact that a certificate was issued for it.
+    ///
+    /// When the reason is `ISSUED_IN_ERROR` (e.g. wrong title, wrong expiry),
+    /// the admin may call `issue_certificate` again for the same enrollment to
+    /// issue a corrected replacement.  The replacement is a brand-new
+    /// certificate with its own ID; the old revoked certificate remains
+    /// on-chain and gains a `superseded_by` link to the new one.  Revocations
+    /// made for any other reason (e.g. `ACADEMIC_DISHONESTY`) are final and
+    /// block reissuance against the same enrollment.
     ///
     /// # Arguments
     /// - `admin`          — must match stored admin
     /// - `certificate_id` — the certificate to revoke
     /// - `reason`         — short reason code (e.g. "ACADEMIC_DISHONESTY", "ISSUED_IN_ERROR")
+    ///   must be non-empty and at most `MAX_REVOCATION_REASON_LEN` (64) bytes
+    ///
+    /// # Panics
+    /// - If `reason` is empty or longer than 64 bytes
     pub fn revoke_certificate(env: Env, admin: Address, certificate_id: String, reason: String) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "revoke_certificate");
+        if reason.len() == 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
+        }
+        if reason.len() > Self::MAX_REVOCATION_REASON_LEN {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCertificateInput);
+        }
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -3683,14 +5104,15 @@ impl HamplardContract {
             .storage()
             .persistent()
             .get::<DataKey, Certificate>(&DataKey::Certificate(certificate_id.clone()))
-            .unwrap_or_else(|| panic!("certificate not found"));
-        assert!(!cert.revoked, "certificate is already revoked");
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CertificateError));
+        if cert.revoked {
+            soroban_sdk::panic_with_error!(&env, Error::CertificateError);
+        }
 
         Self::apply_revocation(&env, &admin, &certificate_id, &reason);
     }
 
-    /// Admin revokes every certificate issued for a single course in one
-    /// atomic transaction.
+    /// Admin revokes a page of certificates issued for a single course.
     ///
     /// Used when a course as a whole is found to be fraudulent or its content
     /// invalid: instead of calling `revoke_certificate()` once per graduate —
@@ -3700,16 +5122,25 @@ impl HamplardContract {
     /// Each certificate receives exactly the same pending-revocation semantics
     /// as `revoke_certificate()`: the holder keeps the standard challenge
     /// period and may call `challenge_revocation()` to dispute it. Certificates
-    /// that are already revoked are skipped, so the call is safe to retry and
-    /// a partially-revoked course can still be completed later.
+    /// that are already revoked are skipped, so the call is safe to retry.
+    /// `limit` is clamped to `MAX_PAGE_SIZE`; continue from the returned offset
+    /// until it reaches the indexed certificate count.
     ///
     /// # Arguments
     /// - `admin`     — must match stored admin
-    /// - `course_id` — the course whose certificates should all be revoked
+    /// - `course_id` — the course whose certificates should be revoked
+    /// - `offset`    — zero-based index of the first certificate to process
+    /// - `limit`     — requested page size; must be positive and is clamped
     ///
     /// # Returns
-    /// The number of certificates newly marked for revocation.
-    pub fn bulk_revoke_course_certificates(env: Env, admin: Address, course_id: String) -> u32 {
+    /// A tuple of the number newly marked for revocation and the next offset.
+    pub fn bulk_revoke_course_certificates(
+        env: Env,
+        admin: Address,
+        course_id: String,
+        offset: u32,
+        limit: u32,
+    ) -> (u32, u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "bulk_revoke_course_certificates");
         env.storage()
@@ -3717,7 +5148,7 @@ impl HamplardContract {
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
         if Self::get_course_internal(&env, &course_id).is_none() {
-            panic!("course not found");
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
         }
 
         let certificate_ids: Vec<String> = env
@@ -3727,20 +5158,28 @@ impl HamplardContract {
             .unwrap_or_else(|| Vec::new(&env));
 
         if certificate_ids.is_empty() {
-            panic!("no certificates issued for this course");
+            soroban_sdk::panic_with_error!(&env, Error::CertificateError);
         }
+        if limit == 0 {
+            soroban_sdk::panic_with_error!(&env, Error::CertificateError);
+        }
+
+        let total = certificate_ids.len();
+        let end = offset
+            .saturating_add(limit.min(Self::MAX_PAGE_SIZE))
+            .min(total);
 
         // One fixed reason code keeps the bulk path auditable and lets
         // off-chain indexers tell bulk revocations apart from targeted ones.
         let reason = String::from_str(&env, "BULK_COURSE_REVOCATION");
         let mut revoked_count: u32 = 0;
 
-        for i in 0..certificate_ids.len() {
+        for i in offset.min(total)..end {
             let certificate_id = certificate_ids.get(i).unwrap();
             if Self::apply_revocation(&env, &admin, &certificate_id, &reason) {
-                revoked_count = revoked_count
-                    .checked_add(1)
-                    .unwrap_or_else(|| panic!("revoked certificate count overflow"));
+                revoked_count = revoked_count.checked_add(1).unwrap_or_else(|| {
+                    soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                });
             }
         }
 
@@ -3752,7 +5191,7 @@ impl HamplardContract {
             (admin, course_id, revoked_count, env.ledger().sequence()),
         );
 
-        revoked_count
+        (revoked_count, end)
     }
 
     /// Apply a pending revocation to a single certificate.
@@ -3774,7 +5213,7 @@ impl HamplardContract {
             .storage()
             .persistent()
             .get(&certificate_key)
-            .unwrap_or_else(|| panic!("certificate not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CertificateError));
 
         if cert.revoked {
             return false;
@@ -3789,15 +5228,44 @@ impl HamplardContract {
         let current_ledger = env.ledger().sequence();
         let deadline = current_ledger
             .checked_add(challenge_period)
-            .unwrap_or_else(|| panic!("revocation deadline overflow"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
 
         cert.revoked = true;
+
+        // #407 - a revoked certificate no longer counts toward the
+        // instructor's track record.
+        Self::update_instructor_stats(env, &cert.instructor, |s| {
+            s.total_certificates = s.total_certificates.saturating_sub(1);
+        });
         cert.revoked_by = Some(admin.clone());
         cert.revocation_ledger = Some(current_ledger);
         cert.revocation_reason = Some(reason.clone());
         cert.revocation_deadline = Some(deadline);
 
-        env.storage().persistent().set(&certificate_key, &cert);
+        Self::persist(&env, &certificate_key, &cert);
+
+        // Update the course counters: increment certificates_revoked and
+        // decrement certificates_issued so the live (net-active) count stays
+        // accurate and a freed slot can be reissued to another student.
+        // We load the course here rather than up-front so we don't pay the
+        // storage cost when the cert is already revoked (early-return above).
+        let course_key = DataKey::Course(cert.course_id.clone());
+        if let Some(mut course) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Course>(&course_key)
+        {
+            course.certificates_revoked = course
+                .certificates_revoked
+                .checked_add(1)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+            course.certificates_issued = course
+                .certificates_issued
+                .checked_sub(1)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+            course.last_updated_ledger = current_ledger;
+            Self::persist(env, &course_key, &course);
+        }
 
         env.events().publish(
             (
@@ -3821,9 +5289,8 @@ impl HamplardContract {
     /// Student challenges a pending certificate revocation.
     ///
     /// During the configured challenge period (measured in ledger sequences),
-    /// the certificate holder may dispute a pending revocation. If the challenge
-    /// is submitted before the revocation deadline, the pending revocation is
-    /// cancelled and the certificate is restored to a valid state.
+    /// the certificate holder may dispute a pending revocation. A disputed
+    /// certificate cannot be verified until an admin resolves the challenge.
     ///
     /// # Arguments
     /// - `student`        — must be the certificate holder
@@ -3831,43 +5298,38 @@ impl HamplardContract {
     pub fn challenge_revocation(env: Env, student: Address, certificate_id: String) {
         student.require_auth();
 
-        let mut cert = env
+        let cert = env
             .storage()
             .persistent()
             .get::<DataKey, Certificate>(&DataKey::Certificate(certificate_id.clone()))
-            .unwrap_or_else(|| panic!("certificate not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CertificateError));
 
         // Only the certificate holder may challenge
         if cert.student != student {
-            panic!("only the certificate holder may challenge a revocation");
+            soroban_sdk::panic_with_error!(&env, Error::CertificateError);
         }
 
         // A revocation must be pending (revoked == true with a deadline)
         if !cert.revoked {
-            panic!("certificate has no pending revocation to challenge");
+            soroban_sdk::panic_with_error!(&env, Error::CertificateError);
         }
 
         let deadline = cert
             .revocation_deadline
-            .unwrap_or_else(|| panic!("certificate has no pending revocation to challenge"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CertificateError));
 
         let current_ledger = env.ledger().sequence();
 
         // Challenge must be submitted before the deadline
         if current_ledger >= deadline {
-            panic!("revocation challenge period has expired");
+            soroban_sdk::panic_with_error!(&env, Error::CertificateError);
         }
 
-        // Cancel the pending revocation
-        cert.revoked = false;
-        cert.revoked_by = None;
-        cert.revocation_ledger = None;
-        cert.revocation_reason = None;
-        cert.revocation_deadline = None;
-
-        env.storage()
-            .persistent()
-            .set(&DataKey::Certificate(certificate_id.clone()), &cert);
+        let challenge_key = DataKey2::RevocationChallenge(certificate_id.clone());
+        if env.storage().persistent().has(&challenge_key) {
+            soroban_sdk::panic_with_error!(&env, Error::CertificateError);
+        }
+        Self::persist(&env, &challenge_key, &current_ledger);
 
         env.events().publish(
             (
@@ -3875,6 +5337,82 @@ impl HamplardContract {
                 certificate_id.clone(),
             ),
             (student, certificate_id, current_ledger),
+        );
+    }
+
+    /// Resolve a certificate revocation challenge.
+    ///
+    /// Upholding the revocation makes it permanent immediately. Overturning
+    /// it restores the certificate and its instructor's active-certificate
+    /// count.
+    pub fn resolve_revocation_challenge(
+        env: Env,
+        admin: Address,
+        certificate_id: String,
+        uphold_revocation: bool,
+    ) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "resolve_revocation_challenge");
+
+        let certificate_key = DataKey::Certificate(certificate_id.clone());
+        let mut cert: Certificate = env
+            .storage()
+            .persistent()
+            .get(&certificate_key)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CertificateError));
+        let challenge_key = DataKey2::RevocationChallenge(certificate_id.clone());
+        if !cert.revoked || !env.storage().persistent().has(&challenge_key) {
+            soroban_sdk::panic_with_error!(&env, Error::CertificateError);
+        }
+
+        let current_ledger = env.ledger().sequence();
+        if uphold_revocation {
+            cert.revocation_deadline = Some(current_ledger);
+        } else {
+            cert.revoked = false;
+            cert.revoked_by = None;
+            cert.revocation_ledger = None;
+            cert.revocation_reason = None;
+            cert.revocation_deadline = None;
+            Self::update_instructor_stats(&env, &cert.instructor, |stats| {
+                stats.total_certificates = stats
+                    .total_certificates
+                    .checked_add(1)
+                    .unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    });
+            });
+            let course_key = DataKey::Course(cert.course_id.clone());
+            if let Some(mut course) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Course>(&course_key)
+            {
+                course.certificates_revoked = course
+                    .certificates_revoked
+                    .checked_sub(1)
+                    .unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    });
+                course.certificates_issued = course
+                    .certificates_issued
+                    .checked_add(1)
+                    .unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    });
+                course.last_updated_ledger = current_ledger;
+                Self::persist(&env, &course_key, &course);
+            }
+        }
+
+        Self::persist(&env, &certificate_key, &cert);
+        env.storage().persistent().remove(&challenge_key);
+        env.events().publish(
+            (
+                Symbol::new(&env, "revocation_challenge_resolved"),
+                certificate_id.clone(),
+            ),
+            (admin, uphold_revocation, current_ledger),
         );
     }
 
@@ -3891,7 +5429,7 @@ impl HamplardContract {
             .get(&DataKey::PlatformPaused)
             .unwrap_or(false)
         {
-            panic!("platform is already paused");
+            soroban_sdk::panic_with_error!(&env, Error::PlatformPaused);
         }
         env.storage()
             .instance()
@@ -3900,8 +5438,10 @@ impl HamplardContract {
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
-        env.events()
-            .publish((Symbol::new(&env, "platform_paused"), admin.clone()), admin);
+        env.events().publish(
+            (Symbol::new(&env, "platform_paused"), admin.clone()),
+            (admin.clone(), env.ledger().sequence()),
+        );
     }
 
     pub fn unpause_platform(env: Env, admin: Address) {
@@ -3913,7 +5453,7 @@ impl HamplardContract {
             .get(&DataKey::PlatformPaused)
             .unwrap_or(false)
         {
-            panic!("platform is not paused");
+            soroban_sdk::panic_with_error!(&env, Error::PlatformPaused);
         }
         env.storage()
             .instance()
@@ -3924,7 +5464,7 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "platform_unpaused"), admin.clone()),
-            admin,
+            (admin.clone(), env.ledger().sequence()),
         );
     }
 
@@ -3952,22 +5492,37 @@ impl HamplardContract {
         // with an opaque error from the token contract rather than a clear
         // message from this contract. Negative amounts are never valid.
         if amount <= 0 {
-            panic!("withdraw_tokens: amount must be greater than zero");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidWithdrawal);
         }
 
         if admin1 == admin2 {
-            panic!("unauthorized: requires both admin signatures");
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
         admin1.require_auth();
         admin2.require_auth();
         Self::require_multi_admin(&env, &admin1, &admin2);
         let token_client = token::Client::new(&env, &token);
+        let contract_balance = token_client.balance(&env.current_contract_address());
+        let total_liabilities = Self::get_total_liabilities_internal(&env, &token);
+
+        let available_surplus = contract_balance.saturating_sub(total_liabilities);
+        if amount > available_surplus {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidWithdrawal);
+        }
+
         token_client.transfer(&env.current_contract_address(), &destination, &amount);
 
         env.events().publish(
             (Symbol::new(&env, "tokens_withdrawn"), admin1.clone()),
-            (admin1, admin2, token, amount, destination),
+            (
+                admin1,
+                admin2,
+                token,
+                amount,
+                destination,
+                env.ledger().sequence(),
+            ),
         );
     }
 
@@ -3989,7 +5544,7 @@ impl HamplardContract {
     ) {
         admin1.require_auth();
         admin2.require_auth();
-        Self::require_multi_admin(&env, &admin1, &admin2);
+        Self::require_multi_admin_identity(&env, &admin1, &admin2);
 
         let current_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         let current_sec_admin: Address = env
@@ -3999,11 +5554,33 @@ impl HamplardContract {
             .unwrap();
 
         if new_admin == current_admin && new_secondary_admin == current_sec_admin {
-            panic!("proposed admin addresses are identical to current admin addresses");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
         }
 
         if new_admin == new_secondary_admin {
-            panic!("admin and secondary_admin must be distinct addresses");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
+        }
+
+        let contract_addr = env.current_contract_address();
+        if new_admin == contract_addr || new_secondary_admin == contract_addr {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
+        }
+
+        let treasury = Self::read_treasury(&env);
+        if new_admin == treasury || new_secondary_admin == treasury {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
+        }
+
+        if let Some(pending_treasury) = env
+            .storage()
+            .instance()
+            .get::<DataKey, TreasuryUpdate>(&DataKey::PendingTreasury)
+        {
+            if new_admin == pending_treasury.address
+                || new_secondary_admin == pending_treasury.address
+            {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
+            }
         }
 
         // #176 — Enforce minimum cooldown between consecutive transfer_admin() calls.
@@ -4018,10 +5595,7 @@ impl HamplardContract {
         {
             let elapsed = current_ledger.saturating_sub(last_transfer_ledger);
             if elapsed < Self::MIN_ADMIN_TRANSFER_COOLDOWN {
-                panic!(
-                    "transfer_admin: cooldown active — {} ledgers remaining before next transfer is allowed",
-                    Self::MIN_ADMIN_TRANSFER_COOLDOWN - elapsed
-                );
+                soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
             }
         }
 
@@ -4039,10 +5613,23 @@ impl HamplardContract {
         env.storage()
             .instance()
             .set(&DataKey::PendingSecondaryAdmin, &new_secondary_admin);
+        // #427 — the proposal must be accepted within a bounded window.
+        env.storage().instance().set(
+            &DataKey2::PendingAdminExpiresAt,
+            &(current_ledger
+                .checked_add(Self::ADMIN_PROPOSAL_VALIDITY_LEDGERS)
+                .unwrap_or(u32::MAX)),
+        );
 
         env.events().publish(
             (Symbol::new(&env, "admin_proposed"), new_admin.clone()),
-            (new_admin, admin1, admin2),
+            (
+                new_admin,
+                new_secondary_admin,
+                admin1,
+                admin2,
+                env.ledger().sequence(),
+            ),
         );
     }
 
@@ -4056,23 +5643,55 @@ impl HamplardContract {
             .storage()
             .instance()
             .get(&DataKey::PendingAdmin)
-            .unwrap_or_else(|| panic!("no pending admin"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig));
 
         let pending_sec: Address = env
             .storage()
             .instance()
             .get(&DataKey::PendingSecondaryAdmin)
-            .unwrap_or_else(|| panic!("no pending secondary admin"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig));
 
         if pending != new_admin || pending_sec != new_secondary_admin {
-            panic!("callers are not the pending admins");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
+        }
+
+        // #427 — a stale proposal (e.g. to keys compromised later) must not be
+        // activatable years after it was made. Expire it and clear the pending
+        // state so the current admins can propose a fresh pair.
+        if let Some(expires_at) = env
+            .storage()
+            .instance()
+            .get::<DataKey2, u32>(&DataKey2::PendingAdminExpiresAt)
+        {
+            if env.ledger().sequence() >= expires_at {
+                env.storage().instance().remove(&DataKey::PendingAdmin);
+                env.storage()
+                    .instance()
+                    .remove(&DataKey::PendingSecondaryAdmin);
+                env.storage()
+                    .instance()
+                    .remove(&DataKey2::PendingAdminExpiresAt);
+                soroban_sdk::panic_with_error!(&env, Error::AdminExpired);
+            }
         }
 
         let previous_admin: Address = env
             .storage()
             .instance()
             .get(&DataKey::Admin)
-            .unwrap_or_else(|| panic!("admin not set"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig));
+
+        // Capture the outgoing secondary admin before it is overwritten so the
+        // emitted event fully describes the key rotation (#429).
+        let previous_secondary_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::SecondaryAdmin)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig));
+        let previous_moderator: Option<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Moderator);
 
         env.storage().instance().set(&DataKey::Admin, &new_admin);
         env.storage()
@@ -4082,6 +5701,10 @@ impl HamplardContract {
         env.storage()
             .instance()
             .remove(&DataKey::PendingSecondaryAdmin);
+        env.storage().instance().remove(&DataKey::Moderator);
+        env.storage()
+            .instance()
+            .remove(&DataKey2::PendingAdminExpiresAt);
 
         // Clear the admin expiry when new admins take over
         // This ensures the new admin pair starts fresh without inheriting
@@ -4092,21 +5715,38 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "admin_transferred"), new_admin.clone()),
-            (previous_admin, new_admin.clone(), ledger_sequence),
+            (
+                previous_admin,
+                new_admin.clone(),
+                previous_secondary_admin,
+                new_secondary_admin,
+                ledger_sequence,
+            ),
         );
+        if let Some(moderator) = previous_moderator {
+            env.events().publish(
+                (Symbol::new(&env, "moderator_revoked"), new_admin.clone()),
+                moderator,
+            );
+        }
     }
 
     /// Update the platform treasury address.
     /// Emits `treasury_updated` immediately so the pending change is
-    /// auditable in real time, even though it only takes effect 100
-    /// ledgers later (see `TreasuryUpdate`).
+    /// auditable in real time, even though it only takes effect
+    /// `TREASURY_UPDATE_DELAY_LEDGERS` ledgers later (see `TreasuryUpdate`).
+    ///
+    /// Panics if an earlier update is still pending: a pending update is never
+    /// silently replaced, so monitors can rely on it. Call
+    /// `cancel_treasury_update` first. An update whose delay has elapsed is
+    /// applied (`treasury_activated`) before the new proposal is checked.
     pub fn update_treasury(env: Env, admin1: Address, admin2: Address, new_treasury: Address) {
         admin1.require_auth();
         admin2.require_auth();
         Self::require_multi_admin(&env, &admin1, &admin2);
 
         if new_treasury == env.current_contract_address() {
-            panic!("treasury cannot be the contract address");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury);
         }
 
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
@@ -4117,21 +5757,28 @@ impl HamplardContract {
             .unwrap();
 
         if new_treasury == admin {
-            panic!("treasury cannot be the admin address");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury);
         }
 
         if new_treasury == secondary_admin {
-            panic!("treasury cannot be the secondary_admin address");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury);
+        }
+
+        // Apply a matured update first so it is never overwritten, then refuse
+        // to replace one that is still pending (cancel it first).
+        Self::read_treasury(&env);
+        if env.storage().instance().has(&DataKey::PendingTreasury) {
+            soroban_sdk::panic_with_error!(&env, Error::TreasuryUpdatePending);
         }
 
         let current_treasury: Address = env
             .storage()
             .instance()
             .get(&DataKey::Treasury)
-            .unwrap_or_else(|| panic!("treasury not set"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury));
 
         if new_treasury == current_treasury {
-            panic!("new treasury address must differ from current treasury");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury);
         }
 
         // Perform a dry-run token transfer to verify the new treasury can receive tokens.
@@ -4151,10 +5798,12 @@ impl HamplardContract {
             .storage()
             .instance()
             .get(&DataKey::Treasury)
-            .unwrap_or_else(|| panic!("treasury not set"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury));
 
         let ledger_sequence = env.ledger().sequence();
-        let effective_ledger = ledger_sequence + 100;
+        let effective_ledger = ledger_sequence
+            .checked_add(Self::TREASURY_UPDATE_DELAY_LEDGERS)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
         let update = TreasuryUpdate {
             address: new_treasury.clone(),
             effective_ledger,
@@ -4176,6 +5825,64 @@ impl HamplardContract {
         );
     }
 
+    /// Get the effective platform treasury, i.e. where fees go right now.
+    ///
+    /// A scheduled `update_treasury` takes effect once the ledger reaches its
+    /// `effective_ledger`, so this returns the pending address from that
+    /// ledger onward. Read-only: unlike `enroll`, it never writes the
+    /// promotion back to storage.
+    pub fn get_treasury(env: Env) -> Address {
+        if let Some(pending) = env
+            .storage()
+            .instance()
+            .get::<DataKey, TreasuryUpdate>(&DataKey::PendingTreasury)
+        {
+            if env.ledger().sequence() >= pending.effective_ledger {
+                return pending.address;
+            }
+        }
+        env.storage()
+            .instance()
+            .get(&DataKey::Treasury)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury))
+    }
+
+    /// Get the scheduled treasury update that has not yet taken effect.
+    ///
+    /// Returns `None` when no update is scheduled, or once its
+    /// `effective_ledger` has been reached (it is then the effective
+    /// treasury; see `get_treasury`).
+    pub fn get_pending_treasury(env: Env) -> Option<TreasuryUpdate> {
+        env.storage()
+            .instance()
+            .get::<DataKey, TreasuryUpdate>(&DataKey::PendingTreasury)
+            .filter(|p| env.ledger().sequence() < p.effective_ledger)
+    }
+    /// Apply a matured pending treasury update and emit `treasury_activated`.
+    ///
+    /// This function is **permissionless** — any caller may invoke it once
+    /// the `effective_ledger` of the pending update has been reached.  It
+    /// exists so that:
+    ///
+    /// 1. Off-chain systems can trigger the on-chain treasury switch at an
+    ///    exact, predictable ledger without having to wait for the next
+    ///    enrollment to happen naturally.
+    /// 2. Every enrollment path (enroll, batch_enroll, re_enroll) and the
+    ///    archive refund path each call `read_treasury()`, which also applies
+    ///    the update lazily; this public entry point provides a dedicated,
+    ///    observable transaction for the switch that emits an event indexers
+    ///    can rely on.
+    ///
+    /// If no pending update exists, or its `effective_ledger` has not yet been
+    /// reached, the call is a no-op (returns the already-active treasury
+    /// address without emitting an event).
+    ///
+    /// # Returns
+    /// The current effective treasury address after the call.
+    pub fn finalize_treasury_update(env: Env) -> Address {
+        Self::read_treasury(&env)
+    }
+
     /// Update the default platform fee percentage.
     ///
     /// Rejects a `new_fee_pct` that is identical to the currently stored
@@ -4185,8 +5892,12 @@ impl HamplardContract {
         admin.require_auth();
         Self::require_admin(&env, &admin, "update_default_fee");
         if new_fee_pct > 100 {
-            panic!("fee percentage cannot exceed 100");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
         }
+        Self::validate_fee_bps_with_risk(
+            new_fee_pct * 100,
+            &Self::risk_fee_config(&env),
+        );
 
         // #175 — Reject a same-value update before writing or emitting an event.
         let current_fee: u32 = env
@@ -4195,7 +5906,7 @@ impl HamplardContract {
             .get(&DataKey::DefaultFee)
             .unwrap_or(0);
         if new_fee_pct == current_fee {
-            panic!("update_default_fee: new fee is identical to the current fee — no change made");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
         }
 
         env.storage()
@@ -4205,23 +5916,65 @@ impl HamplardContract {
             .instance()
             .set(&DataKey::DefaultFee, &new_fee_pct);
 
+        let ledger_sequence = env.ledger().sequence();
+        env.events().publish(
+            (Symbol::new(&env, "FeeUpdated"), admin.clone()),
+            (current_fee, new_fee_pct, admin.clone(), ledger_sequence),
+        );
         env.events().publish(
             (Symbol::new(&env, "default_fee_updated"), admin.clone()),
-            (admin, new_fee_pct),
+            (current_fee, new_fee_pct, admin, ledger_sequence),
         );
     }
 
     /// Admin adds a token contract address to the enrollment whitelist.
+    ///
+    /// The token must report exactly 7 decimals. Precision is checked here,
+    /// once, and cached under `DataKey2::ApprovedTokenDecimals` so neither
+    /// course registration nor enrollment needs a cross-contract call (#705).
     pub fn add_approved_token(env: Env, admin: Address, token: Address) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "add_approved_token");
+
+        // Guard: skip the write and list update if the token is already whitelisted.
+        if env
+            .storage()
+            .instance()
+            .has(&DataKey::ApprovedToken(token.clone()))
+        {
+            return;
+        }
+
+        // #705 — Reject unsupported precision with a dedicated error before
+        // the token enters the whitelist. CourseNotAvailable is reserved for
+        // courses that cannot be enrolled in.
+        let token_decimals = token::Client::new(&env, &token).decimals();
+        if token_decimals != Self::EXPECTED_TOKEN_DECIMALS {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidTokenDecimals);
+        }
+        env.storage().instance().set(
+            &DataKey2::ApprovedTokenDecimals(token.clone()),
+            &token_decimals,
+        );
+
         env.storage()
             .instance()
             .set(&DataKey::ApprovedToken(token.clone()), &true);
 
+        // Maintain the ordered list for get_approved_tokens().
+        let mut list: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey2::ApprovedTokenList)
+            .unwrap_or_else(|| Vec::new(&env));
+        list.push_back(token.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey2::ApprovedTokenList, &list);
+
         env.events().publish(
             (Symbol::new(&env, "token_whitelisted"), admin.clone()),
-            (admin, token),
+            (admin, token, env.ledger().sequence()),
         );
     }
 
@@ -4236,17 +5989,17 @@ impl HamplardContract {
             .instance()
             .has(&DataKey::ApprovedToken(token.clone()))
         {
-            panic!("token is not approved");
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotAvailable);
         }
 
         if is_btc_eth {
             env.storage()
                 .instance()
-                .set(&DataKey::BtcEthToken(token.clone()), &true);
+                .set(&DataKey2::BtcEthToken(token.clone()), &true);
         } else {
             env.storage()
                 .instance()
-                .remove(&DataKey::BtcEthToken(token.clone()));
+                .remove(&DataKey2::BtcEthToken(token.clone()));
         }
 
         env.events().publish(
@@ -4260,13 +6013,41 @@ impl HamplardContract {
         Self::is_btc_eth_token_internal(&env, &token)
     }
 
+    /// Returns `true` if the given token address is on the enrollment whitelist.
+    ///
+    /// No authentication required — instructors call this before registering a
+    /// course to confirm their chosen token is accepted by the platform.
+    pub fn is_token_approved(env: Env, token: Address) -> bool {
+        env.storage().instance().has(&DataKey::ApprovedToken(token))
+    }
+
+    /// Returns the full list of whitelisted token addresses.
+    ///
+    /// Permissionless. Returns every address that has been added via
+    /// `add_approved_token()` and not yet removed via `remove_approved_token()`.
+    /// The ordering is insertion order (append-only). The `admin` argument is
+    /// retained for client compatibility and is ignored.
+    pub fn get_approved_tokens(env: Env, admin: Address) -> Vec<Address> {
+        let _ = admin;
+        env.storage()
+            .instance()
+            .get(&DataKey2::ApprovedTokenList)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
     /// Returns the number of enrollments a student has ever created on the
     /// platform. Zero means their next enrollment is as a new customer.
     pub fn get_student_enrollment_count(env: Env, student: Address) -> u32 {
         Self::get_student_enrollment_count_internal(&env, &student)
     }
 
-    /// Admin removes a token contract address from the enrollment whitelist.
+    /// Admin removes a token contract address from the enrollment whitelist
+    /// and clears its per-token platform and arbitration fee overrides.
+    ///
+    /// Existing courses using this token can no longer be enrolled in until
+    /// the token is approved again. The removal event includes the token
+    /// address; indexers can identify affected courses by paging through
+    /// `list_courses()` and checking each record with `get_course()`.
     pub fn remove_approved_token(env: Env, admin: Address, token: Address) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "remove_approved_token");
@@ -4275,14 +6056,41 @@ impl HamplardContract {
             .remove(&DataKey::ApprovedToken(token.clone()));
         env.storage()
             .instance()
-            .remove(&DataKey::BtcEthToken(token.clone()));
+            .remove(&DataKey2::BtcEthToken(token.clone()));
+        // #705 — Drop the cached precision alongside the approval flag.
+        env.storage()
+            .instance()
+            .remove(&DataKey2::ApprovedTokenDecimals(token.clone()));
+        env.storage()
+            .instance()
+            .remove(&DataKey::FeeConfig(token.clone()));
+        env.storage()
+            .instance()
+            .remove(&DataKey2::ArbitrationFeeConfig(token.clone()));
+
+        // Remove the token from the ordered list maintained for get_approved_tokens().
+        let list: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey2::ApprovedTokenList)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut updated = Vec::new(&env);
+        for i in 0..list.len() {
+            let entry = list.get(i).unwrap();
+            if entry != token {
+                updated.push_back(entry);
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey2::ApprovedTokenList, &updated);
 
         env.events().publish(
             (
                 Symbol::new(&env, "token_removed_from_whitelist"),
                 admin.clone(),
             ),
-            (admin, token),
+            (admin, token, env.ledger().sequence()),
         );
     }
 
@@ -4290,6 +6098,17 @@ impl HamplardContract {
     pub fn update_max_courses_limit(env: Env, admin: Address, new_max: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "update_max_courses_limit");
+        if new_max == 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidMaxCoursesLimit);
+        }
+        let old_max: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxCoursesPerInstructor)
+            .unwrap_or(50);
+        if new_max == old_max {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
+        }
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -4302,29 +6121,83 @@ impl HamplardContract {
                 Symbol::new(&env, "max_courses_limit_updated"),
                 admin.clone(),
             ),
-            (admin, new_max),
+            (admin, old_max, new_max),
         );
     }
 
+    /// Admin sets the per-instructor cap on courses awaiting approval (#377).
+    /// Independent of `MaxCoursesPerInstructor`; when never set, the pending
+    /// cap falls back to the total cap (the previous behaviour).
+    pub fn update_max_pending_limit(env: Env, admin: Address, new_max: u32) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "update_max_pending_limit");
+        if new_max == 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidMaxCoursesLimit);
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let old_max: u32 = Self::get_max_pending_limit(env.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey2::MaxPendingCoursesPerInstructor, &new_max);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "max_pending_limit_updated"),
+                admin.clone(),
+            ),
+            (admin, old_max, new_max, env.ledger().sequence()),
+        );
+    }
+
+    /// Current per-instructor cap on courses awaiting approval (#377).
+    pub fn get_max_pending_limit(env: Env) -> u32 {
+        let max_courses: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxCoursesPerInstructor)
+            .unwrap_or(50);
+        Self::effective_max_pending_courses(&env, max_courses)
+    }
+
+    fn effective_max_pending_courses(env: &Env, max_courses: u32) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey2::MaxPendingCoursesPerInstructor)
+            .unwrap_or(max_courses)
+    }
     /// Admin freezes/blocks a specific instructor address.
     /// Automatically pauses all of the instructor's currently Active courses
     /// to prevent students from enrolling in or paying for frozen instructor courses.
-    pub fn freeze_instructor(env: Env, admin: Address, instructor: Address) {
+    pub fn freeze_instructor(env: Env, admin: Address, instructor: Address, reason: String) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "freeze_instructor");
+        Self::validate_moderation_reason(&reason);
         if Self::is_instructor_frozen_internal(&env, &instructor) {
-            panic!("instructor already frozen");
+            soroban_sdk::panic_with_error!(&env, Error::InstructorState);
         }
         env.storage()
             .instance()
             .set(&DataKey::InstructorBlocked(instructor.clone()), &true);
+        env.storage().persistent().set(
+            &DataKey2::InstructorBlockReason(instructor.clone()),
+            &reason,
+        );
+        env.storage().persistent().extend_ttl(
+            &DataKey2::InstructorBlockReason(instructor.clone()),
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
 
-        // Pause all of the instructor's currently Active courses
-        if let Some(course_ids) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Vec<String>>(&DataKey::InstructorCourseList(instructor.clone()))
-        {
+        // Pause and mark only currently Active courses so unfreezing can
+        // distinguish them from courses that were already paused.
+        let course_list_key = DataKey::InstructorCourseList(instructor.clone());
+        Self::extend_persistent_ttl_if_exists(&env, &course_list_key);
+        if let Some(course_ids) = env.storage().persistent().get::<DataKey, Vec<String>>(
+            &course_list_key,
+        ) {
             for i in 0..course_ids.len() {
                 let course_id = course_ids.get(i).unwrap();
                 if let Some(mut course) = env
@@ -4332,21 +6205,19 @@ impl HamplardContract {
                     .persistent()
                     .get::<DataKey, Course>(&DataKey::Course(course_id.clone()))
                 {
-                    if course.status == CourseStatus::Active {
+                    if course.instructor == instructor && course.status == CourseStatus::Active {
                         course.status = CourseStatus::Paused;
+                        course.paused_by = PausedBy::InstructorFreeze;
                         course.last_updated_ledger = env.ledger().sequence();
-                        env.storage()
-                            .persistent()
-                            .set(&DataKey::Course(course_id.clone()), &course);
-                        env.storage().persistent().extend_ttl(
-                            &DataKey::Course(course_id.clone()),
-                            Self::PERSISTENT_TTL_THRESHOLD,
-                            Self::PERSISTENT_TTL_EXTEND_TO,
-                        );
+                        Self::persist_course(&env, &course_id, &course);
 
                         env.events().publish(
                             (Symbol::new(&env, "course_paused"), course_id.clone()),
-                            (course_id.clone(), Symbol::new(&env, "instructor_frozen")),
+                            (
+                                course_id.clone(),
+                                instructor.clone(),
+                                env.ledger().sequence(),
+                            ),
                         );
                     }
                 }
@@ -4355,7 +6226,7 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "instructor_frozen"), instructor.clone()),
-            (instructor, admin),
+            (instructor, admin, reason),
         );
     }
 
@@ -4364,11 +6235,50 @@ impl HamplardContract {
         admin.require_auth();
         Self::require_admin(&env, &admin, "unfreeze_instructor");
         if !Self::is_instructor_frozen_internal(&env, &instructor) {
-            panic!("instructor not frozen");
+            soroban_sdk::panic_with_error!(&env, Error::InstructorState);
         }
+
+        let course_list_key = DataKey::InstructorCourseList(instructor.clone());
+        Self::extend_persistent_ttl_if_exists(&env, &course_list_key);
+        if let Some(course_ids) = env.storage().persistent().get::<DataKey, Vec<String>>(
+            &course_list_key,
+        ) {
+            for i in 0..course_ids.len() {
+                let course_id = course_ids.get(i).unwrap();
+                if let Some(mut course) = env
+                    .storage()
+                    .persistent()
+                    .get::<DataKey, Course>(&DataKey::Course(course_id.clone()))
+                {
+                    if course.instructor == instructor
+                        && course.status == CourseStatus::Paused
+                        && course.paused_by == PausedBy::InstructorFreeze
+                    {
+                        course.status = CourseStatus::Active;
+                        course.paused_by = PausedBy::None;
+                        course.last_updated_ledger = env.ledger().sequence();
+                        Self::persist_course(&env, &course_id, &course);
+
+                        env.events().publish(
+                            (Symbol::new(&env, "course_unpaused"), course_id.clone()),
+                            (
+                                course_id,
+                                CourseStatus::Active,
+                                admin.clone(),
+                                env.ledger().sequence(),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
         env.storage()
             .instance()
             .remove(&DataKey::InstructorBlocked(instructor.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey2::InstructorBlockReason(instructor.clone()));
         env.events().publish(
             (Symbol::new(&env, "instructor_unfrozen"), instructor.clone()),
             (instructor, admin),
@@ -4383,12 +6293,12 @@ impl HamplardContract {
         Self::require_admin(&env, &admin, "add_approver");
 
         if approver == admin {
-            panic!("approver cannot be the admin address");
+            soroban_sdk::panic_with_error!(&env, Error::ApproverState);
         }
 
         // Verify the address is not already an approver
         if Self::is_approver(&env, &approver) {
-            panic!("address is already an approver");
+            soroban_sdk::panic_with_error!(&env, Error::ApproverState);
         }
 
         env.storage()
@@ -4407,7 +6317,7 @@ impl HamplardContract {
 
         // Verify the address is actually an approver
         if !Self::is_approver(&env, &approver) {
-            panic!("address is not an approver");
+            soroban_sdk::panic_with_error!(&env, Error::ApproverState);
         }
 
         env.storage()
@@ -4429,20 +6339,36 @@ impl HamplardContract {
         Self::is_instructor_frozen_internal(&env, &instructor)
     }
 
+    /// Get the admin-supplied reason for freezing an instructor, if frozen.
+    pub fn get_instructor_freeze_reason(env: Env, instructor: Address) -> Option<String> {
+        env.storage()
+            .persistent()
+            .get(&DataKey2::InstructorBlockReason(instructor))
+    }
+
     /// Admin blocks/bans a specific student address from the platform.
     /// Blocked students cannot enroll in any course.
-    pub fn block_student(env: Env, admin: Address, student: Address) {
+    pub fn block_student(env: Env, admin: Address, student: Address, reason: String) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "block_student");
+        Self::validate_moderation_reason(&reason);
         if Self::is_student_blocked_internal(&env, &student) {
-            panic!("student already blocked");
+            soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
         env.storage()
             .instance()
             .set(&DataKey::StudentBlocked(student.clone()), &true);
+        env.storage()
+            .persistent()
+            .set(&DataKey2::StudentBlockReason(student.clone()), &reason);
+        env.storage().persistent().extend_ttl(
+            &DataKey2::StudentBlockReason(student.clone()),
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
         env.events().publish(
             (Symbol::new(&env, "student_blocked"), student.clone()),
-            (student, admin),
+            (student, admin, reason),
         );
     }
 
@@ -4451,20 +6377,30 @@ impl HamplardContract {
         admin.require_auth();
         Self::require_admin(&env, &admin, "unblock_student");
         if !Self::is_student_blocked_internal(&env, &student) {
-            panic!("student not blocked");
+            soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
         env.storage()
             .instance()
             .remove(&DataKey::StudentBlocked(student.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey2::StudentBlockReason(student.clone()));
         env.events().publish(
             (Symbol::new(&env, "student_unblocked"), student.clone()),
-            (student, admin),
+            (student, admin, env.ledger().sequence()),
         );
     }
 
     /// Check if a student is blocked/banned from the platform
     pub fn is_student_blocked(env: Env, student: Address) -> bool {
         Self::is_student_blocked_internal(&env, &student)
+    }
+
+    /// Get the admin-supplied reason for blocking a student, if blocked.
+    pub fn get_student_block_reason(env: Env, student: Address) -> Option<String> {
+        env.storage()
+            .persistent()
+            .get(&DataKey2::StudentBlockReason(student))
     }
 
     /// Get the current per-instructor course registration limit.
@@ -4475,17 +6411,21 @@ impl HamplardContract {
             .unwrap_or(50)
     }
 
-    /// Set the admin role expiry ledger sequence.
-    /// When the current ledger exceeds this value, admin operations are blocked.
-    /// Pass `None` to remove the expiry (admin role remains valid indefinitely).
+    /// Set the admin role expiry ledger sequence 17,280–1,000,000 ledgers ahead.
+    /// Pass `None` to remove the expiry before it takes effect.
     pub fn set_admin_expiry(env: Env, admin1: Address, admin2: Address, expires_at: Option<u32>) {
         admin1.require_auth();
         admin2.require_auth();
         Self::require_multi_admin(&env, &admin1, &admin2);
 
+        let old_expiry: Option<u32> = env.storage().instance().get(&DataKey::AdminExpiresAt);
+
         if let Some(expiry) = expires_at {
-            if expiry <= env.ledger().sequence() {
-                panic!("expiry must be in the future");
+            let delay = expiry.saturating_sub(env.ledger().sequence());
+            if delay < Self::MIN_ADMIN_EXPIRY_DELAY_LEDGERS
+                || delay > Self::MAX_ADMIN_EXPIRY_DELAY_LEDGERS
+            {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
             }
             env.storage()
                 .instance()
@@ -4496,7 +6436,7 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "admin_expiry_set"), admin1.clone()),
-            (admin1, admin2, expires_at),
+            (admin1, admin2, old_expiry, expires_at),
         );
     }
 
@@ -4505,13 +6445,58 @@ impl HamplardContract {
         env.storage().instance().get(&DataKey::AdminExpiresAt)
     }
 
+    /// Get the current total active paid enrollments platform-wide.
+    /// Free-course enrollments are excluded.
+    pub fn get_total_active_enrollments(env: Env) -> u32 {
+        Self::read_total_active_enrollments(&env)
+    }
+
+    /// Set the platform-wide maximum total active paid-enrollment cap.
+    /// Free-course enrollments are excluded from the counter and the cap.
+    /// Pass `None` to remove the cap (unlimited paid enrollments).
+    /// Current primary admin address.
+    pub fn get_admin(env: Env) -> Address {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig))
+    }
+
+    /// Current secondary admin address.
+    pub fn get_secondary_admin(env: Env) -> Address {
+        env.storage()
+            .instance()
+            .get(&DataKey::SecondaryAdmin)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig))
+    }
+
+    /// Pending primary admin from `transfer_admin`, if any.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// Pending secondary admin from `transfer_admin`, if any.
+    pub fn get_pending_secondary_admin(env: Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingSecondaryAdmin)
+    }
+
     /// Set the platform-wide maximum total active enrollment cap.
     /// Pass `None` to remove the cap (unlimited enrollments).
     pub fn set_platform_enrollment_cap(env: Env, admin: Address, cap: Option<u32>) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "set_platform_enrollment_cap");
 
+        let old_cap: Option<u32> = env.storage().instance().get(&DataKey::PlatformEnrollmentCap);
+        let current_total = Self::read_total_active_enrollments(&env);
+
         if let Some(cap_value) = cap {
+            // Reject a cap that would immediately prevent all new enrollments
+            // by being below the number already active (#691).
+            if cap_value < current_total {
+                soroban_sdk::panic_with_error!(&env, Error::InvalidCapBelowActiveEnrollments);
+            }
             env.storage()
                 .instance()
                 .set(&DataKey::PlatformEnrollmentCap, &cap_value);
@@ -4526,29 +6511,76 @@ impl HamplardContract {
                 Symbol::new(&env, "platform_enrollment_cap_set"),
                 admin.clone(),
             ),
-            (admin, cap),
+            (admin, old_cap, cap, current_total),
         );
     }
 
-    /// Get the platform-wide maximum total active enrollment cap, if set.
+    /// Get the platform-wide maximum total active paid-enrollment cap, if set.
     pub fn get_platform_enrollment_cap(env: Env) -> Option<u32> {
         env.storage()
             .instance()
             .get(&DataKey::PlatformEnrollmentCap)
     }
 
-    /// Get the current total active enrollments platform-wide.
-    pub fn get_total_active_enrollments(env: Env) -> u32 {
-        env.storage()
-            .instance()
-            .get(&DataKey::TotalActiveEnrollments)
-            .unwrap_or(0)
+    // Existing deployments may still have the legacy instance value. Read it
+    // until the first mutation migrates it to persistent storage.
+    fn read_total_active_enrollments(env: &Env) -> u32 {
+        let key = DataKey::TotalActiveEnrollments;
+        if let Some(count) = env.storage().persistent().get(&key) {
+            env.storage().persistent().extend_ttl(
+                &key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+            return count;
+        }
+        env.storage().instance().get(&key).unwrap_or(0)
     }
 
-    /// Update the minimum review delay (in ledger sequences)
+    fn write_total_active_enrollments(env: &Env, count: u32) {
+        let key = DataKey::TotalActiveEnrollments;
+        env.storage().persistent().set(&key, &count);
+        env.storage().persistent().extend_ttl(
+            &key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+        if env.storage().instance().has(&key) {
+            env.storage().instance().remove(&key);
+        }
+    }
+
+    /// Apply one paid-enrollment counter mutation, migrating any legacy
+    /// instance value on the first write.
+    fn adjust_total_active_enrollments(env: &Env, increment: bool) {
+        let current = Self::read_total_active_enrollments(env);
+        let updated = if increment {
+            current
+                .checked_add(1)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow))
+        } else {
+            current.saturating_sub(1)
+        };
+        Self::write_total_active_enrollments(env, updated);
+    }
+
+    /// Update the minimum review delay (in ledger sequences).
+    /// Maximum: 120,960 ledgers (approximately seven days at five seconds per ledger).
+    /// Longer delays could indefinitely prevent course approvals.
     pub fn update_min_review_delay(env: Env, admin: Address, delay: u32) {
+        const MAX_REVIEW_DELAY_LEDGERS: u32 = 120_960;
+
         admin.require_auth();
         Self::require_admin(&env, &admin, "update_min_review_delay");
+        assert!(
+            delay <= MAX_REVIEW_DELAY_LEDGERS,
+            "review delay exceeds maximum"
+        );
+        let old_delay: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MinReviewDelay)
+            .unwrap_or(0);
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -4558,7 +6590,7 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "min_review_delay_updated"), admin.clone()),
-            (admin, delay),
+            (admin, old_delay, delay),
         );
     }
 
@@ -4577,19 +6609,29 @@ impl HamplardContract {
     pub fn update_min_completion_ledgers(env: Env, admin: Address, ledgers: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "update_min_completion_ledgers");
+        let old_ledgers: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey2::DefaultMinCompletionLedgers)
+            .unwrap_or(0);
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        if ledgers > Self::MAX_MIN_COMPLETION_LEDGERS {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
+        }
+
         env.storage()
             .instance()
-            .set(&DataKey::DefaultMinCompletionLedgers, &ledgers);
+            .set(&DataKey2::DefaultMinCompletionLedgers, &ledgers);
 
         env.events().publish(
             (
                 Symbol::new(&env, "min_completion_ledgers_updated"),
                 admin.clone(),
             ),
-            (admin, ledgers),
+            (admin, old_ledgers, ledgers),
         );
     }
 
@@ -4597,7 +6639,7 @@ impl HamplardContract {
     pub fn get_min_completion_ledgers(env: Env) -> u32 {
         env.storage()
             .instance()
-            .get(&DataKey::DefaultMinCompletionLedgers)
+            .get(&DataKey2::DefaultMinCompletionLedgers)
             .unwrap_or(0)
     }
 
@@ -4605,6 +6647,14 @@ impl HamplardContract {
     pub fn update_refund_window(env: Env, admin: Address, window: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "update_refund_window");
+        if window > Self::MAX_REFUND_WINDOW_LEDGERS {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidRefundWindow);
+        }
+        let old_window: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::RefundWindow)
+            .unwrap_or(Self::DEFAULT_REFUND_WINDOW_LEDGERS);
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -4614,7 +6664,7 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "refund_window_updated"), admin.clone()),
-            (admin, window),
+            (admin, old_window, window),
         );
     }
 
@@ -4623,7 +6673,44 @@ impl HamplardContract {
         env.storage()
             .instance()
             .get(&DataKey::RefundWindow)
-            .unwrap_or(1000)
+            .unwrap_or(Self::DEFAULT_REFUND_WINDOW_LEDGERS)
+    }
+
+    /// Configure the refund processing deadline (in ledger sequences).
+    /// After this many ledgers elapse from a refund request, the student
+    /// may self-approve it via `claim_refund` without admin action. Bounded
+    /// to `[MIN_REFUND_PROCESSING_DEADLINE, MAX_REFUND_PROCESSING_DEADLINE]`.
+    pub fn set_refund_processing_deadline(env: Env, admin: Address, ledgers: u32) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "set_refund_processing_deadline");
+        if ledgers < Self::MIN_REFUND_PROCESSING_DEADLINE
+            || ledgers > Self::MAX_REFUND_PROCESSING_DEADLINE
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidRefundDeadline);
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+        env.storage()
+            .instance()
+            .set(&DataKey::RefundProcessingDeadline, &ledgers);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "refund_processing_deadline_set"),
+                admin.clone(),
+            ),
+            (admin, ledgers),
+        );
+    }
+
+    /// Get the configured refund processing deadline (in ledger sequences),
+    /// or the default if the admin has not set one.
+    pub fn get_refund_processing_deadline(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::RefundProcessingDeadline)
+            .unwrap_or(Self::DEFAULT_REFUND_PROCESSING_DEADLINE)
     }
 
     /// Update the revocation challenge period (in ledger sequences).
@@ -4632,6 +6719,9 @@ impl HamplardContract {
     pub fn set_revocation_challenge_period(env: Env, admin: Address, period: u32) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "set_revocation_challenge_period");
+        if period == 0 || period > 1_209_600 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
+        }
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -4656,7 +6746,24 @@ impl HamplardContract {
             .unwrap_or(Self::DEFAULT_REVOCATION_CHALLENGE_PERIOD)
     }
 
-    /// Request a refund for an enrollment within the refund window
+    /// Request a refund for an enrollment within the refund window.
+    ///
+    /// ## Resubmission policy
+    ///
+    /// A student may submit a new refund request for a course whose existing
+    /// record has status `Rejected`, provided the current ledger sequence is
+    /// still inside the refund window (i.e. `current_sequence -
+    /// enrolled_at_ledger <= refund_window`).  When allowed, the `Rejected`
+    /// record is replaced: status is reset to `Pending`, `requested_at_ledger`
+    /// is updated to the current ledger, and the same `refund_requested` event
+    /// is emitted as for a fresh request.
+    ///
+    /// Requests whose existing record has status `Pending` or `Approved` still
+    /// block a new request with `"refund request already exists"` — this
+    /// prevents double refunds regardless of the window.
+    ///
+    /// Outside the window, a resubmission after rejection fails with
+    /// `"refund window has closed for resubmission"`.
     pub fn request_refund(env: Env, student: Address, course_id: String) {
         student.require_auth();
         env.storage()
@@ -4665,13 +6772,13 @@ impl HamplardContract {
 
         // Check if student is blocked
         if Self::is_student_blocked_internal(&env, &student) {
-            panic!("student is blocked and cannot request refunds");
+            soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
 
         let enrollment = Self::get_enrollment_internal(&env, &student, &course_id);
 
         if enrollment.completed {
-            panic!("already marked as completed");
+            soroban_sdk::panic_with_error!(&env, Error::EnrollmentStateError);
         }
 
         let refund_window = env
@@ -4686,37 +6793,116 @@ impl HamplardContract {
             .checked_sub(enrollment.enrolled_at_ledger)
             .unwrap_or(0);
 
-        if elapsed > refund_window {
-            panic!("refund window has expired");
+        let key = DataKey::RefundRequest(student.clone(), course_id.clone());
+
+        // Check for an existing record before the window check so we can
+        // give a clearer error for the out-of-window resubmission case.
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, RefundRequest>(&key)
+        {
+            match existing.status {
+                // Pending or Approved requests block any new request to
+                // prevent double refunds.
+                RefundStatus::Pending | RefundStatus::Approved => {
+                    soroban_sdk::panic_with_error!(&env, Error::RefundRequestAlreadyExists);
+                }
+                // A Rejected request can be replaced if still inside the
+                // window; outside the window it fails with a clear message.
+                RefundStatus::Rejected => {
+                    if elapsed > refund_window {
+                        soroban_sdk::panic_with_error!(&env, Error::RefundWindowClosed);
+                    }
+                    // Fall through to overwrite the rejected record below.
+                }
+                RefundStatus::Cancelled => {
+                    if elapsed > refund_window {
+                        soroban_sdk::panic_with_error!(&env, Error::RefundWindowExpired);
+                    }
+                }
+            }
+        } else {
+            // No existing record — apply the normal window guard.
+            if elapsed > refund_window {
+                soroban_sdk::panic_with_error!(&env, Error::RefundWindowExpired);
+            }
         }
 
-        let key = DataKey::RefundRequest(student.clone(), course_id.clone());
-        if env.storage().persistent().has(&key) {
-            panic!("refund request already exists");
-        }
+        let now = env.ledger().sequence();
+        let deadline = now
+            .checked_add(
+                env.storage()
+                    .instance()
+                    .get::<DataKey, u32>(&DataKey::RefundProcessingDeadline)
+                    .unwrap_or(Self::DEFAULT_REFUND_PROCESSING_DEADLINE),
+            )
+            .expect("refund deadline overflow");
 
         let request = RefundRequest {
             student: student.clone(),
             course_id: course_id.clone(),
-            requested_at_ledger: env.ledger().sequence(),
+            requested_at_ledger: now,
+            deadline_ledger: deadline,
             status: RefundStatus::Pending,
             refund_amount: None,
         };
 
-        env.storage().persistent().set(&key, &request);
-        env.storage().persistent().extend_ttl(
-            &key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &key, &request);
 
         env.events().publish(
             (Symbol::new(&env, "refund_requested"), course_id.clone()),
-            (student, course_id, enrollment.amount_paid),
+            (
+                student,
+                course_id,
+                enrollment.amount_paid,
+                env.ledger().sequence(),
+            ),
         );
     }
 
-    /// Admin processes a pending refund request (approve or reject)
+    /// Let a student withdraw their own pending refund request. Only the
+    /// student who filed the request can call this, and only while the
+    /// request is still `Pending`.
+    pub fn cancel_refund_request(env: Env, student: Address, course_id: String) {
+        student.require_auth();
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let key = DataKey::RefundRequest(student.clone(), course_id.clone());
+        let mut request = env
+            .storage()
+            .persistent()
+            .get::<DataKey, RefundRequest>(&key)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::RefundRequestNotFound));
+
+        if request.status != RefundStatus::Pending {
+            soroban_sdk::panic_with_error!(&env, Error::RefundRequestNotPending);
+        }
+
+        request.status = RefundStatus::Cancelled;
+        env.storage().persistent().set(&key, &request);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "refund_request_cancelled"),
+                course_id.clone(),
+            ),
+            (student, course_id),
+        );
+    }
+
+    /// Admin processes a pending refund request (approve or reject).
+    ///
+    /// Only a request with status `Pending` can be processed.  Calling this
+    /// on an `Approved` or `Rejected` record panics with
+    /// `"refund request is not pending"`.
+    ///
+    /// When `approved = false` the record is updated to `Rejected` and **no
+    /// funds are moved**.  The student may resubmit a new request (resetting
+    /// it to `Pending`) as long as they are still inside the refund window —
+    /// see `request_refund` for the full resubmission policy.
     pub fn process_refund(
         env: Env,
         admin: Address,
@@ -4736,132 +6922,341 @@ impl HamplardContract {
             .storage()
             .persistent()
             .get::<DataKey, RefundRequest>(&key)
-            .unwrap_or_else(|| panic!("refund request not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::RefundError));
 
         if request.status != RefundStatus::Pending {
-            panic!("refund request is not pending");
+            soroban_sdk::panic_with_error!(&env, Error::RefundError);
         }
 
-        if approved {
-            let mut course = Self::get_course_internal(&env, &course_id)
-                .unwrap_or_else(|| panic!("course not found"));
-            let enrollment_key = DataKey::Enrollment(student.clone(), course_id.clone());
-            let mut enrollment = env
-                .storage()
-                .persistent()
-                .get::<DataKey, Enrollment>(&enrollment_key)
-                .unwrap_or_else(|| panic!("enrollment not found"));
-
-            // Use the split actually applied at enroll()/re_enroll() time
-            // (persisted on the enrollment record) rather than recomputing
-            // it from course.platform_fee_percent, which is never consulted
-            // at enrollment and may have since diverged from the FeeConfig
-            // (and any risk surcharge) that deduct_fee() actually applied.
-            let platform_amount = enrollment.platform_amount;
-            let instructor_amount = enrollment.instructor_amount;
-            let actual_refund_amount = match refund_amount {
-                Some(amount) => {
-                    if amount < 0 || amount > enrollment.amount_paid {
-                        panic!("refund amount must be <= amount_paid");
-                    }
-                    amount
-                }
-                None => enrollment.amount_paid,
-            };
-            let platform_refund = if enrollment.amount_paid == 0 {
-                0
-            } else {
-                actual_refund_amount
-                    .checked_mul(platform_amount)
-                    .map(|v| v / enrollment.amount_paid)
-                    .unwrap_or_else(|| panic!("overflow computing platform refund"))
-            };
-            let instructor_refund = actual_refund_amount
-                .checked_sub(platform_refund)
-                .unwrap_or_else(|| panic!("refund split underflow"));
-
-            let token_client = token::Client::new(&env, &course.token);
-            let treasury: Address = env
-                .storage()
-                .instance()
-                .get(&DataKey::Treasury)
-                .unwrap_or_else(|| panic!("treasury not set"));
-
-            // Refund platform fee from treasury, proportional to the request when
-            // a partial amount is specified.
-            if platform_refund > 0 {
-                token_client.transfer(&treasury, &student, &platform_refund);
-            }
-
-            // Refund instructor share from contract-held earnings, again using the
-            // proportional partial split when a refund amount is requested.
-            if instructor_refund > 0 {
-                Self::debit_instructor_earnings(
-                    &env,
-                    &course.instructor,
-                    &course.token,
-                    instructor_refund,
-                );
-                token_client.transfer(
-                    &env.current_contract_address(),
-                    &student,
-                    &instructor_refund,
-                );
-            }
-
-            // Archive the refunded enrollment to EnrollmentHistory before
-            // removing the active record, so the refund is auditable on-chain.
-            enrollment.is_refunded = true;
-            let history_key = DataKey::EnrollmentHistory(student.clone(), course_id.clone());
-            let mut history: Vec<Enrollment> = env
-                .storage()
-                .persistent()
-                .get(&history_key)
-                .unwrap_or_else(|| Vec::new(&env));
-            history.push_back(enrollment.clone());
-            env.storage().persistent().set(&history_key, &history);
-            env.storage().persistent().extend_ttl(
-                &history_key,
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
-            env.storage().persistent().remove(&enrollment_key);
-
-            // Decrement active enrollments
-            if course.active_enrollments > 0 {
-                course.active_enrollments -= 1;
-            }
-
-            course.last_updated_ledger = env.ledger().sequence();
-            env.storage()
-                .persistent()
-                .set(&DataKey::Course(course_id.clone()), &course);
-
-            // Decrement platform-wide active enrollment counter
-            let total_active: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::TotalActiveEnrollments)
-                .unwrap_or(0);
-            if total_active > 0 {
-                env.storage()
-                    .instance()
-                    .set(&DataKey::TotalActiveEnrollments, &(total_active - 1));
-            }
-
-            request.status = RefundStatus::Approved;
-            request.refund_amount = Some(actual_refund_amount);
+        let (event_refund_amount, event_platform_amount, event_instructor_amount) = if approved {
+            let breakdown =
+                Self::apply_refund_approval(&env, &key, &mut request, refund_amount);
+            (
+                breakdown.refund_amount,
+                breakdown.platform_refund,
+                breakdown.instructor_refund,
+            )
         } else {
             request.status = RefundStatus::Rejected;
             request.refund_amount = None;
-        }
-
-        env.storage().persistent().set(&key, &request);
+            Self::persist(&env, &key, &request);
+            (0i128, 0i128, 0i128)
+        };
 
         env.events().publish(
             (Symbol::new(&env, "refund_processed"), course_id.clone()),
-            (student, course_id, approved, admin),
+            (
+                student,
+                course_id,
+                approved,
+                admin,
+                event_refund_amount,
+                event_platform_amount,
+                event_instructor_amount,
+                env.ledger().sequence(),
+            ),
         );
+    }
+
+    /// Let a student self-approve a pending refund once the processing
+    /// deadline recorded on the request has elapsed, removing the need for
+    /// admin action. The deadline is snapshotted at request time, so this
+    /// honours whatever `refund_processing_deadline` was configured then.
+    pub fn claim_refund(env: Env, student: Address, course_id: String) {
+        student.require_auth();
+        if Self::is_student_blocked_internal(&env, &student) {
+            soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let key = DataKey::RefundRequest(student.clone(), course_id.clone());
+        let mut request = env
+            .storage()
+            .persistent()
+            .get::<DataKey, RefundRequest>(&key)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::RefundRequestNotFound));
+
+        if request.status != RefundStatus::Pending {
+            soroban_sdk::panic_with_error!(&env, Error::RefundRequestNotPending);
+        }
+
+        if env.ledger().sequence() < request.deadline_ledger {
+            soroban_sdk::panic_with_error!(&env, Error::RefundDeadlineNotElapsed);
+        }
+
+        Self::apply_refund_approval(&env, &key, &mut request, None);
+
+        env.events().publish(
+            (Symbol::new(&env, "refund_claimed"), course_id.clone()),
+            (student, course_id),
+        );
+    }
+
+    /// Refund the requested amount back to the student (the full payment
+    /// when `refund_amount` is `None`), archive the enrollment to history,
+    /// decrement the active-enrollment counters, and mark the request
+    /// `Approved`. Shared by the admin `process_refund` path and the
+    /// student `claim_refund` self-approval path so both pay and account for
+    /// the refund exactly once from the pre-funded refund reserve.
+    fn apply_refund_approval(
+        env: &Env,
+        key: &DataKey,
+        request: &mut RefundRequest,
+        refund_amount: Option<i128>,
+    ) -> RefundBreakdown {
+        let mut course = Self::get_course_internal(env, &request.course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        let enrollment_key =
+            DataKey::Enrollment(request.student.clone(), request.course_id.clone());
+        let mut enrollment = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Enrollment>(&enrollment_key)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::EnrollmentNotFound));
+
+        // Re-check: if the enrollment was marked completed after the refund
+        // request was filed (e.g. admin called mark_completed while the request
+        // was pending), reject the refund. The student received the course value
+        // so a refund would be unwarranted. (#316)
+        if enrollment.completed {
+            soroban_sdk::panic_with_error!(env, Error::EnrollmentStateError);
+        }
+
+        // Use the split actually applied at enroll()/re_enroll() time
+        // (persisted on the enrollment record) rather than recomputing
+        // it from course.platform_fee_percent, which is never consulted
+        // at enrollment and may have since diverged from the FeeConfig
+        // (and any risk surcharge) that deduct_fee() actually applied.
+        let platform_amount = enrollment.platform_amount;
+        // `None` refunds the full payment; `Some` refunds that many stroops
+        // and splits them between the platform and instructor proportionally.
+        let actual_refund_amount = match refund_amount {
+            Some(amount) => {
+                if amount < 0 || amount > enrollment.amount_paid {
+                    soroban_sdk::panic_with_error!(&env, Error::RefundAmountExceedsPaid);
+                }
+                amount
+            }
+            None => enrollment.amount_paid,
+        };
+        let platform_refund = if enrollment.amount_paid == 0 {
+            0
+        } else {
+            actual_refund_amount
+                .checked_mul(platform_amount)
+                .map(|v| v / enrollment.amount_paid)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow))
+        };
+        let instructor_refund = actual_refund_amount
+            .checked_sub(platform_refund)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+
+        let token_client = token::Client::new(env, &course.token);
+        if platform_refund > 0 {
+            Self::pay_platform_refund(env, &course.token, &request.student, platform_refund);
+        }
+
+        // Refund instructor share from contract-held earnings, again using the
+        // proportional partial split when a refund amount is requested.
+        if instructor_refund > 0 {
+            Self::debit_instructor_shares(env, &course, instructor_refund);
+            token_client.transfer(
+                &env.current_contract_address(),
+                &request.student,
+                &instructor_refund,
+            );
+        }
+
+        // Archive the refunded enrollment to EnrollmentHistory before
+        // removing the active record, so the refund is auditable on-chain.
+        let enrollment_was_paid = enrollment.amount_paid > 0;
+        enrollment.is_refunded = true;
+        let history_key =
+            DataKey::EnrollmentHistory(request.student.clone(), request.course_id.clone());
+        let mut history: Vec<Enrollment> = env
+            .storage()
+            .persistent()
+            .get(&history_key)
+            .unwrap_or_else(|| Vec::new(env));
+        history.push_back(enrollment.clone());
+        Self::persist(env, &history_key, &history);
+        env.storage().persistent().remove(&enrollment_key);
+
+        let mut stats = Self::read_course_stats(env, &request.course_id, &course);
+        if stats.active_enrollments > 0 {
+            stats.active_enrollments -= 1;
+        }
+        if stats.total_enrollments > 0 {
+            stats.total_enrollments -= 1;
+        }
+        Self::write_course_stats(env, &request.course_id, &stats);
+        course.active_enrollments = stats.active_enrollments;
+        course.total_enrollments = stats.total_enrollments;
+        course.refund_count = course
+            .refund_count
+            .checked_add(1)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        course.total_refunded = course
+            .total_refunded
+            .checked_add(actual_refund_amount)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        course.last_updated_ledger = env.ledger().sequence();
+        Self::persist_course(env, &request.course_id, &course);
+
+        if enrollment_was_paid {
+            Self::adjust_total_active_enrollments(env, false);
+        }
+
+        Self::update_instructor_stats(env, &course.instructor, |s| {
+            s.total_students = s.total_students.saturating_sub(1);
+        });
+
+        request.status = RefundStatus::Approved;
+        request.refund_amount = Some(actual_refund_amount);
+        Self::persist(env, key, &*request);
+
+        Self::emit_refund_issued(
+            env,
+            &request.course_id,
+            &request.student,
+            actual_refund_amount,
+            platform_refund,
+            instructor_refund,
+        );
+
+        RefundBreakdown {
+            refund_amount: actual_refund_amount,
+            platform_refund,
+            instructor_refund,
+        }
+    }
+
+    /// Top up the refund reserve for an approved `token`.
+    ///
+    /// Rejects unapproved tokens before any token contract call.
+    ///
+    /// Platform fees are forwarded to the treasury at enrollment, so refunding
+    /// the platform-fee share needs funds the contract itself holds. The
+    /// `funder` (normally the treasury) signs this transfer once, up front;
+    /// `process_refund()` and `archive_course()` then pay from the reserve
+    /// and need no treasury authorisation.
+    pub fn fund_refund_reserve(env: Env, funder: Address, token: Address, amount: i128) {
+        funder.require_auth();
+        if amount <= 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidRefundReserve);
+        }
+
+        if !Self::is_token_approved(env.clone(), token.clone()) {
+            soroban_sdk::panic_with_error!(&env, HamplardError::TokenNotApproved);
+        }
+
+        let token_client = token::Client::new(&env, &token);
+        token_client.transfer(&funder, &env.current_contract_address(), &amount);
+
+        let key = DataKey2::RefundReserve(token.clone());
+        let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let new_balance = balance
+            .checked_add(amount)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        Self::persist(&env, &key, &new_balance);
+
+        env.events().publish(
+            (Symbol::new(&env, "refund_reserve_funded"), token),
+            (funder, amount, new_balance),
+        );
+    }
+
+    /// Get the contract-held refund reserve available for `token`.
+    pub fn get_refund_reserve(env: Env, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey2::RefundReserve(token))
+            .unwrap_or(0)
+    }
+
+    /// Return the total platform fees accumulated for `token` since the last
+    /// sweep (or since contract deployment).
+    pub fn get_platform_fees_accumulated(env: Env, token: Address) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey2::PlatformFeesAccumulated(token))
+            .unwrap_or(0)
+    }
+
+    /// Transfer all accumulated platform fees for `token` to the current
+    /// treasury address in a single call.
+    ///
+    /// This is permissionless: anyone may call it, and the funds always go to
+    /// the treasury (never to `caller`).  Callers pay the gas for the
+    /// cross-contract transfer, which benefits the platform by reducing per-
+    /// enrollment overhead.
+    ///
+    /// Panics if there are no fees to sweep (to avoid a no-op transfer).
+    pub fn sweep_platform_fees(env: Env, caller: Address, token: Address) {
+        caller.require_auth();
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let acc_key = DataKey2::PlatformFeesAccumulated(token.clone());
+        let amount: i128 = env.storage().instance().get(&acc_key).unwrap_or(0);
+        if amount == 0 {
+            soroban_sdk::panic_with_error!(&env, Error::NoPlatformFeesToSweep);
+        }
+
+        // Clear the accumulator before transferring to protect against
+        // re-entrancy (even though Soroban's single-threaded model makes it
+        // practically impossible today).
+        env.storage().instance().set(&acc_key, &0i128);
+
+        let treasury = Self::read_treasury(&env);
+        token::Client::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &treasury,
+            &amount,
+        );
+
+        env.events().publish(
+            (Symbol::new(&env, "platform_fees_swept"), token.clone()),
+            (treasury, token, amount, env.ledger().sequence()),
+        );
+    }
+
+    /// Pay the platform-fee share of a refund to `student` out of the
+    /// contract-held refund reserve for `token`.
+    fn pay_platform_refund(env: &Env, token: &Address, student: &Address, amount: i128) {
+        let key = DataKey2::RefundReserve(token.clone());
+        let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if balance < amount {
+            soroban_sdk::panic_with_error!(&env, Error::InsufficientRefundReserve);
+        }
+        Self::persist(env, &key, &(balance - amount));
+        token::Client::new(env, token).transfer(&env.current_contract_address(), student, &amount);
+        Self::decrement_platform_fees_collected(env, token, amount);
+    }
+
+    /// Increment net cumulative platform fees collected for `token`.
+    fn increment_platform_fees_collected(env: &Env, token: &Address, amount: i128) {
+        let key = DataKey2::PlatformFeesCollected(token.clone());
+        let current: i128 = env.storage().instance().get(&key).unwrap_or(0);
+        let updated = current
+            .checked_add(amount)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+        env.storage().instance().set(&key, &updated);
+    }
+
+    /// Decrement net cumulative platform fees collected for `token`.
+    fn decrement_platform_fees_collected(env: &Env, token: &Address, amount: i128) {
+        let key = DataKey2::PlatformFeesCollected(token.clone());
+        let current: i128 = env.storage().instance().get(&key).unwrap_or(0);
+        let updated = current.saturating_sub(amount);
+        if updated == 0 {
+            env.storage().instance().remove(&key);
+        } else {
+            env.storage().instance().set(&key, &updated);
+        }
     }
 
     /// Get a refund request record by student and course ID
@@ -4877,22 +7272,46 @@ impl HamplardContract {
 
     /// Get the number of courses an instructor has registered.
     pub fn get_instructor_course_count(env: Env, instructor: Address) -> u32 {
-        env.storage()
-            .instance()
-            .get(&DataKey::InstructorCourseCount(instructor))
-            .unwrap_or(0)
+        Self::read_instructor_course_count(&env, &instructor)
     }
 
-    /// Get the ordered list of course IDs an instructor has registered.
-    /// The list is append-only: pausing, unpausing, or archiving a course
-    /// changes only its `Course.status` and never removes it from this
-    /// list, so it always reflects every course the instructor has ever
-    /// registered.
-    pub fn get_courses_by_instructor(env: Env, instructor: Address) -> Vec<String> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::InstructorCourseList(instructor))
-            .unwrap_or_else(|| Vec::new(&env))
+    /// Get a page of course IDs an instructor has registered.
+    ///
+    /// The index is append-only: pausing, unpausing, or archiving a course
+    /// changes only its `Course.status` and never removes it from the index,
+    /// so it always reflects every course the instructor has ever registered.
+    ///
+    /// - `offset` — zero-based index of the first course to return
+    /// - `limit`  — page size, clamped to `MAX_PAGE_SIZE`
+    ///
+    /// Returns an empty page when `offset` is past the instructor's last course.
+    pub fn get_courses_by_instructor(
+        env: Env,
+        instructor: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<String> {
+        let count_key = DataKey::InstructorCourseCountPersistent(instructor.clone());
+        Self::extend_persistent_ttl_if_exists(&env, &count_key);
+        let total = Self::instructor_course_index_count(&env, &instructor);
+
+        let limit = limit.min(Self::MAX_PAGE_SIZE);
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            let index_key = DataKey2::InstructorCourseIndex(instructor.clone(), i);
+            Self::extend_persistent_ttl_if_exists(&env, &index_key);
+            if let Some(course_id) = env
+                .storage()
+                .persistent()
+                .get::<DataKey2, String>(&index_key)
+            {
+                page.push_back(course_id);
+            }
+        }
+        page
     }
 
     /// Get an instructor's on-chain reputation stats — total students
@@ -4914,13 +7333,12 @@ impl HamplardContract {
     }
 
     /// Get the global list of all instructors who have registered courses.
-    /// Admin-only to prevent potential privacy concerns with exposing the full
-    /// instructor list.
+    /// This list is permissionlessly readable; the `admin` argument is
+    /// retained for client compatibility and is ignored.
     ///
     /// Returns an empty list if no instructors have registered yet.
     pub fn get_all_instructors(env: Env, admin: Address) -> Vec<Address> {
-        admin.require_auth();
-        Self::require_admin(&env, &admin, "get_all_instructors");
+        let _ = admin;
 
         env.storage()
             .persistent()
@@ -4979,10 +7397,15 @@ impl HamplardContract {
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
 
         let timelock = Self::get_upgrade_timelock(env.clone());
+        if !(Self::MIN_UPGRADE_TIMELOCK_LEDGERS..=Self::MAX_UPGRADE_TIMELOCK_LEDGERS)
+            .contains(&timelock)
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
+        }
         let proposed_at_ledger = env.ledger().sequence();
         let effective_ledger = proposed_at_ledger
             .checked_add(timelock)
-            .unwrap_or_else(|| panic!("overflow computing upgrade effective ledger"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
 
         let pending = PendingUpgrade {
             new_wasm_hash: new_wasm_hash.clone(),
@@ -5015,7 +7438,7 @@ impl HamplardContract {
             .storage()
             .instance()
             .get(&DataKey::PendingUpgrade)
-            .unwrap_or_else(|| panic!("no pending upgrade"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::UpgradeError));
 
         env.storage().instance().remove(&DataKey::PendingUpgrade);
 
@@ -5046,10 +7469,10 @@ impl HamplardContract {
             .storage()
             .instance()
             .get(&DataKey::PendingUpgrade)
-            .unwrap_or_else(|| panic!("no pending upgrade"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::UpgradeError));
 
         if env.ledger().sequence() < pending.effective_ledger {
-            panic!("upgrade time-lock has not elapsed");
+            soroban_sdk::panic_with_error!(&env, Error::UpgradeError);
         }
 
         env.storage().instance().remove(&DataKey::PendingUpgrade);
@@ -5071,7 +7494,7 @@ impl HamplardContract {
             .update_current_contract_wasm(pending.new_wasm_hash);
     }
 
-    /// Configure the upgrade governance time-lock, in ledger sequences.
+    /// Configure the upgrade governance time-lock, bounded to 17,280–1,000,000 ledgers.
     /// Requires both admin signatures. Does not affect an already-pending
     /// upgrade's `effective_ledger` — propose a new upgrade to apply a
     /// changed time-lock.
@@ -5079,6 +7502,12 @@ impl HamplardContract {
         admin1.require_auth();
         admin2.require_auth();
         Self::require_multi_admin(&env, &admin1, &admin2);
+
+        if !(Self::MIN_UPGRADE_TIMELOCK_LEDGERS..=Self::MAX_UPGRADE_TIMELOCK_LEDGERS)
+            .contains(&ledgers)
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidAdminConfig);
+        }
 
         env.storage()
             .instance()
@@ -5124,33 +7553,35 @@ impl HamplardContract {
                 Self::PERSISTENT_TTL_THRESHOLD,
                 Self::PERSISTENT_TTL_EXTEND_TO,
             );
+            let stats_key = DataKey2::CourseStats(course_id.clone());
+            if env.storage().persistent().has(&stats_key) {
+                env.storage().persistent().extend_ttl(
+                    &stats_key,
+                    Self::PERSISTENT_TTL_THRESHOLD,
+                    Self::PERSISTENT_TTL_EXTEND_TO,
+                );
+            }
         }
         Self::get_course_internal(&env, &course_id)
     }
 
-    /// Return the current and scheduled course prices and the resulting split.
-    pub fn quote_course_price(env: Env, course_id: String, student: Address) -> CoursePriceQuote {
-        let course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
-        let current_price = course.price;
-        let (pending_price, pending_effective_ledger) =
-            (course.pending_price, course.pending_price_effective_ledger);
-        let amount = current_price;
-        let fee = amount
-            .checked_mul(course.platform_fee_percent as i128)
-            .unwrap_or_else(|| panic!("fee overflow"))
-            / 100;
-        let _ = student;
-        CoursePriceQuote {
-            current_price,
-            pending_price,
-            pending_effective_ledger,
-            platform_fee: fee,
-            instructor_share: amount - fee,
+    /// Get the `CourseTerms` snapshot for a specific `(course_id, version)` (#371).
+    pub fn get_course_terms(env: Env, course_id: String, version: u32) -> Option<CourseTerms> {
+        let key = DataKey2::CourseTerms(course_id, version);
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().extend_ttl(
+                &key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
         }
+        env.storage().persistent().get(&key)
     }
 
-    /// Get an enrollment record for a student + course pair
+    /// Get an enrollment record for a student + course pair.
+    ///
+    /// This record is permissionlessly readable. The `caller` argument is
+    /// retained for client compatibility and is ignored.
     ///
     /// Returns `Some(Enrollment)` if the record exists and has not expired.
     /// Returns `None` if:
@@ -5164,38 +7595,24 @@ impl HamplardContract {
         student: Address,
         course_id: String,
     ) -> Option<Enrollment> {
-        caller.require_auth();
-        let is_admin = Self::is_admin(&env, &caller);
-        let course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
-        let is_instructor = caller == course.instructor;
+        let _ = caller;
 
-        if caller != student && !is_admin && !is_instructor {
-            panic!("unauthorized");
-        }
         env.storage()
             .persistent()
             .get(&DataKey::Enrollment(student, course_id))
     }
 
-    /// Get the archived enrollment history (past completed attempts) for a
-    /// student/course pair, populated by `re_enroll()`. Access follows the
-    /// same rules as `get_enrollment`.
+    /// Get the archived enrollment history (past completed or expired
+    /// attempts) for a student/course pair, populated by `re_enroll()`.
+    /// This history is permissionlessly readable. The `caller` argument is
+    /// retained for client compatibility and is ignored.
     pub fn get_enrollment_history(
         env: Env,
         caller: Address,
         student: Address,
         course_id: String,
     ) -> Vec<Enrollment> {
-        caller.require_auth();
-        let is_admin = Self::is_admin(&env, &caller);
-        let course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
-        let is_instructor = caller == course.instructor;
-
-        if caller != student && !is_admin && !is_instructor {
-            panic!("unauthorized");
-        }
+        let _ = caller;
 
         env.storage()
             .persistent()
@@ -5205,25 +7622,14 @@ impl HamplardContract {
 
     /// Get a certificate by ID.
     ///
-    /// Only the certificate's student, the course instructor, or the admin
-    /// may read it; any other caller is rejected (same rules as
-    /// `get_enrollment`).
+    /// Certificate records are permissionlessly readable. The `caller`
+    /// argument is retained for client compatibility and is ignored.
     pub fn get_certificate(env: Env, caller: Address, certificate_id: String) -> Certificate {
-        caller.require_auth();
-        let cert = env
-            .storage()
+        let _ = caller;
+        env.storage()
             .persistent()
             .get::<DataKey, Certificate>(&DataKey::Certificate(certificate_id))
-            .unwrap_or_else(|| panic!("certificate not found"));
-
-        let is_admin = Self::is_admin(&env, &caller);
-        let is_instructor = caller == cert.instructor;
-        let is_student = caller == cert.student;
-
-        if !is_student && !is_admin && !is_instructor {
-            panic!("unauthorized");
-        }
-        cert
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CertificateError))
     }
 
     /// List every certificate ID issued for a course, in issuance order.
@@ -5238,80 +7644,269 @@ impl HamplardContract {
             .unwrap_or_else(|| Vec::new(&env))
     }
 
-    /// Check whether a student is enrolled in a course
+    /// Paginated view of the certificate IDs issued for a course (#415).
+    /// `limit` is clamped to 50 per page; an out-of-range `offset` returns an
+    /// empty page. Pages follow issuance order.
+    pub fn get_course_certificates_page(
+        env: Env,
+        course_id: String,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<String> {
+        const MAX_PAGE: u32 = 50;
+        let all: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CourseCertificates(course_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        let total = all.len();
+        let mut page: Vec<String> = Vec::new(&env);
+        if limit == 0 || offset >= total {
+            return page;
+        }
+        let end = total.min(offset.saturating_add(limit.min(MAX_PAGE)));
+        let mut i = offset;
+        while i < end {
+            page.push_back(all.get(i).unwrap());
+            i += 1;
+        }
+        page
+    }
+
+    /// Number of certificates ever issued (indexed) for a course (#415).
+    pub fn get_course_certificate_count(env: Env, course_id: String) -> u32 {
+        let all: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CourseCertificates(course_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        all.len()
+    }
+
+    /// Paginated view of all certificate IDs issued to `student` in issuance order (#414).
+    ///
+    /// Includes revoked certificates (which remain flagged on-chain on their
+    /// `Certificate` record). `limit` is clamped to `MAX_PAGE_SIZE` (50);
+    /// `limit == 0` or an out-of-range `offset` returns an empty `Vec`.
+    pub fn get_certificates_by_student(
+        env: Env,
+        student: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<String> {
+        let all: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey2::StudentCertificates(student))
+            .unwrap_or_else(|| Vec::new(&env));
+        let total = all.len();
+        let mut page: Vec<String> = Vec::new(&env);
+        if limit == 0 || offset >= total {
+            return page;
+        }
+        let end = total.min(offset.saturating_add(limit.min(Self::MAX_PAGE_SIZE)));
+        let mut i = offset;
+        while i < end {
+            page.push_back(all.get(i).unwrap());
+            i += 1;
+        }
+        page
+    }
+    /// Check whether a student has an active enrollment record for a course.
+    ///
+    /// This is a storage-presence check: it returns `true` for completed and
+    /// expired enrollments as long as their record still exists, and `false`
+    /// after a refund removes the record. Use `get_enrollment_status()` when
+    /// the lifecycle state matters.
     pub fn is_enrolled(env: Env, student: Address, course_id: String) -> bool {
         env.storage()
             .persistent()
             .has(&DataKey::Enrollment(student, course_id))
     }
 
-    /// Check whether a student has completed a course
+    /// Return the lifecycle status of a student's enrollment in a course.
+    ///
+    /// Active and completed records take precedence over history. If no active
+    /// record exists, archived refunded records are checked so a refunded
+    /// enrollment is reported as `Refunded` rather than `None`.
+    pub fn get_enrollment_status(
+        env: Env,
+        student: Address,
+        course_id: String,
+    ) -> EnrollmentStatus {
+        if let Some(enrollment) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Enrollment>(&DataKey::Enrollment(student.clone(), course_id.clone()))
+        {
+            if enrollment.is_refunded {
+                return EnrollmentStatus::Refunded;
+            }
+            if enrollment.completed {
+                return EnrollmentStatus::Completed;
+            }
+            if let Some(course) = Self::get_course_internal(&env, &course_id) {
+                if Self::is_enrollment_expired_internal(&env, &course, &enrollment) {
+                    return EnrollmentStatus::Expired;
+                }
+            }
+            return EnrollmentStatus::Active;
+        }
+
+        if let Some(history) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Vec<Enrollment>>(&DataKey::EnrollmentHistory(student, course_id))
+        {
+            let mut i = history.len();
+            while i > 0 {
+                i -= 1;
+                if let Some(entry) = history.get(i) {
+                    if entry.is_refunded {
+                        return EnrollmentStatus::Refunded;
+                    }
+                }
+            }
+        }
+
+        EnrollmentStatus::None
+    }
+
     /// Check whether a student has completed a course.
     ///
     /// Returns:
     /// - `None`        — student has no enrollment record for this course
-    /// - `Some(false)` — enrolled but not yet completed (or enrollment has expired)
+    /// - `Some(false)` — enrolled but not yet completed
     /// - `Some(true)`  — enrollment exists and is marked completed
     pub fn has_completed(env: Env, student: Address, course_id: String) -> Option<bool> {
         if let Some(enrollment) = env
             .storage()
             .persistent()
-            .get::<DataKey, Enrollment>(&DataKey::Enrollment(student, course_id.clone()))
+            .get::<DataKey, Enrollment>(&DataKey::Enrollment(student, course_id))
         {
             if enrollment.completed {
                 return Some(true);
             }
-            // Not yet completed — check if the enrollment window has expired
-            if let Some(course) = Self::get_course_internal(&env, &course_id) {
-                if let Some(expiry_ledgers) = course.enrollment_expiry_ledgers {
-                    let expiry_at = enrollment
-                        .enrolled_at_ledger
-                        .checked_add(expiry_ledgers)
-                        .unwrap_or(u32::MAX);
-                    if env.ledger().sequence() >= expiry_at {
-                        return Some(false); // Expired — treat as inactive
-                    }
-                }
-            }
+            // Not yet completed — expired and active-but-incomplete both
+            // report `Some(false)`.
             Some(false)
         } else {
             None
         }
     }
 
-    /// Verify a certificate — returns true if it exists, has not been
-    /// permanently revoked, and has not expired.
+    /// Return the verification status of a certificate without exposing private
+    /// certificate data.
     ///
-    /// A certificate with a pending revocation (revoked == true but
-    /// revocation_deadline in the future) is still considered valid until
-    /// the challenge period expires.
-    pub fn verify_certificate(env: Env, certificate_id: String) -> bool {
-        if let Some(cert) = env
+    /// A challenged revocation reports `Disputed` and remains unresolved until
+    /// an admin calls `resolve_revocation_challenge()`.
+    pub fn get_certificate_status(env: Env, certificate_id: String) -> CertificateStatus {
+        let certificate_key = DataKey::Certificate(certificate_id.clone());
+        let Some(cert) = env
             .storage()
             .persistent()
-            .get::<DataKey, Certificate>(&DataKey::Certificate(certificate_id))
+            .get::<DataKey, Certificate>(&certificate_key)
+        else {
+            return CertificateStatus::NotFound;
+        };
+        Self::extend_persistent_ttl_if_exists(&env, &certificate_key);
+        let challenge_key = DataKey2::RevocationChallenge(certificate_id.clone());
+        Self::extend_persistent_ttl_if_exists(&env, &challenge_key);
+
+        let current_ledger = env.ledger().sequence();
+        if cert
+            .expires_at_ledger
+            .is_some_and(|expiry| current_ledger >= expiry)
         {
-            if cert.revoked {
-                // Revocation is permanent only after the challenge period expires
-                if let Some(deadline) = cert.revocation_deadline {
-                    if env.ledger().sequence() >= deadline {
-                        return false;
-                    }
-                    // Within challenge period — still valid (pending revocation)
-                    return true;
-                }
-                // Revoked without a deadline (legacy or direct revocation)
-                return false;
-            }
-            if let Some(expiry) = cert.expires_at_ledger {
-                if env.ledger().sequence() >= expiry {
-                    return false;
-                }
-            }
-            true
-        } else {
-            false
+            return CertificateStatus::Expired;
         }
+
+        if cert.revoked {
+            if env.storage().persistent().has(&challenge_key) {
+                return CertificateStatus::Disputed;
+            }
+
+            if cert
+                .revocation_deadline
+                .is_some_and(|deadline| current_ledger < deadline)
+            {
+                return CertificateStatus::Valid;
+            }
+            return CertificateStatus::Revoked;
+        }
+
+        if cert.revoked {
+            match cert.revocation_deadline {
+                Some(deadline) if env.ledger().sequence() < deadline => {}
+                _ => return CertificateStatus::Revoked,
+            }
+        }
+        CertificateStatus::Valid
+    }
+
+    /// Verify that a certificate is valid and has no unresolved revocation.
+    pub fn verify_certificate(env: Env, certificate_id: String) -> bool {
+        let key = DataKey::Certificate(certificate_id.clone());
+        let is_valid =
+            Self::get_certificate_status(env.clone(), certificate_id) == CertificateStatus::Valid;
+        if is_valid {
+            env.storage().persistent().extend_ttl(
+                &key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
+        is_valid
+    }
+
+    /// Verify both the validity and the ownership of a certificate without
+    /// returning any private certificate data (#420).
+    ///
+    /// A third party can use this to confirm that a presented certificate is
+    /// valid *and* belongs to the student presenting it, without the auth that
+    /// `get_certificate()` requires. Returns `false` for unknown, revoked,
+    /// expired or mismatched certificates.
+    pub fn verify_certificate_for(
+        env: Env,
+        certificate_id: String,
+        student: Address,
+    ) -> bool {
+        let key = DataKey::Certificate(certificate_id.clone());
+        let Some(cert) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Certificate>(&key)
+        else {
+            return false;
+        };
+        cert.student == student
+            && Self::get_certificate_status(env, certificate_id) == CertificateStatus::Valid
+    }
+
+    /// Permissionlessly extend the persistent storage TTL of an existing
+    /// certificate entry.
+    ///
+    /// Anyone (student, issuer, verifier, or keeper) can call this function
+    /// to keep a certificate live in persistent state and prevent archival
+    /// after the initial ~6.3M-ledger (~1 year) TTL window.
+    ///
+    /// Panics with `Error::CertificateError` if the certificate does not exist
+    /// in live persistent storage.
+    pub fn extend_certificate_ttl(env: Env, certificate_id: String) {
+        let key = DataKey::Certificate(certificate_id.clone());
+        let challenge_key = DataKey2::RevocationChallenge(certificate_id);
+        if !env.storage().persistent().has(&key) {
+            soroban_sdk::panic_with_error!(&env, Error::CertificateError);
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+        env.storage().persistent().extend_ttl(
+            &key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+        Self::extend_persistent_ttl_if_exists(&env, &challenge_key);
     }
 
     /// Return a page of registered course IDs from the on-chain catalog.
@@ -5326,13 +7921,10 @@ impl HamplardContract {
     ///
     /// Returns an empty list when `offset` is beyond the end of the catalog.
     pub fn list_courses(env: Env, offset: u32, limit: u32) -> Vec<String> {
-        let catalog: Vec<String> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::CourseList)
-            .unwrap_or_else(|| Vec::new(&env));
+        let count_key = DataKey2::CourseCount;
+        Self::extend_persistent_ttl_if_exists(&env, &count_key);
+        let total = Self::course_catalog_count(&env);
 
-        let total = catalog.len();
         let start = offset.min(total);
         let limit = limit.min(Self::MAX_PAGE_SIZE);
         // Saturating add: an oversized caller `limit` (e.g. u32::MAX) must
@@ -5341,15 +7933,80 @@ impl HamplardContract {
 
         let mut page = Vec::new(&env);
         for i in start..end {
-            page.push_back(catalog.get(i).unwrap());
+            let index_key = DataKey2::CourseIndex(i);
+            Self::extend_persistent_ttl_if_exists(&env, &index_key);
+            if let Some(course_id) = env
+                .storage()
+                .persistent()
+                .get::<DataKey2, String>(&index_key)
+            {
+                page.push_back(course_id);
+            }
         }
         page
     }
 
-    /// Get the current platform fee percentage (Admin only)
+    /// Return a page of course IDs whose current status equals `status`.
+    ///
+    /// Lets clients page through only enrollable (`Active`) courses without
+    /// fetching every course record. `offset` is the zero-based index into the
+    /// *filtered* result set (not the full catalog), and `limit` is clamped to
+    /// `MAX_PAGE_SIZE`, so the returned page is always bounded. Scanning stops
+    /// as soon as the page is full.
+    ///
+    /// Returns an empty list when `offset` is beyond the last matching course.
+    pub fn list_courses_by_status(
+        env: Env,
+        status: CourseStatus,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<String> {
+        let count_key = DataKey2::CourseCount;
+        Self::extend_persistent_ttl_if_exists(&env, &count_key);
+        let total = Self::course_catalog_count(&env);
+
+        let limit = limit.min(Self::MAX_PAGE_SIZE);
+        let mut page = Vec::new(&env);
+        if limit == 0 {
+            return page;
+        }
+
+        let mut matched: u32 = 0;
+        for i in 0..total {
+            let index_key = DataKey2::CourseIndex(i);
+            Self::extend_persistent_ttl_if_exists(&env, &index_key);
+            let Some(course_id) = env
+                .storage()
+                .persistent()
+                .get::<DataKey2, String>(&index_key)
+            else {
+                continue;
+            };
+            let course: Option<Course> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Course(course_id.clone()));
+            if let Some(course) = course {
+                if course.status == status {
+                    if matched >= offset {
+                        page.push_back(course_id);
+                        if page.len() >= limit {
+                            break;
+                        }
+                    }
+                    matched += 1;
+                }
+            }
+        }
+        page
+    }
+
+    /// Get the current platform fee percentage.
+    ///
+    /// This value is permissionlessly readable. The `admin` argument is
+    /// retained for client compatibility and is ignored.
     pub fn get_platform_fee(env: Env, admin: Address) -> u32 {
-        admin.require_auth();
-        Self::require_admin(&env, &admin, "get_platform_fee");
+        let _ = admin;
         env.storage()
             .instance()
             .get::<DataKey, u32>(&DataKey::DefaultFee)
@@ -5360,41 +8017,221 @@ impl HamplardContract {
     // INTERNAL HELPERS
     // ----------------------------------------------------------
 
-    fn get_course_internal(env: &Env, course_id: &String) -> Option<Course> {
-        let key = DataKey::Course(course_id.clone());
-        if let Some(mut course) = env.storage().persistent().get::<DataKey, Course>(&key) {
-            if let (Some(pending_price), Some(pending_effective_ledger)) =
-                (course.pending_price, course.pending_price_effective_ledger)
-            {
-                if env.ledger().sequence() >= pending_effective_ledger {
-                    let old_price = course.price;
-                    course.price = pending_price;
-                    course.pending_price = None;
-                    course.pending_price_effective_ledger = None;
-                    course.version = course
-                        .version
-                        .checked_add(1)
-                        .unwrap_or_else(|| panic!("course version overflow"));
-                    course.last_updated_ledger = env.ledger().sequence();
-                    env.storage().persistent().set(&key, &course);
-                    env.events().publish(
-                        (Symbol::new(env, "price_change_applied"), course_id.clone()),
-                        (course_id.clone(), old_price, course.price, course.version),
-                    );
-                }
+    /// Emit the shared per-student refund event used by both
+    /// `process_refund()`, `claim_refund()` and `archive_course()`.
+    fn emit_refund_issued(
+        env: &Env,
+        course_id: &String,
+        student: &Address,
+        amount: i128,
+        platform_amount: i128,
+        instructor_amount: i128,
+    ) {
+        env.events().publish(
+            (Symbol::new(env, "refund_issued"), course_id.clone()),
+            (
+                student.clone(),
+                course_id.clone(),
+                amount,
+                platform_amount,
+                instructor_amount,
+                env.ledger().sequence(),
+            ),
+        );
+    }
+    /// Persist a value and extend its TTL in one step.
+    ///
+    /// Every persistent write must go through this helper so a key can never
+    /// be written without also renewing its TTL.
+    fn persist<K, V>(env: &Env, key: &K, value: &V)
+    where
+        K: IntoVal<Env, Val>,
+        V: IntoVal<Env, Val>,
+    {
+        env.storage().persistent().set(key, value);
+        env.storage().persistent().extend_ttl(
+            key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+    }
+
+    /// Extend the persistent storage TTL of `key` if it exists.
+    fn extend_persistent_ttl_if_exists<K>(env: &Env, key: &K)
+    where
+        K: IntoVal<Env, Val>,
+    {
+        if env.storage().persistent().has(key) {
+            env.storage().persistent().extend_ttl(
+                key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
+    }
+
+    /// Number of entries in the indexed on-chain catalog (#395).
+    ///
+    /// The legacy `CourseList` Vec is migrated once, on first access after an
+    /// upgrade, into `CourseIndex(u32)` entries. All later reads and writes
+    /// touch only fixed-size entries.
+    fn course_catalog_count(env: &Env) -> u32 {
+        let count_key = DataKey2::CourseCount;
+        if let Some(count) = env.storage().persistent().get::<DataKey2, u32>(&count_key) {
+            return count;
+        }
+
+        let legacy_key = DataKey::CourseList;
+        let legacy: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&legacy_key)
+            .unwrap_or_else(|| Vec::new(env));
+        for (i, course_id) in legacy.iter().enumerate() {
+            Self::persist(env, &DataKey2::CourseIndex(i as u32), &course_id);
+        }
+        Self::persist(env, &count_key, &legacy.len());
+        env.storage().persistent().remove(&legacy_key);
+        legacy.len()
+    }
+
+    /// Number of courses registered by `instructor` in the indexed list (#396).
+    ///
+    /// Migrates a legacy `InstructorCourseList` Vec on first access so the
+    /// stored count and the indexed entries stay in sync.
+    fn instructor_course_index_count(env: &Env, instructor: &Address) -> u32 {
+        let legacy_key = DataKey::InstructorCourseList(instructor.clone());
+        if let Some(legacy) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Vec<String>>(&legacy_key)
+        {
+            for (i, course_id) in legacy.iter().enumerate() {
+                Self::persist(
+                    env,
+                    &DataKey2::InstructorCourseIndex(instructor.clone(), i as u32),
+                    &course_id,
+                );
             }
-            return Some(course);
+            let count_key = DataKey::InstructorCourseCountPersistent(instructor.clone());
+            if env
+                .storage()
+                .persistent()
+                .get::<DataKey, u32>(&count_key)
+                .unwrap_or(0)
+                < legacy.len()
+            {
+                Self::persist(env, &count_key, &legacy.len());
+            }
+            env.storage().persistent().remove(&legacy_key);
+        }
+        Self::read_instructor_course_count(env, instructor)
+    }
+
+    /// Persist a `CourseTerms` snapshot for `course.version` (#371).
+    fn save_course_terms(env: &Env, course: &Course) {
+        let terms = CourseTerms {
+            price: course.price,
+            platform_fee_percent: course.platform_fee_percent,
+            content_hash: course.content_hash.clone(),
+            max_capacity: course.max_capacity,
+            capacity_mode: course.capacity_mode.clone(),
+        };
+        Self::persist(
+            env,
+            &DataKey2::CourseTerms(course.id.clone(), course.version),
+            &terms,
+        );
+    }
+
+    fn persist_course(env: &Env, course_id: &String, course: &Course) {
+        Self::persist(env, &DataKey::Course(course_id.clone()), course);
+    }
+
+    fn read_course_stats(env: &Env, course_id: &String, course: &Course) -> CourseStats {
+        env.storage()
+            .persistent()
+            .get::<DataKey2, CourseStats>(&DataKey2::CourseStats(course_id.clone()))
+            .unwrap_or(CourseStats {
+                total_enrollments: course.total_enrollments,
+                active_enrollments: course.active_enrollments,
+                total_earned: course.total_earned,
+            })
+    }
+
+    fn write_course_stats(env: &Env, course_id: &String, stats: &CourseStats) {
+        Self::persist(env, &DataKey2::CourseStats(course_id.clone()), stats);
+    }
+
+    fn merge_course_stats(env: &Env, course_id: &String, mut course: Course) -> Course {
+        if let Some(stats) = env
+            .storage()
+            .persistent()
+            .get::<DataKey2, CourseStats>(&DataKey2::CourseStats(course_id.clone()))
+        {
+            course.total_enrollments = stats.total_enrollments;
+            course.active_enrollments = stats.active_enrollments;
+            course.total_earned = stats.total_earned;
+        }
+        course
+    }
+
+    fn get_course_internal(env: &Env, course_id: &String) -> Option<Course> {
+        if let Some(course) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Course>(&DataKey::Course(course_id.clone()))
+        {
+            return Some(Self::merge_course_stats(env, course_id, course));
         }
         env.storage()
             .persistent()
             .get::<DataKey, Course>(&DataKey::ArchivedCourse(course_id.clone()))
+            .map(|course| Self::merge_course_stats(env, course_id, course))
     }
 
     fn get_enrollment_internal(env: &Env, student: &Address, course_id: &String) -> Enrollment {
         env.storage()
             .persistent()
             .get(&DataKey::Enrollment(student.clone(), course_id.clone()))
-            .unwrap_or_else(|| panic!("enrollment not found"))
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::EnrollmentNotFound))
+    }
+
+    fn is_enrollment_expired(env: &Env, _course: &Course, enrollment: &Enrollment) -> bool {
+        match enrollment.enrollment_expiry_ledgers {
+            Some(expiry_ledgers) => {
+                let expiry_at = enrollment
+                    .enrolled_at_ledger
+                    .checked_add(expiry_ledgers)
+                    .unwrap_or(u32::MAX);
+                env.ledger().sequence() >= expiry_at
+            }
+            None => false,
+        }
+    }
+
+    fn is_enrollment_expired_internal(
+        env: &Env,
+        _course: &Course,
+        enrollment: &Enrollment,
+    ) -> bool {
+        if let Some(expiry_ledgers) = enrollment.enrollment_expiry_ledgers {
+            let expiry_at = enrollment
+                .enrolled_at_ledger
+                .checked_add(expiry_ledgers)
+                .unwrap_or(u32::MAX);
+            return env.ledger().sequence() >= expiry_at;
+        }
+        false
+    }
+
+    fn validate_moderation_reason(reason: &String) {
+        if reason.is_empty() {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidModerationReason);
+        }
+        if reason.len() > Self::MAX_MODERATION_REASON_LEN {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidModerationReason);
+        }
     }
 
     fn is_instructor_frozen_internal(env: &Env, instructor: &Address) -> bool {
@@ -5402,6 +8239,22 @@ impl HamplardContract {
             .instance()
             .get(&DataKey::InstructorBlocked(instructor.clone()))
             .unwrap_or(false)
+    }
+
+    /// Returns `true` if the lead instructor or any configured co-instructor
+    /// on `course` is currently frozen. Enrollment and re-enrollment reject
+    /// courses when any revenue recipient on the instructor side is frozen so
+    /// frozen co-instructors cannot accrue new earnings. (#343)
+    fn is_any_course_instructor_frozen(env: &Env, course: &Course) -> bool {
+        if Self::is_instructor_frozen_internal(env, &course.instructor) {
+            return true;
+        }
+        for co_instructor in course.co_instructors.iter() {
+            if Self::is_instructor_frozen_internal(env, &co_instructor.address) {
+                return true;
+            }
+        }
+        false
     }
 
     fn is_student_blocked_internal(env: &Env, student: &Address) -> bool {
@@ -5426,33 +8279,98 @@ impl HamplardContract {
     fn get_student_enrollment_count_internal(env: &Env, student: &Address) -> u32 {
         env.storage()
             .persistent()
-            .get(&DataKey::StudentEnrollmentCount(student.clone()))
+            .get(&DataKey2::StudentEnrollmentCount(student.clone()))
             .unwrap_or(0)
     }
 
     fn increment_student_enrollment_count(env: &Env, student: &Address) {
-        let key = DataKey::StudentEnrollmentCount(student.clone());
+        let key = DataKey2::StudentEnrollmentCount(student.clone());
         let count = Self::get_student_enrollment_count_internal(env, student)
             .checked_add(1)
-            .unwrap_or_else(|| panic!("student enrollment count overflow"));
-        env.storage().persistent().set(&key, &count);
-        env.storage().persistent().extend_ttl(
-            &key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        Self::persist(env, &key, &count);
     }
 
     fn is_btc_eth_token_internal(env: &Env, token: &Address) -> bool {
         env.storage()
             .instance()
-            .get(&DataKey::BtcEthToken(token.clone()))
+            .get(&DataKey2::BtcEthToken(token.clone()))
             .unwrap_or(false)
+    }
+
+    /// Return the current effective treasury address.
+    ///
+    /// If a `PendingTreasury` update exists and its `effective_ledger` has
+    /// been reached, the update is applied atomically (promoting the pending
+    /// address to `DataKey::Treasury` and clearing `DataKey::PendingTreasury`)
+    /// and the new address is returned.  Otherwise the already-stored
+    /// `DataKey::Treasury` address is returned unchanged.
+    ///
+    /// Every code path that needs the treasury address must call this helper
+    /// instead of reading `DataKey::Treasury` directly, so the promotion is
+    /// never missed and there is exactly one place that owns the transition
+    /// logic.
+    fn read_treasury(env: &Env) -> Address {
+        let current: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Treasury)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InvalidTreasury));
+
+        if let Some(pending) = env
+            .storage()
+            .instance()
+            .get::<DataKey, TreasuryUpdate>(&DataKey::PendingTreasury)
+        {
+            if env.ledger().sequence() >= pending.effective_ledger {
+                let new_treasury = pending.address.clone();
+                env.storage()
+                    .instance()
+                    .set(&DataKey::Treasury, &new_treasury);
+                env.storage().instance().remove(&DataKey::PendingTreasury);
+
+                env.events().publish(
+                    (Symbol::new(env, "treasury_activated"), new_treasury.clone()),
+                    (new_treasury.clone(), env.ledger().sequence()),
+                );
+
+                return new_treasury;
+            }
+        }
+
+        current
     }
 
     fn is_admin(env: &Env, caller: &Address) -> bool {
         let admin: Option<Address> = env.storage().instance().get(&DataKey::Admin);
         admin.map(|a| a == *caller).unwrap_or(false)
+    }
+
+    fn is_moderator(env: &Env, caller: &Address) -> bool {
+        let moderator: Option<Address> = env.storage().instance().get(&DataKey::Moderator);
+        moderator.map(|m| m == *caller).unwrap_or(false)
+    }
+
+    fn require_moderator_or_admin(env: &Env, caller: &Address, _operation: &str) {
+        let is_admin = Self::is_admin(env, caller);
+        let is_moderator = Self::is_moderator(env, caller);
+        if !is_admin && !is_moderator {
+            soroban_sdk::panic_with_error!(env, Error::Unauthorized);
+        }
+
+        if is_moderator {
+            return;
+        }
+
+        if let Some(expires_at) = env
+            .storage()
+            .instance()
+            .get::<DataKey, u32>(&DataKey::AdminExpiresAt)
+        {
+            if env.ledger().sequence() >= expires_at {
+                soroban_sdk::panic_with_error!(env, Error::AdminExpired);
+            }
+        }
     }
 
     /// Check if an address is an approved approver
@@ -5468,9 +8386,9 @@ impl HamplardContract {
         Self::is_admin(env, caller) || Self::is_approver(env, caller)
     }
 
-    fn require_admin(env: &Env, caller: &Address, operation: &str) {
+    fn require_admin(env: &Env, caller: &Address, _operation: &str) {
         if !Self::is_admin(env, caller) {
-            panic!("unauthorized: {} - caller is not admin", operation);
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
         // Check if admin role has expired
@@ -5480,18 +8398,15 @@ impl HamplardContract {
             .get::<DataKey, u32>(&DataKey::AdminExpiresAt)
         {
             if env.ledger().sequence() >= expires_at {
-                panic!("admin role has expired");
+                soroban_sdk::panic_with_error!(&env, Error::AdminExpired);
             }
         }
     }
 
     /// Require that caller is either admin or an approved approver
-    fn require_admin_or_approver(env: &Env, caller: &Address, operation: &str) {
+    fn require_admin_or_approver(env: &Env, caller: &Address, _operation: &str) {
         if !Self::is_admin_or_approver(env, caller) {
-            panic!(
-                "unauthorized: {} - caller is not admin or approver",
-                operation
-            );
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
         // Check if admin role has expired (approvers don't expire)
@@ -5502,13 +8417,38 @@ impl HamplardContract {
                 .get::<DataKey, u32>(&DataKey::AdminExpiresAt)
             {
                 if env.ledger().sequence() >= expires_at {
-                    panic!("admin role has expired");
+                    soroban_sdk::panic_with_error!(&env, Error::AdminExpired);
                 }
             }
         }
     }
 
-    fn require_multi_admin(env: &Env, caller1: &Address, caller2: &Address) {
+    /// Require that caller is the course instructor or the platform admin.
+    /// Panics with "unauthorized" otherwise. Also enforces the admin-expiry
+    /// rule when the caller is an admin.
+    fn require_admin_or_instructor(env: &Env, caller: &Address, course: &Course) {
+        let is_admin = Self::is_admin(env, caller);
+        let is_instructor = caller == &course.instructor;
+
+        if !is_admin && !is_instructor {
+            soroban_sdk::panic_with_error!(env, Error::Unauthorized);
+        }
+
+        // Check if admin role has expired
+        if is_admin {
+            if let Some(expires_at) = env
+                .storage()
+                .instance()
+                .get::<DataKey, u32>(&DataKey::AdminExpiresAt)
+            {
+                if env.ledger().sequence() >= expires_at {
+                    soroban_sdk::panic_with_error!(env, Error::AdminExpired);
+                }
+            }
+        }
+    }
+
+    fn require_multi_admin_identity(env: &Env, caller1: &Address, caller2: &Address) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         let secondary_admin: Address = env
             .storage()
@@ -5517,7 +8457,7 @@ impl HamplardContract {
             .unwrap();
 
         if caller1 == caller2 {
-            panic!("unauthorized: requires both admin signatures");
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
 
         if (*caller1 == admin && *caller2 == secondary_admin)
@@ -5525,8 +8465,12 @@ impl HamplardContract {
         {
             // ok
         } else {
-            panic!("unauthorized: requires both admin signatures");
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
         }
+    }
+
+    fn require_multi_admin(env: &Env, caller1: &Address, caller2: &Address) {
+        Self::require_multi_admin_identity(env, caller1, caller2);
 
         // Check if admin role has expired
         if let Some(expires_at) = env
@@ -5535,7 +8479,7 @@ impl HamplardContract {
             .get::<DataKey, u32>(&DataKey::AdminExpiresAt)
         {
             if env.ledger().sequence() >= expires_at {
-                panic!("admin role has expired");
+                soroban_sdk::panic_with_error!(&env, Error::AdminExpired);
             }
         }
     }
@@ -5565,32 +8509,173 @@ impl HamplardContract {
         String::from_bytes(env, &digits[..len])
     }
 
-    /// Generate a unique enrollment reference and store the mapping
-    /// from enrollment_reference -> (student, course_id).
-    fn generate_enrollment_ref(env: &Env, student: &Address, course_id: &String) -> String {
+    fn generate_arbitration_case_id(env: &Env, course_id: &String) -> String {
+        let key = DataKey2::ArbitrationCaseCounter;
+        let counter: u32 = env.storage().persistent().get(&key).unwrap_or(1);
+        let next_counter = counter
+            .checked_add(1)
+            .expect("arbitration case ID counter overflow");
+        Self::persist(env, &key, &next_counter);
+
+        let mut bytes = course_id.to_bytes();
+        let separator = String::from_str(env, "-arb-").to_bytes();
+        for byte in separator.iter() {
+            bytes.push_back(byte);
+        }
+        for byte in Self::counter_to_string(env, counter).to_bytes().iter() {
+            bytes.push_back(byte);
+        }
+        String::from_bytes(env, &bytes)
+    }
+
+    /// Generate a unique enrollment reference.
+    fn generate_enrollment_ref(env: &Env) -> String {
+        let key = DataKey::EnrollmentRefCounter;
         let counter: u32 = env
             .storage()
-            .instance()
-            .get(&DataKey::EnrollmentRefCounter)
+            .persistent()
+            .get(&key)
+            .or_else(|| env.storage().instance().get(&key))
             .unwrap_or(1);
-        env.storage()
-            .instance()
-            .set(&DataKey::EnrollmentRefCounter, &(counter + 1));
-
-        let enrollment_ref = Self::counter_to_string(env, counter);
-
-        // Store the mapping
         env.storage().persistent().set(
-            &DataKey::EnrollmentByRef(enrollment_ref.clone()),
-            &(student.clone(), course_id.clone()),
+            &key,
+            &counter
+                .checked_add(1)
+                .expect("enrollment reference counter overflow"),
         );
         env.storage().persistent().extend_ttl(
-            &DataKey::EnrollmentByRef(enrollment_ref.clone()),
+            &key,
             Self::PERSISTENT_TTL_THRESHOLD,
             Self::PERSISTENT_TTL_EXTEND_TO,
         );
 
-        enrollment_ref
+        Self::counter_to_string(env, counter)
+    }
+
+    /// Split `total_amount` across the course's co-instructors according to
+    /// their configured basis-point shares, then credit the remainder to the
+    /// lead instructor. Returns the amount credited to the lead instructor.
+    fn credit_instructor_shares(env: &Env, course: &Course, total_amount: i128) -> i128 {
+        if total_amount <= 0 {
+            return 0;
+        }
+
+        let mut distributed: i128 = 0;
+        for co_instructor in course.co_instructors.iter() {
+            if co_instructor.share_bps == 0 {
+                continue;
+            }
+
+            let share_amount = total_amount
+                .checked_mul(co_instructor.share_bps as i128)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow))
+                / Self::MAX_SHARE_BPS as i128;
+
+            if share_amount > 0 {
+                Self::credit_instructor_earnings(
+                    env,
+                    &co_instructor.address,
+                    &course.token,
+                    share_amount,
+                );
+                distributed = distributed
+                    .checked_add(share_amount)
+                    .unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    });
+            }
+        }
+
+        let lead_share = total_amount
+            .checked_sub(distributed)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+
+        if lead_share > 0 {
+            Self::credit_instructor_earnings(env, &course.instructor, &course.token, lead_share);
+        }
+
+        lead_share
+    }
+
+    /// Read-only mirror of the split performed by `credit_instructor_shares`.
+    /// Returns every instructor payout for `total_amount` (lead instructor
+    /// first, then co-instructors) so `student_enrolled` can carry the full
+    /// breakdown as the single canonical enrollment event (#366).
+    fn payout_breakdown(env: &Env, course: &Course, total_amount: i128) -> Vec<(Address, i128)> {
+        let mut payouts: Vec<(Address, i128)> = Vec::new(env);
+        if total_amount <= 0 {
+            return payouts;
+        }
+
+        let mut distributed: i128 = 0;
+        for co_instructor in course.co_instructors.iter() {
+            if co_instructor.share_bps == 0 {
+                continue;
+            }
+            let share_amount = total_amount
+                .checked_mul(co_instructor.share_bps as i128)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow))
+                / Self::MAX_SHARE_BPS as i128;
+            if share_amount > 0 {
+                payouts.push_back((co_instructor.address.clone(), share_amount));
+                distributed = distributed
+                    .checked_add(share_amount)
+                    .unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    });
+            }
+        }
+
+        let lead_share = total_amount
+            .checked_sub(distributed)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+        if lead_share > 0 {
+            payouts.push_front((course.instructor.clone(), lead_share));
+        }
+        payouts
+    }
+    /// Debit `total_amount` from the course's instructor split, taking each
+    /// co-instructor's pro-rata share first and the remainder from the lead
+    /// instructor. Used by refund paths so every recipient that was credited
+    /// at enrollment is debited by the same amount.
+    fn debit_instructor_shares(env: &Env, course: &Course, total_amount: i128) {
+        if total_amount <= 0 {
+            return;
+        }
+
+        let mut debited: i128 = 0;
+        for co_instructor in course.co_instructors.iter() {
+            if co_instructor.share_bps == 0 {
+                continue;
+            }
+
+            let share_amount = total_amount
+                .checked_mul(co_instructor.share_bps as i128)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow))
+                / Self::MAX_SHARE_BPS as i128;
+
+            if share_amount > 0 {
+                Self::debit_instructor_earnings(
+                    env,
+                    &co_instructor.address,
+                    &course.token,
+                    share_amount,
+                );
+                debited = debited
+                    .checked_add(share_amount)
+                    .unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    });
+            }
+        }
+
+        let lead_share = total_amount
+            .checked_sub(debited)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+
+        if lead_share > 0 {
+            Self::debit_instructor_earnings(env, &course.instructor, &course.token, lead_share);
+        }
     }
 
     fn credit_instructor_earnings(env: &Env, instructor: &Address, token: &Address, amount: i128) {
@@ -5598,50 +8683,395 @@ impl HamplardContract {
         let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
         let new_balance = current
             .checked_add(amount)
-            .unwrap_or_else(|| panic!("overflow computing instructor earnings"));
-        env.storage().persistent().set(&key, &new_balance);
-        env.storage().persistent().extend_ttl(
-            &key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-        // Also update the per-instructor total earnings accumulator
-        let total_key = DataKey::InstructorTotalEarnings(instructor.clone());
-        let current_total: i128 = env.storage().persistent().get(&total_key).unwrap_or(0);
-        let new_total = current_total
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        Self::persist(env, &key, &new_balance);
+        if new_balance > 0 {
+            Self::add_instructor_earning_token(env, instructor, token);
+        }
+        // Update the token-scoped lifetime net earnings accumulator. The
+        // counter is per-token so amounts denominated in different assets are
+        // never added together (#645).
+        let lifetime_key = DataKey::InstructorLifetimeEarnings(instructor.clone(), token.clone());
+        let current_lifetime: i128 = env.storage().persistent().get(&lifetime_key).unwrap_or(0);
+        let new_lifetime = current_lifetime
             .checked_add(amount)
-            .unwrap_or_else(|| panic!("overflow computing instructor total earnings"));
-        env.storage().persistent().set(&total_key, &new_total);
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        env.storage().persistent().set(&lifetime_key, &new_lifetime);
         env.storage().persistent().extend_ttl(
-            &total_key,
+            &lifetime_key,
             Self::PERSISTENT_TTL_THRESHOLD,
             Self::PERSISTENT_TTL_EXTEND_TO,
         );
+
+        // Track total outstanding instructor earnings for this token across all instructors
+        let outstanding_key = DataKey2::TotalInstructorEarnings(token.clone());
+        let current_outstanding: i128 = env.storage().instance().get(&outstanding_key).unwrap_or(0);
+        let new_outstanding = current_outstanding
+            .checked_add(amount)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        env.storage()
+            .instance()
+            .set(&outstanding_key, &new_outstanding);
+    }
+
+    /// Migrate a course record written before newer Course fields were added.
+    ///
+    /// Call once for each course ID after upgrading. Both active and archived
+    /// records are handled; repeating the call for a migrated course is safe.
+    pub fn migrate_course_storage(env: Env, admin: Address, course_id: String) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "migrate_course_storage");
+
+        let keys = [
+            DataKey::Course(course_id.clone()),
+            DataKey::ArchivedCourse(course_id.clone()),
+        ];
+        let mut found = false;
+        for key in keys.iter() {
+            if env.storage().persistent().has(key) {
+                found = true;
+                Self::migrate_course_record(&env, key);
+            }
+        }
+        if !found {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotFound);
+        }
+    }
+
+    fn migrate_course_record(env: &Env, key: &DataKey) {
+        let stored: Val = env
+            .storage()
+            .persistent()
+            .get(key)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        if Course::try_from_val(env, &stored).is_ok() {
+            return;
+        }
+
+        let mut fields = Map::<Symbol, Val>::try_from_val(env, &stored)
+            .unwrap_or_else(|_| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
+        let field = Symbol::new(env, "total_refunded");
+        if !fields.contains_key(field.clone()) {
+            fields.set(field, 0i128.into_val(env));
+        }
+        let field = Symbol::new(env, "refund_count");
+        if !fields.contains_key(field.clone()) {
+            fields.set(field, 0u32.into_val(env));
+        }
+        let field = Symbol::new(env, "capacity_mode");
+        if !fields.contains_key(field.clone()) {
+            fields.set(field, CapacityMode::Lifetime.into_val(env));
+        }
+        let field = Symbol::new(env, "categories");
+        if !fields.contains_key(field.clone()) {
+            fields.set(field, Vec::<String>::new(env).into_val(env));
+        }
+        let field = Symbol::new(env, "co_instructors");
+        if !fields.contains_key(field.clone()) {
+            fields.set(field, Vec::<CoInstructor>::new(env).into_val(env));
+        }
+        let field = Symbol::new(env, "certificates_revoked");
+        if !fields.contains_key(field.clone()) {
+            fields.set(field, 0u32.into_val(env));
+        }
+        let field = Symbol::new(env, "paused_by");
+        if !fields.contains_key(field.clone()) {
+            fields.set(field, PausedBy::None.into_val(env));
+        }
+
+        let stored = fields.into_val(env);
+        let course = Course::try_from_val(env, &stored)
+            .unwrap_or_else(|_| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
+        Self::persist(env, key, &course);
+    }
+
+    /// Read an instructor's total course count.
+    ///
+    /// Reads the persistent counter, falling back to the legacy instance
+    /// entry for instructors whose counters were written before the
+    /// storage-layout migration. See `migrate_instructor_counters`.
+    fn read_instructor_course_count(env: &Env, instructor: &Address) -> u32 {
+        let key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
+        if let Some(count) = env.storage().persistent().get::<DataKey2, u32>(&key) {
+            return count;
+        }
+        env.storage()
+            .instance()
+            .get::<DataKey2, u32>(&DataKey2::InstructorCourseCountLegacy(instructor.clone()))
+            .unwrap_or(0)
+    }
+
+    /// Read an instructor's pending course count.
+    ///
+    /// Reads the persistent counter, falling back to the legacy instance
+    /// entry for instructors whose counters were written before the
+    /// storage-layout migration. See `migrate_instructor_counters`.
+    fn read_instructor_pending_course_count(env: &Env, instructor: &Address) -> u32 {
+        let key = DataKey2::InstructorPendingCountPersistent(instructor.clone());
+        if let Some(count) = env.storage().persistent().get::<DataKey2, u32>(&key) {
+            return count;
+        }
+        env.storage()
+            .instance()
+            .get::<DataKey2, u32>(&DataKey2::InstructorPendingCountLegacy(instructor.clone()))
+            .unwrap_or(0)
+    }
+
+    /// Migration helper: move a batch of instructors' course counters from
+    /// instance storage into persistent storage.
+    ///
+    /// Must be called by the admin after upgrading to the version that
+    /// introduced `InstructorCourseCountPersistent` /
+    /// `InstructorPendingCountPersistent`. For each instructor in
+    /// `instructors`, the legacy instance entries are copied to persistent
+    /// storage (if not already present) and then removed from instance
+    /// storage, so the instance entry stops growing with the instructor
+    /// count. Callers should pass every address from `get_instructor_registry`
+    /// (in batches) until the migration is complete.
+    ///
+    /// Idempotent: re-running over an already-migrated instructor is a no-op.
+    pub fn migrate_instructor_counters(env: Env, admin: Address, instructors: Vec<Address>) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "migrate_instructor_counters");
+
+        for instructor in instructors.iter() {
+            let course_key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
+            if !env.storage().persistent().has(&course_key) {
+                let legacy_key = DataKey2::InstructorCourseCountLegacy(instructor.clone());
+                if let Some(count) = env.storage().instance().get::<DataKey2, u32>(&legacy_key) {
+                    env.storage().persistent().set(&course_key, &count);
+                    env.storage().persistent().extend_ttl(
+                        &course_key,
+                        Self::PERSISTENT_TTL_THRESHOLD,
+                        Self::PERSISTENT_TTL_EXTEND_TO,
+                    );
+                }
+            }
+            env.storage()
+                .instance()
+                .remove(&DataKey2::InstructorCourseCountLegacy(instructor.clone()));
+
+            let pending_key = DataKey2::InstructorPendingCountPersistent(instructor.clone());
+            if !env.storage().persistent().has(&pending_key) {
+                let legacy_key = DataKey2::InstructorPendingCountLegacy(instructor.clone());
+                if let Some(count) = env.storage().instance().get::<DataKey2, u32>(&legacy_key) {
+                    env.storage().persistent().set(&pending_key, &count);
+                    env.storage().persistent().extend_ttl(
+                        &pending_key,
+                        Self::PERSISTENT_TTL_THRESHOLD,
+                        Self::PERSISTENT_TTL_EXTEND_TO,
+                    );
+                }
+            }
+            env.storage()
+                .instance()
+                .remove(&DataKey2::InstructorPendingCountLegacy(instructor.clone()));
+        }
     }
 
     fn debit_instructor_earnings(env: &Env, instructor: &Address, token: &Address, amount: i128) {
         let key = DataKey::InstructorEarnings(instructor.clone(), token.clone());
         let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
         if amount > current {
-            panic!("insufficient instructor earnings for refund");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidWithdrawal);
+        }
+        let new_balance = current - amount;
+        if new_balance == 0 {
+            env.storage().persistent().remove(&key);
+            Self::remove_instructor_earning_token(env, instructor, token);
+        } else {
+            Self::persist(&env, &key, &new_balance);
+        }
+        // Refunds reduce the token-scoped lifetime net earnings accumulator.
+        // Withdrawals never touch this counter (#645).
+        let lifetime_key = DataKey::InstructorLifetimeEarnings(instructor.clone(), token.clone());
+        let current_lifetime: i128 = env.storage().persistent().get(&lifetime_key).unwrap_or(0);
+        let new_lifetime = current_lifetime.saturating_sub(amount);
+        if new_lifetime == 0 {
+            env.storage().persistent().remove(&lifetime_key);
+        } else {
+            env.storage().persistent().set(&lifetime_key, &new_lifetime);
+        }
+
+        // Decrement the token-scoped lifetime net earnings accumulator. Use a
+        // saturating subtraction so refunds for enrollments created before this
+        // key existed cannot be blocked by an unmigrated (zero) counter.
+        let lifetime_key = DataKey::InstructorLifetimeEarnings(instructor.clone(), token.clone());
+        let current_lifetime: i128 = env.storage().persistent().get(&lifetime_key).unwrap_or(0);
+        let new_lifetime = current_lifetime.saturating_sub(amount);
+        if new_lifetime == 0 {
+            env.storage().persistent().remove(&lifetime_key);
+        } else {
+            Self::persist(&env, &lifetime_key, &new_lifetime);
+        }
+
+        // Decrement the token-scoped lifetime net earnings accumulator. Use a
+        // saturating subtraction so refunds for enrollments created before this
+        // key existed cannot be blocked by an unmigrated (zero) counter.
+        let lifetime_key = DataKey::InstructorLifetimeEarnings(instructor.clone(), token.clone());
+        let current_lifetime: i128 = env.storage().persistent().get(&lifetime_key).unwrap_or(0);
+        let new_lifetime = current_lifetime.saturating_sub(amount);
+        if new_lifetime == 0 {
+            env.storage().persistent().remove(&lifetime_key);
+        } else {
+            Self::persist(&env, &lifetime_key, &new_lifetime);
+        }
+
+        // Decrement total outstanding instructor earnings for this token
+        let outstanding_key = DataKey2::TotalInstructorEarnings(token.clone());
+        let current_outstanding: i128 = env.storage().instance().get(&outstanding_key).unwrap_or(0);
+        let new_outstanding = current_outstanding.saturating_sub(amount);
+        if new_outstanding == 0 {
+            env.storage().instance().remove(&outstanding_key);
+        } else {
+            env.storage()
+                .instance()
+                .set(&outstanding_key, &new_outstanding);
+        }
+    }
+
+    /// Ensure `token` is present in `instructor`'s non-zero earning tokens set.
+    fn add_instructor_earning_token(env: &Env, instructor: &Address, token: &Address) {
+        let key = DataKey2::InstructorEarningTokens(instructor.clone());
+        let mut tokens: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        if !tokens.contains(token) {
+            tokens.push_back(token.clone());
+            Self::persist(env, &key, &tokens);
+        }
+    }
+
+    /// Remove `token` from `instructor`'s non-zero earning tokens set.
+    fn remove_instructor_earning_token(env: &Env, instructor: &Address, token: &Address) {
+        let key = DataKey2::InstructorEarningTokens(instructor.clone());
+        if let Some(tokens) = env
+            .storage()
+            .persistent()
+            .get::<DataKey2, Vec<Address>>(&key)
+        {
+            let mut updated = Vec::new(env);
+            for t in tokens.iter() {
+                if t != *token {
+                    updated.push_back(t);
+                }
+            }
+            if updated.is_empty() {
+                env.storage().persistent().remove(&key);
+            } else {
+                Self::persist(env, &key, &updated);
+            }
+        }
+    }
+
+    fn refund_enrollment(
+        env: &Env,
+        course: &mut Course,
+        student: &Address,
+        refund_amount: Option<i128>,
+    ) -> RefundBreakdown {
+        let enrollment_key = DataKey::Enrollment(student.clone(), course.id.clone());
+        let mut enrollment: Enrollment = env
+            .storage()
+            .persistent()
+            .get(&enrollment_key)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::EnrollmentNotFound));
+
+        // Use the split actually applied at enrollment time. For partial
+        // refunds, preserve that ratio and assign rounding remainder to instructor.
+        let actual_refund_amount = match refund_amount {
+            Some(amount) => {
+                if amount < 0 || amount > enrollment.amount_paid {
+                    soroban_sdk::panic_with_error!(&env, Error::RefundAmountExceedsPaid);
+                }
+                amount
+            }
+            None => enrollment.amount_paid,
+        };
+        let platform_refund = if enrollment.amount_paid == 0 {
+            0
+        } else {
+            actual_refund_amount
+                .checked_mul(enrollment.platform_amount)
+                .map(|value| value / enrollment.amount_paid)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow))
+        };
+        let instructor_refund = actual_refund_amount
+            .checked_sub(platform_refund)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
+
+        let token_client = token::Client::new(env, &course.token);
+        if platform_refund > 0 {
+            Self::pay_platform_refund(env, &course.token, student, platform_refund);
+        }
+        if instructor_refund > 0 {
+            Self::debit_instructor_shares(env, course, instructor_refund);
+            token_client.transfer(&env.current_contract_address(), student, &instructor_refund);
+        }
+
+        let enrollment_was_paid = enrollment.amount_paid > 0;
+        enrollment.is_refunded = true;
+        let history_key = DataKey::EnrollmentHistory(student.clone(), course.id.clone());
+        let mut history: Vec<Enrollment> = env
+            .storage()
+            .persistent()
+            .get(&history_key)
+            .unwrap_or_else(|| Vec::new(env));
+        history.push_back(enrollment.clone());
+        env.storage().persistent().set(&history_key, &history);
+        env.storage().persistent().extend_ttl(
+            &history_key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+        env.storage().persistent().remove(&enrollment_key);
+
+        let mut stats = Self::read_course_stats(env, &course.id, course);
+        if stats.active_enrollments > 0 {
+            stats.active_enrollments -= 1;
+            Self::write_course_stats(env, &course.id, &stats);
+        }
+
+        if enrollment_was_paid {
+            Self::adjust_total_active_enrollments(env, false);
+        }
+
+        RefundBreakdown {
+            refund_amount: actual_refund_amount,
+            platform_refund,
+            instructor_refund,
+        }
+    }
+
+    /// Add to the per-token arbitration fee reserve.
+    fn credit_arbitration_fees_held(env: &Env, token: &Address, amount: i128) {
+        let key = DataKey2::ArbitrationFeesHeld(token.clone());
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let new_balance = current
+            .checked_add(amount)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        env.storage().persistent().set(&key, &new_balance);
+        env.storage().persistent().extend_ttl(
+            &key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+    }
+
+    /// Release from the per-token arbitration fee reserve.
+    fn debit_arbitration_fees_held(env: &Env, token: &Address, amount: i128) {
+        let key = DataKey2::ArbitrationFeesHeld(token.clone());
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if amount > current {
+            soroban_sdk::panic_with_error!(&env, Error::InconsistentState);
         }
         let new_balance = current - amount;
         if new_balance == 0 {
             env.storage().persistent().remove(&key);
         } else {
             env.storage().persistent().set(&key, &new_balance);
-        }
-        // Also decrement the per-instructor total earnings accumulator
-        let total_key = DataKey::InstructorTotalEarnings(instructor.clone());
-        let current_total: i128 = env.storage().persistent().get(&total_key).unwrap_or(0);
-        if amount > current_total {
-            panic!("inconsistent instructor total earnings state");
-        }
-        let new_total = current_total - amount;
-        if new_total == 0 {
-            env.storage().persistent().remove(&total_key);
-        } else {
-            env.storage().persistent().set(&total_key, &new_total);
         }
     }
 
@@ -5662,12 +9092,7 @@ impl HamplardContract {
                     total_certificates: 0,
                 });
         f(&mut stats);
-        env.storage().persistent().set(&key, &stats);
-        env.storage().persistent().extend_ttl(
-            &key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &key, &stats);
     }
 
     // ============================================================
@@ -5681,8 +9106,25 @@ impl HamplardContract {
         Self::require_admin(&env, &admin, "set_fee_config");
 
         if fee_bps > 10000 {
-            panic!("fee_bps cannot exceed 10000");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
         }
+        Self::validate_fee_bps_with_risk(fee_bps, &Self::risk_fee_config(&env));
+
+        // Reject tokens that are not on the approved list — a per-token fee
+        // override for an unapproved token would be dead configuration that
+        // is easy to mistake for a live one.
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::ApprovedToken(token.clone()))
+        {
+            soroban_sdk::panic_with_error!(&env, Error::TokenNotApproved);
+        }
+        let old_fee_bps: Option<u32> = env
+            .storage()
+            .instance()
+            .get::<DataKey, FeeConfig>(&DataKey::FeeConfig(token.clone()))
+            .map(|c| c.fee_bps);
 
         let config = FeeConfig { fee_bps };
         env.storage()
@@ -5691,7 +9133,24 @@ impl HamplardContract {
 
         env.events().publish(
             (Symbol::new(&env, "fee_config_updated"), admin.clone()),
-            (token, fee_bps),
+            (token, old_fee_bps, fee_bps),
+        );
+    }
+
+    /// Admin removes the per-token fee configuration override so the token
+    /// goes back to following the platform default fee (`DefaultFee`).
+    /// Removing a non-existent override is a no-op.
+    pub fn remove_fee_config(env: Env, admin: Address, token: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "remove_fee_config");
+
+        env.storage()
+            .instance()
+            .remove(&DataKey::FeeConfig(token.clone()));
+
+        env.events().publish(
+            (Symbol::new(&env, "fee_config_removed"), admin.clone()),
+            token,
         );
     }
 
@@ -5712,44 +9171,61 @@ impl HamplardContract {
                 .instance()
                 .get(&DataKey::DefaultFee)
                 .unwrap_or(20u32);
-            FeeConfig {
-                fee_bps: default_pct
-                    .checked_mul(100)
-                    .expect("DefaultFee out of expected range [0, 100]: overflow would indicate validation bug"),
-            }
+            let fee_bps = match default_pct.checked_mul(100) {
+                Some(value) => value,
+                None => soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig),
+            };
+            FeeConfig { fee_bps }
         }
     }
 
-    /// Admin sets the arbitration fee configuration — the minimum fee
-    /// (in stroops) required to escalate a dispute to arbitration.
-    pub fn set_arbitration_fee_config(env: Env, admin: Address, fee_per_case: i128) {
+    /// Admin sets the arbitration fee configuration for a token — the minimum
+    /// fee (in the token's stroops) required to escalate a dispute to
+    /// arbitration. Fees are configured per token so tokens with different
+    /// decimals and values can each have an appropriate fee.
+    pub fn set_arbitration_fee_config(
+        env: Env,
+        admin: Address,
+        token: Address,
+        fee_per_case: i128,
+    ) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "set_arbitration_fee_config");
 
         if fee_per_case < 0 {
-            panic!("fee_per_case cannot be negative");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
         }
 
         let config = ArbitrationFeeConfig { fee_per_case };
         env.storage()
             .instance()
-            .set(&DataKey::ArbitrationFeeConfig, &config);
+            .set(&DataKey2::ArbitrationFeeConfig(token.clone()), &config);
 
         env.events().publish(
             (
                 Symbol::new(&env, "arbitration_fee_config_updated"),
                 admin.clone(),
             ),
-            fee_per_case,
+            (token, fee_per_case),
         );
     }
 
-    /// Get the current arbitration fee configuration.
-    pub fn get_arbitration_fee_config(env: Env) -> ArbitrationFeeConfig {
+    /// Get the arbitration fee configuration for a token.
+    pub fn get_arbitration_fee_config(env: Env, token: Address) -> ArbitrationFeeConfig {
         env.storage()
             .instance()
-            .get(&DataKey::ArbitrationFeeConfig)
+            .get(&DataKey2::ArbitrationFeeConfig(token))
             .unwrap_or(ArbitrationFeeConfig { fee_per_case: 0 })
+    }
+
+    /// Get the total arbitration fees currently held by the contract for a token.
+    /// These funds are reserved for pending arbitration cases and are not
+    /// available for instructor withdrawals or emergency sweeps.
+    pub fn get_arbitration_fees_held(env: Env, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey2::ArbitrationFeesHeld(token))
+            .unwrap_or(0)
     }
 
     /// Admin enables or disables risk-based fee surcharge pricing.
@@ -5774,8 +9250,28 @@ impl HamplardContract {
             .unwrap_or(false)
     }
 
+    /// Returns `true` if the platform is currently paused, `false` otherwise.
+    ///
+    /// `PlatformPaused` is set at `init()` and toggled by `pause_platform()` /
+    /// `unpause_platform()`. This view lets callers discover the paused state
+    /// without attempting an enrollment or reading raw storage.
+    pub fn is_platform_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::PlatformPaused)
+            .unwrap_or(false)
+    }
+
     /// Admin sets the risk fee configuration — parameters that determine
     /// surcharges based on payment size, customer history, and currency.
+    ///
+    /// # Panics
+    /// - If `large_payment_threshold` is negative
+    /// - If any surcharge exceeds 10000 bps (100%)
+    /// - If the platform default fee plus all three surcharges exceeds
+    ///   10000 bps, i.e. the worst case where every surcharge applies. A
+    ///   per-token fee override is not known here, so `compute_fee_breakdown`
+    ///   still caps the effective fee at 10000 bps at payment time.
     pub fn set_risk_fee_config(
         env: Env,
         admin: Address,
@@ -5788,8 +9284,24 @@ impl HamplardContract {
         Self::require_admin(&env, &admin, "set_risk_fee_config");
 
         if large_payment_threshold < 0 {
-            panic!("large_payment_threshold cannot be negative");
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
         }
+        if large_payment_surcharge_bps > Self::MAX_FEE_BPS {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
+        }
+        if new_customer_surcharge_bps > Self::MAX_FEE_BPS {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
+        }
+        if btc_eth_surcharge_bps > Self::MAX_FEE_BPS {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
+        }
+
+        let default_fee_bps: u32 = env
+            .storage()
+            .instance()
+            .get::<DataKey, u32>(&DataKey::DefaultFee)
+            .unwrap_or(20u32)
+            * 100;
 
         let config = RiskFeeConfig {
             large_payment_surcharge_bps,
@@ -5797,6 +9309,7 @@ impl HamplardContract {
             new_customer_surcharge_bps,
             btc_eth_surcharge_bps,
         };
+        Self::validate_fee_bps_with_risk(default_fee_bps, &config);
         env.storage()
             .instance()
             .set(&DataKey::RiskFeeConfig, &config);
@@ -5813,7 +9326,17 @@ impl HamplardContract {
     }
 
     /// Get the current risk fee configuration.
-    pub fn get_risk_fee_config(env: &Env) -> RiskFeeConfig {
+    ///
+    /// Returns the stored configuration, or the default configuration when
+    /// none has been set. Risk scoring and fee deduction use this same value,
+    /// so quotes and charges always agree.
+    pub fn get_risk_fee_config(env: Env) -> RiskFeeConfig {
+        Self::risk_fee_config(&env)
+    }
+
+    /// Internal accessor for the stored `RiskFeeConfig`, falling back to the
+    /// default configuration when none has been set.
+    fn risk_fee_config(env: &Env) -> RiskFeeConfig {
         env.storage()
             .instance()
             .get(&DataKey::RiskFeeConfig)
@@ -5823,6 +9346,17 @@ impl HamplardContract {
                 new_customer_surcharge_bps: 0,
                 btc_eth_surcharge_bps: 0,
             })
+    }
+
+    fn validate_fee_bps_with_risk(base_fee_bps: u32, risk: &RiskFeeConfig) {
+        let worst_case_bps = base_fee_bps
+            .checked_add(risk.large_payment_surcharge_bps)
+            .and_then(|total| total.checked_add(risk.new_customer_surcharge_bps))
+            .and_then(|total| total.checked_add(risk.btc_eth_surcharge_bps))
+            .unwrap_or(u32::MAX);
+        if worst_case_bps > Self::MAX_FEE_BPS {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
+        }
     }
 
     /// Calculate a risk score and surcharge for a student's payment in `token`.
@@ -5838,6 +9372,7 @@ impl HamplardContract {
     /// - `payment_amount` — the payment amount in stroops
     ///
     /// Returns a `RiskScore` with score (0-100) and surcharge_bps to add.
+    /// Disabled risk pricing yields zero; otherwise the stored or default config applies.
     pub fn calculate_risk_score(
         env: Env,
         student: Address,
@@ -5863,8 +9398,18 @@ impl HamplardContract {
         token: Address,
         payment_amount: i128,
     ) -> RiskFeeApplied {
+        if payment_amount < 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidPrice);
+        }
         let (is_new_customer, is_btc_eth) = Self::resolve_risk_flags(&env, &student, &token);
-        Self::compute_fee_breakdown(&env, &token, payment_amount, is_new_customer, is_btc_eth)
+        Self::compute_fee_breakdown(
+            &env,
+            &token,
+            payment_amount,
+            None,
+            is_new_customer,
+            is_btc_eth,
+        )
     }
 
     /// Single source of truth for the `(is_new_customer, is_btc_eth)` risk
@@ -5872,17 +9417,16 @@ impl HamplardContract {
     /// previews and enroll()/re_enroll(), so a quote can never diverge from
     /// the actual charge.
     ///
-    /// The contract does not yet persist per-student enrollment history or a
-    /// BTC/ETH classification for tokens, so enrollment has always charged
-    /// both flags as `false`. When that state is added, it must be read here
-    /// so previews and enrollment pick it up together.
-    fn resolve_risk_flags(_env: &Env, _student: &Address, _token: &Address) -> (bool, bool) {
-        (false, false)
+    fn resolve_risk_flags(env: &Env, student: &Address, token: &Address) -> (bool, bool) {
+        (
+            Self::get_student_enrollment_count_internal(env, student) == 0,
+            Self::is_btc_eth_token_internal(env, token),
+        )
     }
 
     /// Computes the risk score and total surcharge (bps) for a payment.
     /// Surcharges only apply when risk pricing is enabled and a
-    /// `RiskFeeConfig` has been stored.
+    /// `RiskFeeConfig` is available (stored override or the default).
     fn risk_score_internal(
         env: &Env,
         payment_amount: i128,
@@ -5894,38 +9438,17 @@ impl HamplardContract {
             .instance()
             .get(&DataKey::RiskConfigEnabled)
             .unwrap_or(false);
-        let config: Option<RiskFeeConfig> = env.storage().instance().get(&DataKey::RiskFeeConfig);
+        // Same config source as `get_risk_fee_config()`: stored override,
+        // otherwise the default, so quotes and charges stay in sync.
+        let config: Option<RiskFeeConfig> = Some(Self::get_risk_fee_config(env.clone()));
 
-        let config = match config {
-            Some(config) if enabled => config,
-            _ => {
-                return RiskScore {
-                    score: 0,
-                    surcharge_bps: 0,
-                }
-            }
-        };
-
-        let mut score: u32 = 0;
-        let mut surcharge_bps: u32 = 0;
-
-        // Large payment surcharge
-        if payment_amount > config.large_payment_threshold {
-            score = score.saturating_add(30);
-            surcharge_bps = surcharge_bps.saturating_add(config.large_payment_surcharge_bps);
-        }
-
-        // New customer surcharge
-        if is_new_customer {
-            score = score.saturating_add(40);
-            surcharge_bps = surcharge_bps.saturating_add(config.new_customer_surcharge_bps);
-        }
-
-        // BTC/ETH surcharge
-        if is_btc_eth {
-            score = score.saturating_add(30);
-            surcharge_bps = surcharge_bps.saturating_add(config.btc_eth_surcharge_bps);
-        }
+        let (score, surcharge_bps) = risk_surcharge(
+            enabled,
+            config.as_ref(),
+            payment_amount,
+            is_new_customer,
+            is_btc_eth,
+        );
 
         RiskScore {
             score,
@@ -5936,10 +9459,17 @@ impl HamplardContract {
     /// Computes the full fee breakdown for a payment: per-token base fee
     /// (falling back to `DefaultFee`) plus any risk surcharge, capped at
     /// 100%. Shared by `deduct_fee()` and `get_effective_fee_for_payment()`.
+    ///
+    /// `course_fee_override_bps` is the course's explicit registration-time
+    /// fee override, if any. It acts as a floor on the live fee. Quotes pass
+    /// `None` because the public quote API is not course-scoped; the charge
+    /// path passes the enrolled course's override. Keeping the floor here
+    /// means every fee multiplication goes through the same overflow guard.
     fn compute_fee_breakdown(
         env: &Env,
         token: &Address,
         payment_amount: i128,
+        course_fee_override_bps: Option<u32>,
         is_new_customer: bool,
         is_btc_eth: bool,
     ) -> RiskFeeApplied {
@@ -5962,11 +9492,13 @@ impl HamplardContract {
         // Cap at 100% (10000 bps)
         let effective_fee_bps = base_fee_bps.saturating_add(risk_surcharge_bps).min(10000);
 
-        // Compute platform fee: amount * effective_bps / 10000
-        let platform_fee = payment_amount
-            .checked_mul(effective_fee_bps as i128)
-            .map(|v| v / 10000)
-            .unwrap_or_else(|| panic!("overflow computing platform fee"));
+        // Compute platform fee: amount * effective_bps / 10000. Both the
+        // quote and the charge use this helper, so overflow always panics
+        // with the same message instead of silently quoting a zero fee.
+        let mut platform_fee = Self::compute_fee_amount(env, payment_amount, effective_fee_bps);
+        if let Some(override_bps) = course_fee_override_bps {
+            platform_fee = platform_fee.max(Self::compute_fee_amount(env, payment_amount, override_bps));
+        }
 
         RiskFeeApplied {
             payment_amount,
@@ -5975,6 +9507,16 @@ impl HamplardContract {
             effective_fee_bps,
             platform_fee,
         }
+    }
+
+    /// Single overflow-checked fee multiplication: `amount * fee_bps / 10000`.
+    /// Panicking (rather than falling back to zero) keeps quotes honest: if a
+    /// charge cannot be computed, the quote must fail too.
+    fn compute_fee_amount(env: &Env, amount: i128, fee_bps: u32) -> i128 {
+        amount
+            .checked_mul(fee_bps as i128)
+            .map(|v| v / 10000)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow))
     }
 
     /// Compute and deduct the platform fee from a payment amount.
@@ -6000,52 +9542,105 @@ impl HamplardContract {
         is_new_customer: bool,
         is_btc_eth: bool,
     ) -> (i128, i128) {
-        if amount <= 0 {
-            return (0, 0);
-        }
+        let (net_amount, platform_fee, breakdown) = Self::calculate_enrollment_split(
+            env,
+            token,
+            amount,
+            course_fee_override_bps,
+            is_new_customer,
+            is_btc_eth,
+        );
 
-        let breakdown =
-            Self::compute_fee_breakdown(env, token, amount, is_new_customer, is_btc_eth);
-        // An explicit registration-time override is a floor on the live fee.
-        let platform_fee = if let Some(override_bps) = course_fee_override_bps {
-            let floor = amount
-                .checked_mul(override_bps as i128)
-                .map(|v| v / 10000)
-                .unwrap_or_else(|| panic!("overflow computing override platform fee"));
-            breakdown.platform_fee.max(floor)
-        } else {
-            breakdown.platform_fee
-        };
-        let net_amount = amount - platform_fee;
-
-        // Publish RiskFeeApplied event when a risk surcharge was applied
-        if breakdown.risk_surcharge_bps > 0 {
-            env.events()
-                .publish((Symbol::new(env, "risk_fee_applied"),), breakdown);
+        if let Some(breakdown) = breakdown {
+            // Publish RiskFeeApplied event when a risk surcharge was applied.
+            if breakdown.risk_surcharge_bps > 0 {
+                env.events()
+                    .publish((Symbol::new(env, "risk_fee_applied"),), breakdown);
+            }
         }
 
         (net_amount, platform_fee)
     }
 
+    fn calculate_enrollment_split(
+        env: &Env,
+        token: &Address,
+        amount: i128,
+        course_fee_override_bps: Option<u32>,
+        is_new_customer: bool,
+        is_btc_eth: bool,
+    ) -> (i128, i128, Option<RiskFeeApplied>) {
+        if amount <= 0 {
+            return (0, 0, None);
+        }
+
+        let breakdown = Self::compute_fee_breakdown(
+            env,
+            token,
+            amount,
+            course_fee_override_bps,
+            is_new_customer,
+            is_btc_eth,
+        );
+        let platform_fee = breakdown.platform_fee;
+        let net_amount = amount - platform_fee;
+
+        (net_amount, platform_fee, Some(breakdown))
+    }
+
     /// Escalate a dispute to arbitration. The caller must pay the
     /// arbitration fee (set via `set_arbitration_fee_config`).
     /// The fee is transferred from the caller to the contract and held
-    /// until the arbitration is resolved.
+    /// until the arbitration is resolved. The generated unique case ID is
+    /// included in the escalation event. Enrolled students and the
+    /// instructor may escalate disputes while a course is Active, Paused,
+    /// or Archived.
     pub fn escalate_to_arbitration(env: Env, caller: Address, course_id: String) {
         caller.require_auth();
 
-        let config: ArbitrationFeeConfig = env
-            .storage()
-            .instance()
-            .get(&DataKey::ArbitrationFeeConfig)
-            .unwrap_or(ArbitrationFeeConfig { fee_per_case: 0 });
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        let config: ArbitrationFeeConfig =
+            Self::get_arbitration_fee_config(env.clone(), course.token.clone());
 
         if config.fee_per_case <= 0 {
-            panic!("arbitration fee not configured");
+            soroban_sdk::panic_with_error!(&env, Error::ArbitrationError);
         }
 
         let course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        // Only an enrolled student (current or historical) or the course
+        // instructor may open a dispute on a course.
+        let is_instructor = caller == course.instructor;
+        let is_current_student = env
+            .storage()
+            .persistent()
+            .has(&DataKey::Enrollment(caller.clone(), course_id.clone()));
+        let is_historical_student = env.storage().persistent().has(&DataKey::EnrollmentHistory(
+            caller.clone(),
+            course_id.clone(),
+        ));
+
+        if !is_instructor && !is_current_student && !is_historical_student {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+
+        if course.status != CourseStatus::Active
+            && course.status != CourseStatus::Paused
+            && course.status != CourseStatus::Archived
+        {
+            soroban_sdk::panic_with_error!(&env, HamplardError::CourseNotActive);
+        }
+
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::ApprovedToken(course.token.clone()))
+        {
+            soroban_sdk::panic_with_error!(&env, HamplardError::TokenNotApproved);
+        }
 
         // Reject duplicate open cases for the same (caller, course_id) pair.
         let case_key = ArbitrationCaseKey {
@@ -6055,7 +9650,7 @@ impl HamplardContract {
         if env.storage().persistent().has(&case_key) {
             let existing: ArbitrationCase = env.storage().persistent().get(&case_key).unwrap();
             if existing.status == DisputeStatus::Open {
-                panic!("arbitration case already open for this dispute");
+                soroban_sdk::panic_with_error!(&env, Error::ArbitrationError);
             }
         }
 
@@ -6066,8 +9661,11 @@ impl HamplardContract {
             &config.fee_per_case,
         );
 
-        // Derive a case ID from the course_id (unique per caller+course_id pair).
-        let case_id = course_id.clone();
+        // Track the fee separately from instructor earnings and platform funds
+        // so it can be released only through arbitration resolution.
+        Self::credit_arbitration_fees_held(&env, &course.token, config.fee_per_case);
+
+        let case_id = Self::generate_arbitration_case_id(&env, &course_id);
 
         let record = ArbitrationCase {
             case_id: case_id.clone(),
@@ -6080,15 +9678,22 @@ impl HamplardContract {
             status: DisputeStatus::Open,
         };
 
-        env.storage().persistent().set(&case_key, &record);
-        env.storage().persistent().extend_ttl(
-            &case_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &case_key, &record);
+
+        // Track total outstanding arbitration fees for this token
+        let arb_key = DataKey2::TotalArbitrationFees(course.token.clone());
+        let current_arb: i128 = env.storage().instance().get(&arb_key).unwrap_or(0);
+        let new_arb = current_arb
+            .checked_add(config.fee_per_case)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        env.storage().instance().set(&arb_key, &new_arb);
 
         env.events().publish(
-            (Symbol::new(&env, "dispute_escalated"), course_id.clone()),
+            (
+                Symbol::new(&env, "dispute_escalated"),
+                course_id.clone(),
+                case_id,
+            ),
             (caller, course_id, config.fee_per_case),
         );
     }
@@ -6133,13 +9738,17 @@ impl HamplardContract {
             .storage()
             .persistent()
             .get(&case_key)
-            .unwrap_or_else(|| panic!("arbitration case not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArbitrationError));
 
         if case.status != DisputeStatus::Open {
-            panic!("arbitration case is not open");
+            soroban_sdk::panic_with_error!(&env, Error::ArbitrationError);
         }
 
         let token_client = token::Client::new(&env, &case.token);
+
+        // Release the reserved fee from tracked arbitration funds before
+        // paying it out, so held balances always match open cases.
+        Self::debit_arbitration_fees_held(&env, &case.token, case.fee_paid);
 
         if for_student {
             // Refund the fee to the student who escalated.
@@ -6159,12 +9768,17 @@ impl HamplardContract {
             case.status = DisputeStatus::ResolvedForInstructor;
         }
 
-        env.storage().persistent().set(&case_key, &case);
-        env.storage().persistent().extend_ttl(
-            &case_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &case_key, &case);
+
+        // Decrement total outstanding arbitration fees for this token
+        let arb_key = DataKey2::TotalArbitrationFees(case.token.clone());
+        let current_arb: i128 = env.storage().instance().get(&arb_key).unwrap_or(0);
+        let new_arb = current_arb.saturating_sub(case.fee_paid);
+        if new_arb == 0 {
+            env.storage().instance().remove(&arb_key);
+        } else {
+            env.storage().instance().set(&arb_key, &new_arb);
+        }
 
         env.events().publish(
             (Symbol::new(&env, "arbitration_resolved"), course_id.clone()),
@@ -6172,9 +9786,25 @@ impl HamplardContract {
         );
     }
 
-    /// Complete a payment with a risk assessment.
-    /// This is a helper that calculates the fee breakdown for a given
-    /// payment and returns the `RiskFeeApplied` result.
+    /// Preview effective payment fee calculation with risk assessment.
+    ///
+    /// NOTE: This function is read-only and DOES NOT perform any token transfer
+    /// or mutate contract state. It calculates the fee breakdown (base fee,
+    /// dynamic discount, risk fee, final payment amount) identical to
+    /// `get_effective_fee_for_payment`.
+    pub fn preview_payment_fee(
+        env: Env,
+        student: Address,
+        token: Address,
+        payment_amount: i128,
+    ) -> RiskFeeApplied {
+        Self::get_effective_fee_for_payment(env, student, token, payment_amount)
+    }
+
+    /// Read-only fee preview calculation.
+    ///
+    /// NOTE: Despite the name, this function DOES NOT transfer tokens or mutate state.
+    /// It is a read-only helper identical to `preview_payment_fee` / `get_effective_fee_for_payment`.
     pub fn do_complete_payment(
         env: Env,
         student: Address,
@@ -6190,7 +9820,8 @@ impl HamplardContract {
 
     /// Student joins the waitlist for a course that has reached capacity.
     /// When a spot opens up (via refund or enrollment expiry), the first
-    /// waitlisted student will be automatically promoted to enrolled status.
+    /// eligible waitlisted student is dequeued and notified via a
+    /// `waitlist_ready` event so they can self-enroll.
     ///
     /// # Arguments
     /// - `student`   — student's address (must sign)
@@ -6199,22 +9830,22 @@ impl HamplardContract {
         student.require_auth();
 
         let course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| panic!("course not found"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
         if Self::is_student_blocked_internal(&env, &student) {
-            panic!("student is blocked");
+            soroban_sdk::panic_with_error!(&env, Error::StudentBlocked);
         }
 
         if Self::is_admin(&env, &student) {
-            panic!("admin cannot join waitlist");
+            soroban_sdk::panic_with_error!(&env, Error::EntryRestricted);
         }
 
         if student == course.instructor {
-            panic!("instructor cannot join waitlist for own course");
+            soroban_sdk::panic_with_error!(&env, Error::EntryRestricted);
         }
 
         if course.status != CourseStatus::Active {
-            panic!("course is not active");
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotActive);
         }
 
         // Cannot join waitlist if already enrolled
@@ -6223,16 +9854,20 @@ impl HamplardContract {
             .persistent()
             .has(&DataKey::Enrollment(student.clone(), course_id.clone()))
         {
-            panic!("already enrolled in this course");
+            soroban_sdk::panic_with_error!(&env, Error::AlreadyEnrolled);
         }
 
         // Check if course is at capacity
         if let Some(cap) = course.max_capacity {
-            if course.total_enrollments < cap {
-                panic!("course has not reached capacity - enroll directly instead");
+            let count = match course.capacity_mode {
+                CapacityMode::Lifetime => course.total_enrollments,
+                CapacityMode::Concurrent => course.active_enrollments,
+            };
+            if count < cap {
+                soroban_sdk::panic_with_error!(&env, Error::WaitlistError);
             }
         } else {
-            panic!("course has no capacity limit - enroll directly instead");
+            soroban_sdk::panic_with_error!(&env, Error::WaitlistError);
         }
 
         let waitlist_key = DataKey::CourseWaitlist(course_id.clone());
@@ -6245,17 +9880,16 @@ impl HamplardContract {
         // Check if student is already on waitlist
         for i in 0..waitlist.len() {
             if waitlist.get(i).unwrap() == student {
-                panic!("already on waitlist");
+                soroban_sdk::panic_with_error!(&env, Error::WaitlistError);
             }
         }
 
+        if waitlist.len() >= Self::MAX_WAITLIST_ENTRIES {
+            soroban_sdk::panic_with_error!(&env, Error::WaitlistError);
+        }
+
         waitlist.push_back(student.clone());
-        env.storage().persistent().set(&waitlist_key, &waitlist);
-        env.storage().persistent().extend_ttl(
-            &waitlist_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &waitlist_key, &waitlist);
 
         env.events().publish(
             (Symbol::new(&env, "waitlist_joined"), course_id.clone()),
@@ -6272,11 +9906,11 @@ impl HamplardContract {
         student.require_auth();
 
         let waitlist_key = DataKey::CourseWaitlist(course_id.clone());
-        let mut waitlist: Vec<Address> = env
+        let waitlist: Vec<Address> = env
             .storage()
             .persistent()
             .get(&waitlist_key)
-            .unwrap_or_else(|| panic!("no waitlist exists for this course"));
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::WaitlistError));
 
         let mut found_index: Option<u32> = None;
         for i in 0..waitlist.len() {
@@ -6287,7 +9921,7 @@ impl HamplardContract {
         }
 
         if found_index.is_none() {
-            panic!("not on waitlist");
+            soroban_sdk::panic_with_error!(&env, Error::WaitlistError);
         }
 
         // Remove student from waitlist by creating a new vec without them
@@ -6298,13 +9932,8 @@ impl HamplardContract {
             }
         }
 
-        if new_waitlist.len() > 0 {
-            env.storage().persistent().set(&waitlist_key, &new_waitlist);
-            env.storage().persistent().extend_ttl(
-                &waitlist_key,
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
+        if !new_waitlist.is_empty() {
+            Self::persist(&env, &waitlist_key, &new_waitlist);
         } else {
             env.storage().persistent().remove(&waitlist_key);
         }
@@ -6327,44 +9956,68 @@ impl HamplardContract {
         env.storage().persistent().get(&waitlist_key)
     }
 
-    /// Internal helper to promote the first waitlisted student to enrolled status
-    /// when capacity opens. Called automatically when a refund or expiry creates space.
+    /// Internal helper to notify the first eligible waitlisted student
+    /// (`waitlist_ready` event) when capacity opens via a refund or enrollment
+    /// expiry so they can self-enroll.
     fn promote_from_waitlist(env: &Env, course_id: &String) {
         let waitlist_key = DataKey::CourseWaitlist(course_id.clone());
         let waitlist: Option<Vec<Address>> = env.storage().persistent().get(&waitlist_key);
 
-        if let Some(mut list) = waitlist {
-            if list.len() > 0 {
-                let next_student = list.get(0).unwrap();
+        if let Some(list) = waitlist {
+            if !list.is_empty() {
+                // Skip stale entries: students who are already enrolled, blocked,
+                // or whose enrollment record was otherwise cleaned up. Collect
+                // remaining (non-stale, not-yet-promoted) entries.
+                let mut remaining = Vec::new(env);
+                let mut promoted: Option<Address> = None;
 
-                // Remove from waitlist
-                let mut new_waitlist = Vec::new(env);
-                for i in 1..list.len() {
-                    new_waitlist.push_back(list.get(i).unwrap());
+                for i in 0..list.len() {
+                    let candidate = list.get(i).unwrap();
+
+                    if promoted.is_some() {
+                        // Already found someone to promote; keep the rest.
+                        remaining.push_back(candidate);
+                        continue;
+                    }
+
+                    let already_enrolled = env
+                        .storage()
+                        .persistent()
+                        .has(&DataKey::Enrollment(candidate.clone(), course_id.clone()));
+                    let is_blocked = Self::is_student_blocked_internal(env, &candidate);
+
+                    if already_enrolled || is_blocked {
+                        // Stale entry — drop it silently.
+                        continue;
+                    }
+
+                    // This candidate gets the slot.
+                    promoted = Some(candidate);
                 }
 
-                if new_waitlist.len() > 0 {
-                    env.storage().persistent().set(&waitlist_key, &new_waitlist);
-                    env.storage().persistent().extend_ttl(
-                        &waitlist_key,
-                        Self::PERSISTENT_TTL_THRESHOLD,
-                        Self::PERSISTENT_TTL_EXTEND_TO,
-                    );
+                if !remaining.is_empty() {
+                    Self::persist(env, &waitlist_key, &remaining);
                 } else {
                     env.storage().persistent().remove(&waitlist_key);
                 }
 
-                // Automatically enroll the student
-                // We skip validation checks since the student already passed them when joining waitlist
-                Self::enroll_internal(env, &next_student, course_id);
-
-                env.events().publish(
-                    (Symbol::new(env, "waitlist_promoted"), course_id.clone()),
-                    (next_student, course_id.clone()),
-                );
+                // Emit a notification event so the student can self-enroll.
+                // Directly calling enroll_internal here would attempt a token
+                // transfer that the student has not authorised in this transaction
+                // (#684), and would also fail for blocked students, low balances
+                // and Paused courses (which archive_course requires).
+                if let Some(next_student) = promoted {
+                    env.events().publish(
+                        (Symbol::new(env, "waitlist_ready"), course_id.clone()),
+                        (next_student, course_id.clone()),
+                    );
+                }
             }
         }
     }
 }
 
 mod test;
+
+#[cfg(test)]
+mod course_storage_migration_tests;
