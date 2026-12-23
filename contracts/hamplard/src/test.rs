@@ -9021,7 +9021,7 @@ fn test_expire_enrollment_skips_blocked_waitlisted_student_and_clears_when_empty
     client.enroll(&enrolled, &course_id, &i128::MAX);
     client.join_waitlist(&blocked, &course_id);
     client.join_waitlist(&eligible, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &String::from_str(&env, "blocked in test"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -9060,7 +9060,7 @@ fn test_expire_enrollment_all_blocked_waitlist_clears_without_promotion() {
 
     client.enroll(&enrolled, &course_id, &i128::MAX);
     client.join_waitlist(&blocked, &course_id);
-    client.block_student(&admin, &blocked);
+    client.block_student(&admin, &blocked, &String::from_str(&env, "blocked in test"));
 
     env.ledger().with_mut(|l| {
         l.sequence_number += 60;
@@ -13270,7 +13270,7 @@ fn test_resolve_risk_flags_reads_enrollment_and_token_state() {
     env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .set(&DataKey::StudentEnrollmentCount(student.clone()), &1u32);
+            .set(&DataKey2::StudentEnrollmentCount(student.clone()), &1u32);
     });
     assert_eq!(
         env.as_contract(&contract_id, || {
@@ -16025,7 +16025,7 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(instructor.clone()))
     });
     let instructor_index_ttl_before = env.as_contract(&contract_id, || {
         env.storage()
@@ -16066,7 +16066,7 @@ fn test_course_list_and_instructor_course_list_ttl_extended_on_read() {
     let instructor_count_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
             .persistent()
-            .get_ttl(&DataKey::InstructorCourseCountPersistent(instructor.clone()))
+            .get_ttl(&DataKey2::InstructorCourseCountPersistent(instructor.clone()))
     });
     let instructor_index_ttl_after = env.as_contract(&contract_id, || {
         env.storage()
@@ -19154,7 +19154,7 @@ fn test_concurrent_capacity_with_a_free_seat_rejects_waitlist_join() {
     let student_a = Address::generate(&env);
     let student_b = Address::generate(&env);
     asset_client.mint(&student_a, &1_000_000_000i128);
-    client.enroll(&student_a, &course_id);
+    client.enroll(&student_a, &course_id, &i128::MAX);
     client.mark_completed(
         &admin,
         &student_a,
@@ -23759,4 +23759,155 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
             .unwrap_or(0);
         assert_eq!(failures, 0);
     });
+}
+
+// ============================================================
+// COURSE RATINGS (#962)
+// ============================================================
+
+fn completed_student_for_rating(
+    env: &Env,
+    client: &HamplardContractClient,
+    token_id: &Address,
+    admin: &Address,
+    course_id: &String,
+) -> Address {
+    let student = Address::generate(env);
+    token::StellarAssetClient::new(env, token_id).mint(&student, &100_000_000_000);
+    client.enroll(&student, course_id, &i128::MAX);
+    client.mark_completed(
+        admin,
+        &student,
+        course_id,
+        &Some(evidence_hash(env, "rating-evidence")),
+    );
+    student
+}
+
+#[test]
+fn test_rate_course_completed_student_updates_aggregate() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env, &client, &token_id, &admin, &instructor, "COURSE-RATING-1", 500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-RATING-1");
+    assert_eq!(
+        client.get_course_rating(&course_id),
+        CourseRating { count: 0, sum: 0 }
+    );
+
+    let student =
+        completed_student_for_rating(&env, &client, &token_id, &admin, &course_id);
+    let aggregate = client.rate_course(
+        &student,
+        &course_id,
+        &5u32,
+        &evidence_hash(&env, "review-1"),
+    );
+    assert_eq!(aggregate, CourseRating { count: 1, sum: 5 });
+    assert_eq!(client.get_course_rating(&course_id), aggregate);
+}
+
+#[test]
+fn test_rate_course_rerating_updates_instead_of_double_counting() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env, &client, &token_id, &admin, &instructor, "COURSE-RATING-2", 500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-RATING-2");
+    let first = completed_student_for_rating(&env, &client, &token_id, &admin, &course_id);
+    let second = completed_student_for_rating(&env, &client, &token_id, &admin, &course_id);
+
+    client.rate_course(&first, &course_id, &2u32, &evidence_hash(&env, "review-a"));
+    client.rate_course(&second, &course_id, &4u32, &evidence_hash(&env, "review-b"));
+    assert_eq!(
+        client.get_course_rating(&course_id),
+        CourseRating { count: 2, sum: 6 }
+    );
+
+    // Same enrollment re-rates: count stays 2, sum moves 6 - 2 + 5 = 9.
+    let aggregate = client.rate_course(
+        &first,
+        &course_id,
+        &5u32,
+        &evidence_hash(&env, "review-a2"),
+    );
+    assert_eq!(aggregate, CourseRating { count: 2, sum: 9 });
+    assert_eq!(client.get_course_rating(&course_id), aggregate);
+}
+
+#[test]
+fn test_rate_course_rejects_incomplete_student() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env, &client, &token_id, &admin, &instructor, "COURSE-RATING-3", 500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-RATING-3");
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    let result = client.try_rate_course(
+        &student,
+        &course_id,
+        &5u32,
+        &evidence_hash(&env, "review-early"),
+    );
+    assert!(result.is_err(), "incomplete student must not rate");
+    assert_eq!(
+        client.get_course_rating(&course_id),
+        CourseRating { count: 0, sum: 0 }
+    );
+}
+
+#[test]
+fn test_rate_course_rejects_invalid_stars() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env, &client, &token_id, &admin, &instructor, "COURSE-RATING-4", 500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-RATING-4");
+    let student =
+        completed_student_for_rating(&env, &client, &token_id, &admin, &course_id);
+
+    for stars in [0u32, 6u32] {
+        let result = client.try_rate_course(
+            &student,
+            &course_id,
+            &stars,
+            &evidence_hash(&env, "review-invalid"),
+        );
+        assert!(result.is_err(), "stars={stars} must be rejected");
+    }
+    assert_eq!(
+        client.get_course_rating(&course_id),
+        CourseRating { count: 0, sum: 0 }
+    );
+}
+
+#[test]
+fn test_rate_course_rejects_non_enrolled_student() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env, &client, &token_id, &admin, &instructor, "COURSE-RATING-5", 500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-RATING-5");
+    let outsider = Address::generate(&env);
+
+    let result = client.try_rate_course(
+        &outsider,
+        &course_id,
+        &5u32,
+        &evidence_hash(&env, "review-outsider"),
+    );
+    assert!(result.is_err(), "non-enrolled student must not rate");
+    assert_eq!(
+        client.get_course_rating(&course_id),
+        CourseRating { count: 0, sum: 0 }
+    );
 }
