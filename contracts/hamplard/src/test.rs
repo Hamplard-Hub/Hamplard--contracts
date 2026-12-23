@@ -1,4 +1,4 @@
-#![cfg(test)]
+﻿#![cfg(test)]
 extern crate std;
 
 use super::*;
@@ -21,46 +21,85 @@ impl NonReceivableInstructorContract {
     pub fn ping(_env: Env) {}
 }
 
-fn setup() -> (Env, Address, Address, Address, Address, Address, Address) {
-    let env = Env::default();
-    env.mock_all_auths();
+/// Shared integration-test fixtures.
+///
+/// `TestEnv` creates a fresh environment and contract with a deployed,
+/// approved Stellar asset token. Use its builder methods to add funded
+/// students and register active courses for lifecycle tests.
+struct TestEnv {
+    env: Env,
+    contract_id: Address,
+    token_id: Address,
+    admin: Address,
+    sec_admin: Address,
+    treasury: Address,
+    instructor: Address,
+}
 
-    let admin = Address::generate(&env);
-    let sec_admin = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let instructor = Address::generate(&env);
-    let student = Address::generate(&env);
+impl TestEnv {
+    fn new() -> Self {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let sec_admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let instructor = Address::generate(&env);
+        let student = Address::generate(&env);
+        let contract_id = env.register(
+            HamplardContract,
+            (&admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32),
+        );
+        let token_admin = Address::generate(&env);
+        let token_id = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+        HamplardContractClient::new(&env, &contract_id).add_approved_token(&admin, &token_id);
+        Self {
+            env,
+            contract_id,
+            token_id,
+            admin,
+            sec_admin,
+            treasury,
+            instructor,
+        }
+    }
 
-    // Deploy and atomically initialize contract via __constructor
-    let contract_id = env.register(
-        HamplardContract,
+    fn with_student(&self, balance: i128) -> Address {
+        let student = Address::generate(&self.env);
+        token::StellarAssetClient::new(&self.env, &self.token_id).mint(&student, &balance);
+        student
+    }
+
+    fn with_course(&self, course_id: &str, price: i128) {
+        let client = HamplardContractClient::new(&self.env, &self.contract_id);
+        register_and_approve_course(
+            &self.env,
+            &client,
+            &self.token_id,
+            &self.admin,
+            &self.instructor,
+            course_id,
+            price,
+        );
+    }
+
+    fn into_legacy(self) -> (Env, Address, Address, Address, Address, Address, Address) {
         (
-            &admin, &sec_admin, &treasury, &20u32, &50u32, &1000u32, &17_280u32,
-        ), // 20% fee, 50 courses max, 1000-ledger refund window, 17280-ledger revocation challenge period
-    );
+            self.env,
+            self.contract_id,
+            self.token_id,
+            self.admin,
+            self.sec_admin,
+            self.treasury,
+            self.instructor,
+        )
+    }
+}
 
-    // Deploy mock USDC token
-    let token_admin = Address::generate(&env);
-    let token_id = env
-        .register_stellar_asset_contract_v2(token_admin.clone())
-        .address();
-    let token_client = token::StellarAssetClient::new(&env, &token_id);
-
-    // Fund student with 10,000 USDC (100_000_000_000 stroops)
-    token_client.mint(&student, &100_000_000_000);
-
-    let client = HamplardContractClient::new(&env, &contract_id);
-    client.add_approved_token(&admin, &token_id);
-
-    (
-        env,
-        contract_id,
-        token_id,
-        admin,
-        sec_admin,
-        treasury,
-        instructor,
-    )
+fn setup() -> (Env, Address, Address, Address, Address, Address, Address) {
+    TestEnv::new().into_legacy()
 }
 
 #[track_caller]
@@ -1212,25 +1251,16 @@ fn test_is_enrolled_check() {
 
 #[test]
 fn test_full_lifecycle_enroll_complete_certify() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let fixtures = TestEnv::new();
+    let student = fixtures.with_student(100_000_000_000);
+    fixtures.with_course("COURSE-TAILORING-001", 500_000_000);
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) =
+        fixtures.into_legacy();
     let client = HamplardContractClient::new(&env, &contract_id);
-
-    let student = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
 
     let course_id = String::from_str(&env, "COURSE-TAILORING-001");
     let course_title = String::from_str(&env, "Professional Tailoring");
     let cert_id = String::from_str(&env, "CERT-12345-TAILORING");
-
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-TAILORING-001",
-        500_000_000,
-    );
 
     assert_eq!(client.has_completed(&student, &course_id), None);
 
@@ -4361,7 +4391,7 @@ fn test_add_approved_token_unauthorized_includes_operation() {
     let (env, contract_id, token_id, _admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    let new_token = Address::generate(&env);
+    let new_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
 
     // Instructor tries to add approved token — should panic with operation name
     client.add_approved_token(&instructor, &new_token);
@@ -7396,7 +7426,7 @@ fn test_events_emitted_for_admin_operations() {
     assert_eq!(event_ledger, ledger_before_fee);
 
     // add_approved_token / remove_approved_token
-    let other_token = Address::generate(&env);
+    let other_token = env.register_stellar_asset_contract_v2(Address::generate(&env)).address();
     client.add_approved_token(&admin, &other_token);
     let (event_admin, event_token): (Address, Address) =
         last_event_val(&env, &contract_id, "token_whitelisted")
@@ -13427,7 +13457,9 @@ fn test_set_fee_config_accepts_an_approved_token() {
 fn test_set_fee_config_rejects_an_unapproved_token() {
     let (env, contract_id, _, admin, _, _, _) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
-    let unapproved_token = Address::generate(&env);
+    let unapproved_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
 
     assert!(client
         .try_set_fee_config(&admin, &unapproved_token, &750u32)
