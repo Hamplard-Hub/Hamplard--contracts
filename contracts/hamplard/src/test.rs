@@ -15204,6 +15204,106 @@ fn test_get_course_certificates_empty_for_course_without_issuance() {
     );
 }
 
+#[test]
+fn test_certificate_index_pages_for_courses_and_students() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CERT-PAGE-ONE",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CERT-PAGE-TWO",
+        100_000_000,
+    );
+
+    let student = Address::generate(&env);
+    enroll_and_certify(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &student,
+        "COURSE-CERT-PAGE-ONE",
+        "CERT-CERT-PAGE-ONE",
+    );
+    enroll_and_certify(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &student,
+        "COURSE-CERT-PAGE-TWO",
+        "CERT-CERT-PAGE-TWO",
+    );
+    let another_student = Address::generate(&env);
+    enroll_and_certify(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &another_student,
+        "COURSE-CERT-PAGE-ONE",
+        "CERT-CERT-PAGE-ONE-SECOND",
+    );
+
+    let course_one = String::from_str(&env, "COURSE-CERT-PAGE-ONE");
+    let course_two = String::from_str(&env, "COURSE-CERT-PAGE-TWO");
+    let cert_one = String::from_str(&env, "CERT-CERT-PAGE-ONE");
+    let cert_two = String::from_str(&env, "CERT-CERT-PAGE-TWO");
+    let cert_one_second = String::from_str(&env, "CERT-CERT-PAGE-ONE-SECOND");
+
+    assert_eq!(
+        client
+            .get_course_certificates_page(&course_one, &0, &1)
+            .get(0)
+            .unwrap(),
+        cert_one
+    );
+    assert_eq!(
+        client
+            .get_course_certificates_page(&course_one, &1, &1)
+            .get(0)
+            .unwrap(),
+        cert_one_second
+    );
+    assert_eq!(
+        client
+            .get_course_certificates_page(&course_two, &0, &1)
+            .get(0)
+            .unwrap(),
+        cert_two
+    );
+    assert_eq!(
+        client
+            .get_student_certificates_page(&student, &0, &1)
+            .get(0)
+            .unwrap(),
+        cert_one
+    );
+    assert_eq!(
+        client
+            .get_student_certificates_page(&student, &1, &1)
+            .get(0)
+            .unwrap(),
+        cert_two
+    );
+    assert!(client
+        .get_student_certificates_page(&student, &2, &1)
+        .is_empty());
+}
+
 // ============================================================
 // ISSUE #414 — Student certificate index & pagination
 // ============================================================
