@@ -195,7 +195,6 @@ impl From<Error> for soroban_sdk::Error {
         soroban_sdk::Error::from_contract_error(e as u32)
     }
 }
-mod events;
 mod errors;
 mod fees;
 mod enrollment;
