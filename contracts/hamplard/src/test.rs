@@ -24990,3 +24990,5 @@ fn test_re_enroll_when_course_price_changed_returns_invalid_price_error() {
         )))
     );
 }
+#[path = "tests/mod.rs"]
+mod tests;
