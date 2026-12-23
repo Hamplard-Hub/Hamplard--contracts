@@ -183,6 +183,13 @@ impl From<Error> for soroban_sdk::Error {
     }
 }
 mod events;
+mod errors;
+mod fees;
+mod enrollment;
+mod certificates;
+mod admin;
+
+pub use types::*;
 // Embed version and source metadata into the deployed Wasm so operators can
 // identify which build is live after an upgrade.
 soroban_sdk::contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
@@ -3279,66 +3286,6 @@ impl HamplardContract {
         env.events().publish(
             (Symbol::new(&env, "content_hash_updated"), course_id.clone()),
             (course_id, caller, content_hash),
-        );
-    }
-
-    /// Set or update the maximum number of certificates for a course.
-    ///
-    /// Enforces a hard limit on certificate issuance to prevent credential dilution.
-    /// Once the course reaches this limit, issue_certificate() will reject further
-    /// issuance attempts.
-    ///
-    /// Only the course instructor or the platform admin may call this.
-    /// The course must not be Archived.
-    ///
-    /// # Arguments
-    /// - `caller`       — instructor or admin address (must sign)
-    /// - `course_id`    — the course whose certificate limit is being set
-    /// - `max_certs`    — optional maximum number of certificates. Pass None to remove the limit
-    pub fn set_max_certificates(
-        env: Env,
-        caller: Address,
-        course_id: String,
-        max_certs: Option<u32>,
-    ) {
-        caller.require_auth();
-
-        let mut course = Self::get_course_internal(&env, &course_id)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
-
-        let is_admin = Self::is_admin(&env, &caller);
-        let is_instructor = caller == course.instructor;
-
-        if !is_admin && !is_instructor {
-            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
-        }
-
-        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
-            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
-        }
-
-        if course.status == CourseStatus::Archived {
-            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
-        }
-
-        // Validate: if setting a limit, it must be at least as high as the current
-        // live (net-active) certificate count — issued minus already-revoked.
-        if let Some(limit) = max_certs {
-            let live_certs = course
-                .certificates_issued
-                .saturating_sub(course.certificates_revoked);
-            if limit < live_certs {
-                soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
-            }
-        }
-
-        course.max_certificates = max_certs;
-        course.last_updated_ledger = env.ledger().sequence();
-        Self::persist_course(&env, &course_id, &course);
-
-        env.events().publish(
-            (Symbol::new(&env, "max_certificates_set"), course_id.clone()),
-            (course_id, caller, max_certs),
         );
     }
 
@@ -8705,120 +8652,6 @@ impl HamplardContract {
         } else {
             None
         }
-    }
-
-    /// Return the verification status of a certificate without exposing private
-    /// certificate data.
-    ///
-    /// A challenged revocation reports `Disputed` and remains unresolved until
-    /// an admin calls `resolve_revocation_challenge()`.
-    pub fn get_certificate_status(env: Env, certificate_id: String) -> CertificateStatus {
-        let certificate_key = DataKey::Certificate(certificate_id.clone());
-        let Some(cert) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Certificate>(&certificate_key)
-        else {
-            return CertificateStatus::NotFound;
-        };
-        Self::extend_persistent_ttl_if_exists(&env, &certificate_key);
-        let challenge_key = DataKey2::RevocationChallenge(certificate_id.clone());
-        Self::extend_persistent_ttl_if_exists(&env, &challenge_key);
-
-        let current_ledger = env.ledger().sequence();
-        if cert
-            .expires_at_ledger
-            .is_some_and(|expiry| current_ledger >= expiry)
-        {
-            return CertificateStatus::Expired;
-        }
-
-        if cert.revoked {
-            if env.storage().persistent().has(&challenge_key) {
-                return CertificateStatus::Disputed;
-            }
-
-            if cert
-                .revocation_deadline
-                .is_some_and(|deadline| current_ledger < deadline)
-            {
-                return CertificateStatus::Valid;
-            }
-            return CertificateStatus::Revoked;
-        }
-
-        if cert.revoked {
-            match cert.revocation_deadline {
-                Some(deadline) if env.ledger().sequence() < deadline => {}
-                _ => return CertificateStatus::Revoked,
-            }
-        }
-        CertificateStatus::Valid
-    }
-
-    /// Verify that a certificate is valid and has no unresolved revocation.
-    pub fn verify_certificate(env: Env, certificate_id: String) -> bool {
-        let key = DataKey::Certificate(certificate_id.clone());
-        let is_valid =
-            Self::get_certificate_status(env.clone(), certificate_id) == CertificateStatus::Valid;
-        if is_valid {
-            env.storage().persistent().extend_ttl(
-                &key,
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
-        }
-        is_valid
-    }
-
-    /// Verify both the validity and the ownership of a certificate without
-    /// returning any private certificate data (#420).
-    ///
-    /// A third party can use this to confirm that a presented certificate is
-    /// valid *and* belongs to the student presenting it, without the auth that
-    /// `get_certificate()` requires. Returns `false` for unknown, revoked,
-    /// expired or mismatched certificates.
-    pub fn verify_certificate_for(
-        env: Env,
-        certificate_id: String,
-        student: Address,
-    ) -> bool {
-        let key = DataKey::Certificate(certificate_id.clone());
-        let Some(cert) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Certificate>(&key)
-        else {
-            return false;
-        };
-        cert.student == student
-            && Self::get_certificate_status(env, certificate_id) == CertificateStatus::Valid
-    }
-
-    /// Permissionlessly extend the persistent storage TTL of an existing
-    /// certificate entry.
-    ///
-    /// Anyone (student, issuer, verifier, or keeper) can call this function
-    /// to keep a certificate live in persistent state and prevent archival
-    /// after the initial ~6.3M-ledger (~1 year) TTL window.
-    ///
-    /// Panics with `Error::CertificateError` if the certificate does not exist
-    /// in live persistent storage.
-    pub fn extend_certificate_ttl(env: Env, certificate_id: String) {
-        let key = DataKey::Certificate(certificate_id.clone());
-        let challenge_key = DataKey2::RevocationChallenge(certificate_id);
-        if !env.storage().persistent().has(&key) {
-            soroban_sdk::panic_with_error!(&env, Error::CertificateError);
-        }
-        env.storage()
-            .instance()
-            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
-        env.storage().persistent().extend_ttl(
-            &key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-        Self::extend_persistent_ttl_if_exists(&env, &challenge_key);
     }
 
     /// Return a page of registered course IDs from the on-chain catalog.
