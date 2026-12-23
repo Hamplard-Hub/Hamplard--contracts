@@ -180,6 +180,14 @@ pub enum Error {
     TreasuryUpdatePending = 78,
     InvalidCheckpoint = 79,
     CheckpointsIncomplete = 80,
+    DisputeNotFound = 79,
+    DisputeAlreadyExists = 80,
+    DisputeNotOpen = 81,
+    InvalidDisputeReason = 82,
+    InvalidLanguageCode = 83,
+    PreviewEnrollmentNotActive = 84,
+    PreviewEnrollmentExpired = 85,
+    PreviewConfigNotFound = 86,
 }
 
 impl From<Error> for soroban_sdk::Error {
@@ -284,6 +292,84 @@ pub struct ArbitrationCase {
     pub opened_at_ledger: u32,
     /// Current status of the case.
     pub status: DisputeStatus,
+}
+
+/// A quality dispute raised by a student about a course.
+/// Admins can resolve with an instructor warning or refund.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct Dispute {
+    /// Unique dispute ID (e.g., "DISP-123456")
+    pub id: String,
+    /// Student who raised the dispute
+    pub student: Address,
+    /// Course being disputed
+    pub course_id: String,
+    /// Content hash (IPFS or similar) for the reason
+    pub reason_hash: BytesN<32>,
+    /// Ledger sequence when dispute was opened
+    pub opened_at_ledger: u32,
+    /// Dispute lifecycle status
+    pub status: DisputeStatusQuality,
+    /// Resolution details when resolved
+    pub resolution: Option<DisputeResolution>,
+    /// Instructor who is the subject of the dispute
+    pub instructor: Address,
+}
+
+/// Lifecycle status of a quality dispute.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DisputeStatusQuality {
+    /// Awaiting admin resolution
+    Open,
+    /// Admin has reviewed and taken action
+    Resolved,
+    /// Dispute closed after resolution
+    Closed,
+}
+
+/// Resolution outcome for a dispute.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub enum DisputeResolution {
+    /// Admin issued a warning to the instructor
+    InstructorWarning {
+        issued_at_ledger: u32,
+        warning_count: u32,
+    },
+    /// Admin refunded the student
+    StudentRefund {
+        refund_amount: i128,
+        refund_issued_at_ledger: u32,
+    },
+}
+
+/// Preview enrollment configuration for a course.
+/// Allows students to sample content before full enrollment.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PreviewConfig {
+    /// Whether preview enrollment is enabled for this course
+    pub enabled: bool,
+    /// How long preview access is valid (in ledgers)
+    pub preview_duration_ledgers: u32,
+    /// What percentage of content is accessible in preview (0-10000 bps = 0-100%)
+    pub preview_access_bps: u32,
+}
+
+/// A preview enrollment record (temporary access before full enrollment).
+#[contracttype]
+#[derive(Clone)]
+pub struct PreviewEnrollment {
+    /// The student previewing the course
+    pub student: Address,
+    /// The course being previewed
+    pub course_id: String,
+    /// When the preview started
+    pub started_at_ledger: u32,
+    /// When the preview expires
+    pub expires_at_ledger: u32,
 }
 
 /// Configuration for risk-based fee surcharges.
@@ -547,6 +633,8 @@ pub struct Course {
     pub paused_by: PausedBy,
     /// Number of progress checkpoints configured for this course (`0` = disabled).
     pub total_checkpoints: u32,
+    /// Optional ISO 639-1 language code (e.g., "en", "es", "fr")
+    pub language: Option<String>,
 }
 
 /// An enrollment record — one per student per course
@@ -1091,6 +1179,28 @@ pub enum DataKey2 {
     /// Optional 32-byte review note hash recorded by an approver or admin
     /// on `approve_course_with_note` or `reject_course_with_note`.
     CourseReviewNoteHash(String),
+    /// Counter for generating unique dispute IDs
+    DisputeCounter,
+    /// Dispute record by dispute ID
+    QualityDispute(String),
+    /// Disputes indexed by (student, course_id) for fast lookup
+    StudentCourseDispute(Address, String),
+    /// Preview enrollment configuration by course ID
+    PreviewConfig(String),
+    /// Preview enrollment record by (student, course_id)
+    PreviewEnrollment(Address, String),
+    /// Warning count per instructor for quality disputes
+    InstructorWarningCount(Address),
+    /// Index of courses by category for discovery
+    CoursesByCategory(String),
+    /// Index of courses by language for filtering
+    CoursesByLanguage(String),
+    /// Decimal precision of an approved token (#705)
+    ApprovedTokenDecimals(Address),
+    /// Arbitration case counter for generating unique case IDs
+    ArbitrationCaseCounter,
+    /// Total hot enrollment statistics per course
+    CourseStats(String),
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
@@ -1283,6 +1393,22 @@ impl HamplardContract {
     /// the platform default fee plus all risk surcharges combined
     const MAX_FEE_BPS: u32 = 10_000;
     const DEFAULT_FEE_PCT: u32 = 20;
+    /// Maximum length of an ISO 639-1 language code (should be 2, plus room for future)
+    const MAX_LANGUAGE_CODE_LEN: u32 = 10;
+    /// Default preview enrollment duration in ledgers (~1 day at 5s/ledger = ~17,280 ledgers)
+    const DEFAULT_PREVIEW_DURATION_LEDGERS: u32 = 17_280;
+    /// Default preview content access percentage in basis points (20% = 2000 bps)
+    const DEFAULT_PREVIEW_ACCESS_BPS: u32 = 2000;
+    /// Maximum number of warnings before auto-pausing an instructor's courses
+    const MAX_INSTRUCTOR_WARNING_COUNT: u32 = 3;
+    /// Maximum length of a dispute reason (stored as hash, so this is max hash size)
+    const MAX_DISPUTE_REASON_SIZE: usize = 32;
+    /// Maximum number of course tags
+    const MAX_COURSE_TAGS: u32 = 10;
+    /// Maximum length of an individual tag
+    const MAX_TAG_LENGTH: u32 = 32;
+    /// Threshold for circuit breaker (number of consecutive enrollment failures before auto-pause)
+    const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 
     // ----------------------------------------------------------
     // INIT
