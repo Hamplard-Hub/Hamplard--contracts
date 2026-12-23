@@ -80,7 +80,7 @@ mod content_history;
 pub use content_history::{ContentRevision, EnrollmentContentVersions};
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, token, Address, BytesN, Env,
+    contract, contracterror, contractimpl, contracttype, token, Address, Bytes, BytesN, Env,
     IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
 };
 
@@ -206,6 +206,8 @@ mod admin;
 soroban_sdk::contractmeta!(key = "version", val = "0.1.0");
 soroban_sdk::contractmeta!(key = "repo", val = "https://github.com/Hamplard-Hub/Hamplard--contracts");
 
+// HamplardError has been merged into the unified Error enum.
+// Error::CourseNotActive = 20, Error::TokenNotApproved = 77.
 /// Number of ledgers to extend the instance TTL by on user activity.
 const INSTANCE_TTL_EXTEND: u32 = 100_000;
 /// Threshold below which the instance TTL is extended.
