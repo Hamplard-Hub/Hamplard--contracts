@@ -436,6 +436,9 @@ pub struct Course {
     /// (0.01 USDC to 100,000 USDC) — enforced at registration to catch
     /// prices accidentally entered in the wrong unit.
     pub price: i128,
+    /// A scheduled price replacement. It is applied at or after its ledger.
+    pub pending_price: Option<i128>,
+    pub pending_price_effective_ledger: Option<u32>,
     /// Platform fee percentage (0-100). Remainder goes to instructor.
     /// e.g. platform_fee_percent = 20 → instructor gets 80%
     pub platform_fee_percent: u32,
@@ -1830,6 +1833,8 @@ impl HamplardContract {
             id: course_id.clone(),
             instructor: instructor.clone(),
             price,
+            pending_price: None,
+            pending_price_effective_ledger: None,
             platform_fee_percent: fee,
             token,
             total_enrollments: 0,
@@ -2847,6 +2852,69 @@ impl HamplardContract {
             ),
             (pending.address, pending.effective_ledger, admin1, admin2),
         );
+    }
+
+    /// Schedule a course price change with the mandatory notice period.
+    ///
+    /// The instructor or an admin may schedule a valid price. The current price
+    /// remains in force until `effective_ledger`; reads and enrollment paths
+    /// apply the change lazily once that ledger is reached.
+    pub fn schedule_price_change(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        new_price: i128,
+        effective_ledger: u32,
+    ) -> PendingPriceChange {
+        caller.require_auth();
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| panic!("course not found"));
+        if !Self::is_admin(&env, &caller) && caller != course.instructor {
+            panic!("unauthorized");
+        }
+        if !Self::is_admin(&env, &caller)
+            && Self::is_instructor_frozen_internal(&env, &course.instructor)
+        {
+            panic!("instructor is frozen");
+        }
+        if course.status == CourseStatus::Archived {
+            panic!("cannot update archived course");
+        }
+        if new_price < 0
+            || (new_price != 0
+                && (new_price < Self::MIN_COURSE_PRICE_STROOPS
+                    || new_price > Self::MAX_COURSE_PRICE_STROOPS))
+        {
+            panic!("price is outside the expected USDC precision range");
+        }
+        let minimum = env
+            .ledger()
+            .sequence()
+            .checked_add(Self::MIN_PRICE_CHANGE_NOTICE_LEDGERS)
+            .unwrap_or(u32::MAX);
+        if effective_ledger < minimum {
+            panic!("price change notice period has not elapsed");
+        }
+        let pending = PendingPriceChange {
+            new_price,
+            effective_ledger,
+        };
+        env.storage().persistent().set(
+            &DataKey::Course(course_id.clone()),
+            &Course {
+                pending_price: Some(pending.new_price),
+                pending_price_effective_ledger: Some(pending.effective_ledger),
+                ..course
+            },
+        );
+        env.events().publish(
+            (
+                Symbol::new(&env, "price_change_scheduled"),
+                course_id.clone(),
+            ),
+            (course_id, new_price, effective_ledger, caller),
+        );
+        pending
     }
 
     /// Instructor or admin updates course details (e.g. price, capacity).
@@ -9039,7 +9107,19 @@ impl HamplardContract {
 
 
 
-
+    fn get_course_internal(env: &Env, course_id: &String) -> Option<Course> {
+        if let Some(course) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Course>(&DataKey::Course(course_id.clone()))
+        {
+            return Some(Self::merge_course_stats(env, course_id, course));
+        }
+        env.storage()
+            .persistent()
+            .get::<DataKey, Course>(&DataKey::ArchivedCourse(course_id.clone()))
+            .map(|course| Self::merge_course_stats(env, course_id, course))
+    }
 
 
 
