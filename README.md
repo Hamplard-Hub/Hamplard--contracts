@@ -725,7 +725,7 @@ stellar keys generate --global my-account --network testnet
 stellar keys fund my-account --network testnet
 ```
 
-> **Toolchain pinning** — `rust-toolchain.toml` pins Rust to `1.96.0` and
+> **Toolchain pinning** — `rust-toolchain.toml` pins Rust to `1.88.0` and
 > `soroban-sdk` is pinned to `=22.0.11` in `Cargo.toml`. Together with
 > `Cargo.lock` this guarantees identical builds across machines and CI.
 > When upgrading the SDK, update both files together.
@@ -744,11 +744,16 @@ cargo check
 
 ## Running Tests
 
+Tests are run from the workspace root against the `hamplard` package using the
+pinned toolchain declared in `rust-toolchain.toml`:
+
 ```bash
-cargo test
-cargo test -- --nocapture          # with output
-cargo test test_full_lifecycle     # single test
+cargo test -p hamplard --no-fail-fast
+cargo test -p hamplard --no-fail-fast -- --nocapture   # with output
+cargo test -p hamplard --no-fail-fast test_full_lifecycle   # single test
 ```
+
+Equivalently, from `contracts/hamplard`, run `make test`.
 
 Expected: the full suite passes. `cargo test` prints one `ok` line per test
 and a final `test result: ok.` summary (300+ tests).

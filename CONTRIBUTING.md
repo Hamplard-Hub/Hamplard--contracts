@@ -11,8 +11,10 @@ test must be updated only for intentional, reviewed changes.
 
 ## Running tests
 
+Tests use the toolchain pinned in `rust-toolchain.toml` (currently `1.88.0`):
+
 ```bash
-cargo test
+cargo test -p hamplard --no-fail-fast
 # or, from the contract crate:
 cd contracts/hamplard
 make test
@@ -28,7 +30,7 @@ artifacts (`target/`, `*.optimized.wasm`, `.stellar/`, etc.) — they are covere
 authorization traces for test scenarios. They are **not committed**:
 
 - The directory is gitignored (`/contracts/hamplard/test_snapshots/`).
-- `cargo test` / `make test` must never modify tracked files; snapshots are regenerated
+- `cargo test -p hamplard --no-fail-fast` / `make test` must never modify tracked files; snapshots are regenerated
   locally only when you explicitly choose to.
 - CI fails if `git status` shows snapshot changes after a test run.
 
