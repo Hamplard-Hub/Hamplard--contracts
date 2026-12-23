@@ -1007,6 +1007,17 @@ pub struct CourseStats {
 /// Frozen storage-key namespace. Never add, move, or rename variants here:
 /// those changes alter on-chain key encoding and can orphan existing data.
 /// Add new keys to [`DataKey2`] (or a new `DataKey3` when `DataKey2` is full).
+/// Primary on-chain storage key enum (**FROZEN**).
+///
+/// # Storage Key Split Rule
+/// - **`DataKey` is frozen.** Do not add new variants here (Soroban enforces a
+///   50-variant limit per `#[contracttype]` enum).
+/// - **Add all new storage keys to [`DataKey2`]** (or introduce `DataKey3` once
+///   `DataKey2` reaches the variant limit).
+/// - **Never move, rename, or change the payload types of any existing variant.**
+///   Soroban encodes `#[contracttype]` enum variants by their variant name and
+///   payload in XDR; moving or renaming a variant silently changes its on-chain
+///   key encoding and orphans existing deployed storage entries.
 #[contracttype]
 pub enum DataKey {
     /// Course record by course ID
@@ -1163,8 +1174,15 @@ pub struct LearningPathCertificate {
     pub issued_by: Address,
 }
 
-/// Overflow keys split out to avoid the #[contracttype] variant-count limit.
-/// Rule: Append only, never rename or reorder existing variants (on-chain keys depend on variant names).
+/// Overflow on-chain storage key enum for new storage keys.
+///
+/// # Storage Key Split Rule
+/// - **[`DataKey`] is frozen.** All new storage keys must be added to `DataKey2`
+///   (and once `DataKey2` reaches Soroban's 50-variant `#[contracttype]` limit,
+///   introduce `DataKey3`).
+/// - **Never move, rename, or change the payload types of any existing variant**
+///   between `DataKey`, `DataKey2`, or any future key enum. Doing so silently
+///   changes the on-chain XDR key encoding and orphans existing deployed data.
 #[contracttype]
 pub enum DataKey2 {
     /// Maximum pending courses per instructor limit
@@ -13495,3 +13513,6 @@ mod instructor_verification_tests;
 
 #[cfg(test)]
 mod instructor_registry_migration_tests;
+
+#[cfg(test)]
+mod data_key_encoding_tests;
