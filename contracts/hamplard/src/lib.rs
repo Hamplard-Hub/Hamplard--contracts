@@ -5370,8 +5370,8 @@ impl HamplardContract {
     /// - `amount`      — amount to withdraw in stroops; must be > 0
     /// - `destination` — recipient address
     ///
-    /// Rejects `amount <= 0` with a clear message before attempting the
-    /// token transfer, consistent with `withdraw_earnings()`. (#236)
+    /// Rejects `amount <= 0` with `Error::InvalidWithdrawal` before attempting
+    /// the token transfer, consistent with `withdraw_earnings()`. (#236)
     pub fn withdraw_tokens(
         env: Env,
         admin1: Address,
@@ -8324,8 +8324,8 @@ impl HamplardContract {
     }
 
     /// Require that caller is the course instructor or the platform admin.
-    /// Panics with "unauthorized" otherwise. Also enforces the admin-expiry
-    /// rule when the caller is an admin.
+    /// Fails with `Error::Unauthorized` otherwise and enforces the
+    /// `Error::AdminExpired` rule when the caller is an admin.
     fn require_admin_or_instructor(env: &Env, caller: &Address, course: &Course) {
         let is_admin = Self::is_admin(env, caller);
         let is_instructor = caller == &course.instructor;

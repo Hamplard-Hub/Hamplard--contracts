@@ -22632,7 +22632,7 @@ fn test_get_course_terms_preserves_version_snapshots() {
 // ============================================================
 
 #[test]
-#[should_panic(expected = "Error(Contract, #")]
+#[should_panic(expected = "Error(Contract, #39)")]
 fn test_process_refund_rejected_when_enrollment_completed_after_request() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
