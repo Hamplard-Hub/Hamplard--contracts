@@ -13390,7 +13390,7 @@ fn test_issue456_quote_and_deduction_panic_identically_on_overflow() {
     }));
     let deduction_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         env.as_contract(&contract_id, || {
-            HamplardContract::deduct_fee(&env, &token_id, overflow_amount, None, false, false)
+            HamplardContract::deduct_fee(&env, &token_id, overflow_amount, None, false, false, None)
         })
     }));
 
@@ -13454,6 +13454,7 @@ fn test_issue456_course_override_overflow_uses_shared_guard() {
                 Some(10000u32),
                 false,
                 false,
+                None,
             )
         })
     }));
@@ -17541,7 +17542,7 @@ fn test_risk_defaults_and_overflow_match_fee_deduction() {
     assert_eq!(default_quote.risk_surcharge_bps, 0);
     assert_eq!(
         env.as_contract(&contract_id, || {
-            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false, None)
         }),
         (
             amount - default_quote.platform_fee,
@@ -17558,7 +17559,7 @@ fn test_risk_defaults_and_overflow_match_fee_deduction() {
     assert_eq!(quote.platform_fee, amount);
     assert_eq!(
         env.as_contract(&contract_id, || {
-            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false)
+            HamplardContract::deduct_fee(&env, &token_id, amount, None, false, false, None)
         }),
         (0, amount)
     );
@@ -23760,3 +23761,6 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
         assert_eq!(failures, 0);
     });
 }
+
+#[path = "fee_holiday_tests.rs"]
+mod fee_holiday_tests;
