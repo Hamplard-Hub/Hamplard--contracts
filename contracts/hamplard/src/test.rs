@@ -25742,3 +25742,353 @@ fn test_withdraw_all_earnings_co_instructor_shares() {
     assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 0);
     assert_eq!(client.get_instructor_earnings(&co_instructor, &token_id), 0);
 }
+
+/// Assert that a `try_` client call failed with the given typed contract error.
+///
+/// Tests compare the returned error value rather than matching panic text, so
+/// they keep working when messages change.
+fn assert_contract_error<T, C, I, E>(
+    result: Result<Result<T, C>, Result<soroban_sdk::Error, I>>,
+    expected: E,
+) where
+    T: core::fmt::Debug,
+    C: core::fmt::Debug,
+    I: core::fmt::Debug,
+    E: Into<soroban_sdk::Error> + core::fmt::Debug + Copy,
+{
+    match result {
+        Err(Ok(error)) => assert_eq!(error, expected.into(), "expected {expected:?}"),
+        other => panic!("expected contract error {expected:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_enroll_blocked_during_platform_pause() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-001",
+        100_000_000,
+    );
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    client.pause_platform(&admin);
+    assert_contract_error(
+        client.try_enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX),
+        Error::PlatformPaused,
+    );
+}
+
+#[test]
+fn test_batch_enroll_blocked_during_platform_pause() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-001",
+        100_000_000,
+    );
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    client.pause_platform(&admin);
+
+    let courses = Vec::from_array(&env, [String::from_str(&env, "COURSE-001")]);
+    assert_contract_error(
+        client.try_batch_enroll(&student, &courses, &i128::MAX),
+        Error::PlatformPaused,
+    );
+}
+
+// ============================================================
+// ISSUES #258, #302, #304, #305 — Auditable Events & Fee Preview Tests
+// ============================================================
+
+#[test]
+fn test_do_complete_payment_and_preview_payment_fee_are_read_only() {
+    let (env, contract_id, token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    let initial_balance = 1_000_000_000i128;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &initial_balance);
+
+    // Call preview_payment_fee
+    let preview = client.preview_payment_fee(&student, &token_id, &500_000_000i128);
+    assert_eq!(preview.payment_amount, 500_000_000i128);
+
+    // Call do_complete_payment
+    let preview2 = client.do_complete_payment(&student, &token_id, &500_000_000i128);
+    assert_eq!(preview2.payment_amount, 500_000_000i128);
+
+    // Verify student token balance remains unchanged
+    let balance = token::Client::new(&env, &token_id).balance(&student);
+    assert_eq!(balance, initial_balance);
+}
+
+/// Like `set_co_instructor_split`, but returns the `try_` result so callers can
+/// assert on the typed error.
+fn try_set_co_instructor_split(
+    env: &Env,
+    client: &HamplardContractClient,
+    caller: &Address,
+    course_id: &str,
+    split: &[(Address, u32)],
+) -> Result<
+    Result<(), soroban_sdk::ConversionError>,
+    Result<soroban_sdk::Error, soroban_sdk::InvokeError>,
+> {
+    let mut addresses = soroban_sdk::Vec::new(env);
+    let mut shares = soroban_sdk::Vec::new(env);
+    for (address, share_bps) in split {
+        addresses.push_back(address.clone());
+        shares.push_back(*share_bps);
+    }
+    client.try_set_co_instructors(
+        caller,
+        &String::from_str(env, course_id),
+        &addresses,
+        &shares,
+    )
+}
+
+#[test]
+fn test_targeted_auth_init_requires_both_admins() {
+    let env = Env::default();
+    let contract_id = env.register(HamplardContract, ());
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let secondary_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    let args = (
+        admin.clone(),
+        secondary_admin.clone(),
+        treasury.clone(),
+        20u32,
+        50u32,
+        1000u32,
+        17_280u32,
+    );
+    let invoke = MockAuthInvoke {
+        contract: &contract_id,
+        fn_name: "init",
+        args: args.into_val(&env),
+        sub_invokes: &[],
+    };
+    let admin_auth = MockAuth {
+        address: &admin,
+        invoke: &invoke,
+    };
+    let sec_admin_auth = MockAuth {
+        address: &secondary_admin,
+        invoke: &invoke,
+    };
+
+    client.mock_auths(&[admin_auth, sec_admin_auth]).init(
+        &admin,
+        &secondary_admin,
+        &treasury,
+        &20u32,
+        &50u32,
+        &1000u32,
+        &17_280u32,
+    );
+
+    assert_only_auths(&env, &[admin.clone(), secondary_admin.clone()]);
+}
+
+#[test]
+fn test_init_rejects_missing_secondary_admin_auth() {
+    let env = Env::default();
+    let contract_id = env.register(HamplardContract, ());
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let secondary_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    let args = (
+        admin.clone(),
+        secondary_admin.clone(),
+        treasury.clone(),
+        20u32,
+        50u32,
+        1000u32,
+        17_280u32,
+    );
+    let invoke = MockAuthInvoke {
+        contract: &contract_id,
+        fn_name: "init",
+        args: args.into_val(&env),
+        sub_invokes: &[],
+    };
+    let admin_auth = MockAuth {
+        address: &admin,
+        invoke: &invoke,
+    };
+
+    // Missing authorization is rejected by the host, not by a contract error code.
+    let result = client.mock_auths(&[admin_auth]).try_init(
+        &admin,
+        &secondary_admin,
+        &treasury,
+        &20u32,
+        &50u32,
+        &1000u32,
+        &17_280u32,
+    );
+    assert!(result.is_err());
+}
+
+// ============================================================
+// ESCALATION EDGE CASES  (#946)
+// ============================================================
+
+/// Count `dispute_escalated` events emitted by `contract_id` in the most
+/// recent invocation.
+fn count_dispute_escalated_events(env: &Env, contract_id: &Address) -> u32 {
+    let mut seen = 0u32;
+    for (contract, topics, _data) in env.events().all().iter() {
+        if &contract != contract_id {
+            continue;
+        }
+        let sym: Symbol = topics.get(0).unwrap().try_into_val(env).unwrap();
+        if sym == Symbol::new(env, "dispute_escalated") {
+            seen += 1;
+        }
+    }
+    seen
+}
+
+/// #946 — escalating twice for the same enrollment is rejected with
+/// `ArbitrationError`, and the first case and its escrowed fee are untouched.
+#[test]
+fn test_escalate_twice_for_same_enrollment_is_rejected() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let fee_per_case = 5_000_000i128;
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-ARB-946-TWICE",
+        fee_per_case,
+    );
+    let course_id = String::from_str(&env, "COURSE-ARB-946-TWICE");
+    let token_client = token::Client::new(&env, &token_id);
+
+    client.escalate_to_arbitration(&student, &course_id);
+    assert_eq!(count_dispute_escalated_events(&env, &contract_id), 1);
+    let first_case = client.get_arbitration_case(&student, &course_id).unwrap();
+    let balance_after_first = token_client.balance(&student);
+
+    assert_contract_error(
+        client.try_escalate_to_arbitration(&student, &course_id),
+        Error::ArbitrationError,
+    );
+
+    // No second fee was taken and the original case is unchanged.
+    assert_eq!(token_client.balance(&student), balance_after_first);
+    assert_eq!(client.get_total_arbitration_fees(&token_id), fee_per_case);
+    let case_after = client.get_arbitration_case(&student, &course_id).unwrap();
+    assert_eq!(case_after.case_id, first_case.case_id);
+    assert_eq!(case_after.status, DisputeStatus::Open);
+}
+
+/// #946 — a third party who is neither enrolled nor the instructor is rejected
+/// with `Unauthorized`; no case is opened and no fee moves.
+#[test]
+fn test_escalate_by_third_party_is_unauthorized() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-ARB-946-THIRD",
+        5_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-ARB-946-THIRD");
+
+    let outsider = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&outsider, &100_000_000_000);
+    let token_client = token::Client::new(&env, &token_id);
+    let balance_before = token_client.balance(&outsider);
+
+    assert_contract_error(
+        client.try_escalate_to_arbitration(&outsider, &course_id),
+        Error::Unauthorized,
+    );
+
+    assert_eq!(client.get_arbitration_case(&outsider, &course_id), None);
+    assert_eq!(token_client.balance(&outsider), balance_before);
+    assert_eq!(client.get_total_arbitration_fees(&token_id), 0);
+    assert_eq!(count_dispute_escalated_events(&env, &contract_id), 0);
+}
+
+/// #946 — after a refund the active enrollment is archived to history, and a
+/// historical student may still open a dispute. The case opens, the fee is
+/// escrowed, and exactly one `dispute_escalated` event is emitted.
+#[test]
+fn test_escalate_after_refund_opens_case_for_historical_student() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let fee_per_case = 5_000_000i128;
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-ARB-946-REFUND",
+        fee_per_case,
+    );
+    let course_id = String::from_str(&env, "COURSE-ARB-946-REFUND");
+
+    fund_refund_reserve_for_test(&env, &client, &token_id, 1_000_000_000);
+    client.request_refund(&student, &course_id);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+
+    // The refund archived the enrollment: no active record, one in history.
+    assert_eq!(client.get_enrollment(&student, &student, &course_id), None);
+    let history = client.get_enrollment_history(&student, &student, &course_id);
+    assert_eq!(history.len(), 1);
+    assert!(history.get(0).unwrap().is_refunded);
+
+    let token_client = token::Client::new(&env, &token_id);
+    let balance_before = token_client.balance(&student);
+
+    client.escalate_to_arbitration(&student, &course_id);
+
+    let case = client.get_arbitration_case(&student, &course_id).unwrap();
+    assert_eq!(case.status, DisputeStatus::Open);
+    assert_eq!(case.fee_paid, fee_per_case);
+    assert_eq!(
+        token_client.balance(&student),
+        balance_before - fee_per_case
+    );
+    assert_eq!(client.get_total_arbitration_fees(&token_id), fee_per_case);
+    assert_eq!(count_dispute_escalated_events(&env, &contract_id), 1);
+}

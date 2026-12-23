@@ -66,10 +66,15 @@ fn enrollment_counter_budget() {
         assert_eq!(before, after, "enrollment must not rewrite instance data");
         let enrollment = client.get_enrollment(&student, &student, &course).unwrap();
         env.as_contract(&id, || {
-            assert!(!env
-                .storage()
-                .persistent()
-                .has(&DataKey::EnrollmentByRef(enrollment.enrollment_ref)));
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, (Address, String)>(&DataKey::EnrollmentByRef(
+                        enrollment.enrollment_ref.clone()
+                    )),
+                Some((student.clone(), course.clone())),
+                "enrollment must index its reference"
+            );
         });
     }
     assert_eq!(client.get_total_active_enrollments(), 2);
@@ -186,18 +191,18 @@ fn enrollment_counter_increments_on_multiple_students() {
     let (env, id, admin, student, token_id) = setup();
     let client = HamplardContractClient::new(&env, &id);
     let token_client = token::StellarAssetClient::new(&env, &token_id);
-    
+
     client.set_platform_enrollment_cap(&admin, &Some(10));
-    
+
     let course = String::from_str(&env, "BUDGET-ONE");
     client.enroll(&student, &course, &i128::MAX);
     assert_eq!(client.get_total_active_enrollments(), 1);
-    
+
     let student2 = Address::generate(&env);
     token_client.mint(&student2, &1_000_000_000);
     client.enroll(&student2, &course, &i128::MAX);
     assert_eq!(client.get_total_active_enrollments(), 2);
-    
+
     let student3 = Address::generate(&env);
     token_client.mint(&student3, &1_000_000_000);
     client.enroll(&student3, &String::from_str(&env, "BUDGET-TWO"), &i128::MAX);
@@ -209,21 +214,21 @@ fn enrollment_counter_decrements_on_refund() {
     let (env, id, admin, student, token_id) = setup();
     let client = HamplardContractClient::new(&env, &id);
     let token_client = token::StellarAssetClient::new(&env, &token_id);
-    
+
     client.set_platform_enrollment_cap(&admin, &Some(5));
-    
+
     let course = String::from_str(&env, "BUDGET-ONE");
     client.enroll(&student, &course, &i128::MAX);
     assert_eq!(client.get_total_active_enrollments(), 1);
-    
+
     // Fund refund reserve
     let treasury = Address::generate(&env);
     token_client.mint(&treasury, &100_000_000);
     client.fund_refund_reserve(&treasury, &token_id, &100_000_000);
-    
+
     client.request_refund(&student, &course);
     client.process_refund(&admin, &student, &course, &true, &None);
-    
+
     assert_eq!(client.get_total_active_enrollments(), 0);
 }
 
@@ -232,16 +237,16 @@ fn enrollment_cap_enforcement_at_boundary() {
     let (env, id, admin, student, token_id) = setup();
     let client = HamplardContractClient::new(&env, &id);
     let token_client = token::StellarAssetClient::new(&env, &token_id);
-    
+
     client.set_platform_enrollment_cap(&admin, &Some(1));
-    
+
     let course1 = String::from_str(&env, "BUDGET-ONE");
     client.enroll(&student, &course1, &i128::MAX);
     assert_eq!(client.get_total_active_enrollments(), 1);
-    
+
     let student2 = Address::generate(&env);
     token_client.mint(&student2, &1_000_000_000);
-    
+
     // Should fail because cap is reached
     let course2 = String::from_str(&env, "BUDGET-TWO");
     assert!(client.try_enroll(&student2, &course2, &i128::MAX).is_err());
@@ -252,20 +257,20 @@ fn enrollment_cap_enforcement_at_boundary() {
 fn enrollment_counter_unaffected_by_certificate_issuance() {
     let (env, id, admin, student, _) = setup();
     let client = HamplardContractClient::new(&env, &id);
-    
+
     client.set_platform_enrollment_cap(&admin, &Some(5));
-    
+
     let course = String::from_str(&env, "BUDGET-ONE");
     client.enroll(&student, &course, &i128::MAX);
     assert_eq!(client.get_total_active_enrollments(), 1);
-    
+
     // Mark completed
     let evidence = BytesN::from_array(&env, &[3; 32]);
     client.mark_completed(&admin, &student, &course, &Some(evidence));
-    
+
     // Counter should decrement after completion
     assert_eq!(client.get_total_active_enrollments(), 0);
-    
+
     // Issue certificate - should not affect counter
     let enrollment_ref = client
         .get_enrollment(&student, &student, &course)
@@ -289,22 +294,80 @@ fn enrollment_counter_persists_across_ledger_advances() {
     let (env, id, admin, student, token_id) = setup();
     let client = HamplardContractClient::new(&env, &id);
     let token_client = token::StellarAssetClient::new(&env, &token_id);
-    
+
     client.set_platform_enrollment_cap(&admin, &Some(10));
-    
+
     let course1 = String::from_str(&env, "BUDGET-ONE");
     client.enroll(&student, &course1, &i128::MAX);
     assert_eq!(client.get_total_active_enrollments(), 1);
-    
+
     // Advance ledger significantly
-    env.ledger().with_mut(|ledger| ledger.sequence_number += 10_000);
-    
+    env.ledger()
+        .with_mut(|ledger| ledger.sequence_number += 10_000);
+
     // Counter should persist
     assert_eq!(client.get_total_active_enrollments(), 1);
-    
+
     // New enrollment should still increment
     let student2 = Address::generate(&env);
     token_client.mint(&student2, &1_000_000_000);
     client.enroll(&student2, &String::from_str(&env, "BUDGET-TWO"), &i128::MAX);
     assert_eq!(client.get_total_active_enrollments(), 2);
+}
+
+#[test]
+fn enrollment_ref_round_trips_through_get_enrollment_by_ref() {
+    let (env, id, _admin, student, _) = setup();
+    let client = HamplardContractClient::new(&env, &id);
+    let course = String::from_str(&env, "BUDGET-ONE");
+
+    client.enroll(&student, &course, &i128::MAX);
+    let enrollment = client.get_enrollment(&student, &student, &course).unwrap();
+
+    let resolved = client
+        .get_enrollment_by_ref(&enrollment.enrollment_ref)
+        .expect("a new enrollment reference must resolve");
+    assert_eq!(resolved.student, student);
+    assert_eq!(resolved.course_id, course);
+    assert_eq!(resolved.enrollment_ref, enrollment.enrollment_ref);
+
+    assert_eq!(
+        client.get_enrollment_by_ref(&String::from_str(&env, "does-not-exist")),
+        None
+    );
+}
+
+#[test]
+fn re_enroll_indexes_new_ref_and_keeps_old_ref_resolvable() {
+    let (env, id, admin, student, _) = setup();
+    let client = HamplardContractClient::new(&env, &id);
+    let course = String::from_str(&env, "BUDGET-ONE");
+
+    client.enroll(&student, &course, &i128::MAX);
+    let first_ref = client
+        .get_enrollment(&student, &student, &course)
+        .unwrap()
+        .enrollment_ref;
+    client.mark_completed(
+        &admin,
+        &student,
+        &course,
+        &Some(BytesN::from_array(&env, &[4; 32])),
+    );
+
+    client.re_enroll(&student, &course, &i128::MAX);
+    let second_ref = client
+        .get_enrollment(&student, &student, &course)
+        .unwrap()
+        .enrollment_ref;
+    assert_ne!(first_ref, second_ref);
+
+    let current = client.get_enrollment_by_ref(&second_ref).unwrap();
+    assert_eq!(current.enrollment_ref, second_ref);
+    assert_eq!(current.student, student);
+
+    // The archived attempt still resolves, to the archived record.
+    let archived = client.get_enrollment_by_ref(&first_ref).unwrap();
+    assert_eq!(archived.enrollment_ref, first_ref);
+    assert!(archived.completed);
 }
