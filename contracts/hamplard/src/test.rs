@@ -27870,3 +27870,201 @@ fn test_coupon_full_discount_creates_free_enrollment() {
     assert_eq!(enrollment.amount_paid, 0);
     assert_eq!(client.get_total_active_enrollments(), 0);
 }
+
+#[test]
+fn test_issue956_referral_reward_and_withdrawal() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REFERRAL",
+        1_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REFERRAL");
+    let student = Address::generate(&env);
+    let referrer = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+
+    client.set_referral_share_bps(&admin, &2_500u32);
+    assert_eq!(client.get_referral_share_bps(), 2_500);
+
+    client.enroll(&student, &course_id, &i128::MAX, &Some(referrer.clone()));
+
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 800_000);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&treasury), 150_000);
+    assert_eq!(client.get_referral_earnings(&referrer, &token_id), 50_000);
+    assert_eq!(client.get_enrollment(&student, &student, &course_id).unwrap().referrer, Some(referrer.clone()));
+
+    client.withdraw_referral_earnings(&referrer, &token_id, &50_000, &Some(referrer.clone()));
+    assert_eq!(client.get_referral_earnings(&referrer, &token_id), 0);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&referrer), 50_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #79)")]
+fn test_issue956_self_referral_rejected() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-SELFREF",
+        1_000_000,
+    );
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+    client.enroll(
+        &student,
+        &String::from_str(&env, "COURSE-SELFREF"),
+        &i128::MAX,
+        &Some(student.clone()),
+    );
+}
+
+#[test]
+fn test_issue957_subscription_access_renewal_and_enrollment_bypass() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-SUB",
+        5_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-SUB");
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+
+    let plan_id = client.create_subscription_plan(&instructor, &1_000_000, &100u32);
+    assert_eq!(plan_id, 1);
+    let plan = client.get_subscription_plan(&plan_id).unwrap();
+    assert_eq!(plan.instructor, instructor);
+    assert_eq!(plan.price, 1_000_000);
+    assert_eq!(plan.period_ledgers, 100);
+
+    assert!(client.subscribe(&student, &plan_id));
+    let now = env.ledger().sequence();
+    let sub = client.get_subscription(&student, &instructor).unwrap();
+    assert_eq!(sub.expires_at_ledger, now + 100);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 800_000);
+    assert_eq!(token::Client::new(&env, &token_id).balance(&treasury), 200_000);
+
+    assert!(client.enroll(&student, &course_id, &i128::MAX, &None));
+    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(enrollment.amount_paid, 0);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 800_000);
+
+    env.ledger().with_mut(|l| { l.sequence_number += 50; });
+    assert!(client.subscribe(&student, &plan_id));
+    let renewed = client.get_subscription(&student, &instructor).unwrap();
+    assert_eq!(renewed.expires_at_ledger, now + 200);
+}
+
+#[test]
+fn test_issue958_cohort_selection_and_completion_gate() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-COHORT",
+        1_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-COHORT");
+    let now = env.ledger().sequence();
+    let start = now + 20;
+    let end = start + 10;
+    let cohort_id = String::from_str(&env, "COHORT-1");
+    assert!(client.create_cohort(
+        &instructor,
+        &course_id,
+        &cohort_id,
+        &start,
+        &end,
+        &5u32,
+    ));
+    assert_eq!(client.get_course_cohorts(&course_id).len(), 1);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &2_000_000);
+    env.ledger().with_mut(|l| { l.sequence_number = start - 6; });
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.enroll(&student, &course_id, &i128::MAX, &None);
+    }));
+    assert!(rejected.is_err());
+
+    env.ledger().with_mut(|l| { l.sequence_number = start - 1; });
+    assert!(client.enroll(&student, &course_id, &i128::MAX, &None));
+    let enrollment = client.get_enrollment(&student, &student, &course_id).unwrap();
+    assert_eq!(enrollment.cohort_id, Some(cohort_id.clone()));
+
+    let early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.mark_completed(
+            &admin,
+            &student,
+            &course_id,
+            &Some(evidence_hash(&env, "cohort-proof")),
+        );
+    }));
+    assert!(early.is_err());
+
+    env.ledger().with_mut(|l| { l.sequence_number = end; });
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "cohort-proof")),
+    );
+    assert!(client.has_completed(&student, &course_id).unwrap_or(false));
+}
+
+#[test]
+fn test_issue959_enrollment_transfer_respects_policy() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-TRANSFER",
+        1_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-TRANSFER");
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&from, &2_000_000);
+
+    assert!(client.enroll(&from, &course_id, &i128::MAX, &None));
+    client.set_transfer_policy(&instructor, &course_id, &true, &10u32);
+    let policy = client.get_transfer_policy(&course_id).unwrap();
+    assert!(policy.enabled);
+    assert_eq!(policy.max_progress_ledgers, 10);
+
+    assert!(client.transfer_enrollment(&from, &to, &course_id));
+    assert!(!client.is_enrolled(&from, &course_id));
+    assert!(client.is_enrolled(&to, &course_id));
+    let transferred = client.get_enrollment(&to, &to, &course_id).unwrap();
+    assert_eq!(transferred.student, to);
+    assert_eq!(transferred.amount_paid, 1_000_000);
+
+    client.set_transfer_policy(&instructor, &course_id, &false, &10u32);
+    let blocked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.transfer_enrollment(&to, &Address::generate(&env), &course_id);
+    }));
+    assert!(blocked.is_err());
+}
