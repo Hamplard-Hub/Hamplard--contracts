@@ -258,6 +258,7 @@ pub struct Certificate {
 | `EnrollmentStatus` | Enrollment lifecycle view returned by `get_enrollment_status` |
 | `InstructorStats` | Aggregate students, completions, and certificates per instructor |
 | `CertificateStatus` | Public verification state: `NotFound`, `Valid`, `Disputed`, `Revoked`, or `Expired` |
+| `CertificateProof` | Public certificate ID proof fields returned by `get_certificate_proof` |
 
 ### `CourseStatus` state machine
 
@@ -323,10 +324,14 @@ Initialises the contract atomically at deployment time. The admin must sign.
 |---|---|---|
 | `mark_completed(admin, student, course_id, evidence_hash)` | Admin (+ student when `evidence_hash` is `None`) | Mark an enrollment completed |
 | `issue_certificate(admin, student, course_id, certificate_id, course_title, enrollment_reference, expires_at_ledger, instructor_signature)` | Admin | Issue an on-chain certificate after completion |
+| `get_certificate_proof(certificate_id)` | None (read-only) | Return issuer deployment address, course, student, issue ledger, and current verification status in one call; returns `None` for an unknown ID |
+| `get_certificate_status(certificate_id)` | None (read-only) | Return `NotFound`, `Valid`, `Disputed`, `Revoked`, or `Expired` |
 | `revoke_certificate(admin, certificate_id, reason)` | Admin | Start a revocation; an unchallenged revocation becomes permanent after the challenge period |
 | `challenge_revocation(student, certificate_id)` | Certificate holder | Record a dispute before the deadline; the certificate remains unverifiable pending admin review |
 | `resolve_revocation_challenge(admin, certificate_id, uphold_revocation)` | Admin | Uphold the revocation or overturn it and restore the certificate |
 | `bulk_revoke_course_certificates(admin, course_id)` | Admin | Revoke every certificate of a course |
+
+Third-party verifiers can call `get_certificate_proof(certificate_id)` in a single Soroban read-only simulation and inspect `issuer`, `course`, `student`, `issued_at_ledger`, and `status`. `issuer` is the contract deployment address recorded when the certificate was issued (not the course instructor). The method returns `None` if the ID is unknown. A pending, unchallenged revocation remains `Valid` during its challenge period; a challenged revocation is `Disputed`, and a permanent revocation is `Revoked`. `Expired` takes precedence once the certificate's expiry ledger is reached.
 
 ### Arbitration, waitlists, and risk configuration
 
