@@ -23760,3 +23760,6 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
         assert_eq!(failures, 0);
     });
 }
+
+#[path = "completion_rebate_tests.rs"]
+mod completion_rebate_tests;
