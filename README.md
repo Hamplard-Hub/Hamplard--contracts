@@ -322,6 +322,7 @@ Initialises the contract atomically at deployment time. The admin must sign.
 | Function | Signer | Description |
 |---|---|---|
 | `mark_completed(admin, student, course_id, evidence_hash)` | Admin (+ student when `evidence_hash` is `None`) | Mark an enrollment completed |
+| `rate_course(student, course_id, stars, review_hash)` | Student | Rate a completed course 1–5 stars with a review hash; one rating per enrollment, re-rating updates it. Returns the updated `CourseRating` aggregate |
 | `issue_certificate(admin, student, course_id, certificate_id, course_title, enrollment_reference, expires_at_ledger, instructor_signature)` | Admin | Issue an on-chain certificate after completion |
 | `revoke_certificate(admin, certificate_id, reason)` | Admin | Start a revocation; an unchallenged revocation becomes permanent after the challenge period |
 | `challenge_revocation(student, certificate_id)` | Certificate holder | Record a dispute before the deadline; the certificate remains unverifiable pending admin review |
@@ -367,6 +368,7 @@ Initialises the contract atomically at deployment time. The admin must sign.
 | `is_enrolled(student, course_id)` | `bool` |
 | `get_enrollment_status(student, course_id)` | `EnrollmentStatus` |
 | `has_completed(student, course_id)` | `Option<bool>` |
+| `get_course_rating(course_id)` | `CourseRating { count, sum }` — aggregate star ratings from completed students (`{0, 0}` when unrated) |
 | `verify_certificate(certificate_id)` | `bool` — true only when the certificate is valid, unexpired, and has no unresolved revocation dispute (extends TTL when called on-chain for a valid cert) |
 | `extend_certificate_ttl(certificate_id)` | `()` — permissionlessly extends a certificate's persistent storage TTL |
 | `get_platform_fee(admin)` | `u32` — current default fee percentage (permissionless; `admin` is retained for client compatibility and ignored) |

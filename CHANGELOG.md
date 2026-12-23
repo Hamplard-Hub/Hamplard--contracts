@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- On-chain course ratings (#962): `rate_course(student, course_id, stars, review_hash)` lets a student with a completed, non-refunded enrollment rate the course 1–5 stars (other values fail with `Error::InvalidRating`, 79). One rating per enrollment — re-rating updates the stored stars/review hash and adjusts the aggregate sum without increasing the count. `get_course_rating(course_id)` returns the `CourseRating { count, sum }` aggregate (`{0, 0}` when unrated), and each rating emits a `course_rated` event.
+- Also restored compilation of `lib.rs` on this branch: removed declarations of non-existent modules (`types`, `storage`, `errors`, `fees`, `enrollment`, `certificate`, `admin`), a duplicate `EnrollmentStatus` definition, duplicated nested conditions and a duplicated function signature, and added the missing `DataKey2` variants the code already referenced (`ApprovedTokenDecimals`, `PendingCoInstructor`, `PendingCoInstructorList`, `PlatformFeesAccumulated`, `PendingAdminExpiresAt`, `ArbitrationCaseCounter`, `CourseStats`).
+
 ### Storage layout change
 
 - `Course` gains two fields, `total_refunded: i128` and `refund_count: u32`, updated by both refund paths (`process_refund` and `archive_course`) so admins can read per-course refund rates on-chain via `get_course`. `Course` is a `#[contracttype]` struct, so courses stored before this change lack the new keys and will not deserialize against the new type; redeploy fresh, or migrate existing `Course` / `ArchivedCourse` entries before upgrading a live contract.
