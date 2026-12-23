@@ -22,6 +22,17 @@ approximate merge date until a versioned release is tagged.
 
 - Instructor reputation scoring (#978). Completions, refunds, lost arbitration disputes, and course ratings are stored incrementally per instructor. `get_instructor_reputation` is a read-only getter that returns those counters and a deterministic integer score in basis points. Completed students can submit a 1–5 star rating with `rate_course`. The formula is documented in `README.md` and on `compute_instructor_reputation_score`.
 
+### Added
+
+- `get_liability_breakdown(token)` returns the `LiabilityBreakdown` contract type — `instructor_earnings`, `arbitration_fees_held`, `refund_reserve`, `total` — so an admin blocked from sweeping funds can see exactly which liability holds them back. `get_total_arbitration_fees(token)` now reads the same `ArbitrationFeesHeld` counter as the breakdown, so the getters can never disagree. (#919)
+- `contracts/hamplard/src/events.rs::EVENT_TOPIC_NAMES` lists every emitted event topic, mirroring the full catalogue (topic, topics tuple, data tuple) now documented in `docs/event-conventions.md`, together with the naming and payload conventions. `make check-events` (script `contracts/hamplard/scripts/check_event_catalogue.py`) and the `test_event_catalogue_matches_code` test verify that the publish call sites, the topic list and the catalogue stay in sync. (#913)
+
+### Changed
+
+- `withdraw_tokens` now reports a liability-blocked sweep with the dedicated `Error::InsufficientWithdrawalSurplus` (79) instead of the generic `InvalidWithdrawal` (40), which remains the code for malformed amounts such as `amount <= 0`. (#919)
+- Event topics are aligned to one convention (#913): the legacy duplicate `FeeUpdated` publish is removed so `update_default_fee` emits only `default_fee_updated`, whose data tuple is now the canonical `(admin, ledger_seq, old_fee, new_fee)`; `waitlist_ready` is renamed `waitlist_promoted`; `moderator_set`, `moderator_revoked`, `fee_config_removed` and `risk_config_toggled` now publish a data tuple `(actor, subject, ledger_seq)` instead of a bare scalar; and `risk_fee_applied` topics carry the payment token as their primary key (`(topic, token)`), keeping the `RiskFeeApplied` struct payload.
+- Stale module declarations left behind by the earlier lib.rs module-split rollback (`mod types; storage; errors; fees; enrollment; certificate; admin;` and `pub use types::*;`) are removed; the crate had no such files, so it could not compile.
+
 ### Storage layout change
 
 ---

@@ -28876,3 +28876,154 @@ fn test_reputation_formula_overflow_safe_integer_math() {
     assert!(max_ratings <= REPUTATION_MAX_BPS);
     assert!(max_ratings > 0);
 }
+
+// =============================================================================
+// ISSUE #913 — event catalogue tests
+// =============================================================================
+
+/// Every topic emitted by the contract must appear in the catalogue table in
+/// `docs/event-conventions.md`, and the catalogue must not list a topic the
+/// code no longer emits (#913).
+#[test]
+fn test_event_catalogue_matches_code() {
+    let doc = include_str!("../../../docs/event-conventions.md");
+    let mut catalogue: Vec<&str> = Vec::new();
+    for line in doc.lines() {
+        let line = line.trim();
+        let rest = match line.strip_prefix("| `") {
+            Some(rest) => rest,
+            None => continue,
+        };
+        let (name, tail) = match rest.split_once('`') {
+            Some(parts) => parts,
+            None => continue,
+        };
+        // Only catalogue rows: "| `event_name` | ... |"
+        if !tail.trim_start().starts_with('|') {
+            continue;
+        }
+        let valid = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if valid {
+            catalogue.push(name);
+        }
+    }
+
+    assert!(
+        !catalogue.is_empty(),
+        "catalogue extraction found no rows — check docs/event-conventions.md"
+    );
+
+    let mut doc_names = catalogue.clone();
+    doc_names.sort_unstable();
+    doc_names.dedup();
+    assert_eq!(
+        doc_names.len(),
+        catalogue.len(),
+        "catalogue table lists a duplicated topic"
+    );
+
+    let mut code_names: Vec<&str> = crate::events::EVENT_TOPIC_NAMES.to_vec();
+    code_names.sort_unstable();
+    assert_eq!(
+        doc_names, code_names,
+        "docs/event-conventions.md catalogue and crate::events::EVENT_TOPIC_NAMES differ"
+    );
+}
+
+// =============================================================================
+// ISSUE #919 — typed surplus error and liability breakdown tests
+// =============================================================================
+
+/// A sweep blocked only by the refund reserve fails with the dedicated
+/// `Error::InsufficientWithdrawalSurplus` code, and the breakdown getter
+/// reports the reserve as the blocking component (#919).
+#[test]
+#[should_panic(expected = "Error(Contract, #79)")]
+fn test_withdraw_tokens_blocked_by_refund_reserve_reports_breakdown() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, _instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let reserve = 10_000_000i128;
+    fund_refund_reserve_for_test(&env, &client, &token_id, reserve);
+
+    let breakdown = client.get_liability_breakdown(&token_id);
+    assert_eq!(breakdown.refund_reserve, reserve);
+    assert_eq!(breakdown.instructor_earnings, 0);
+    assert_eq!(breakdown.arbitration_fees_held, 0);
+    assert_eq!(breakdown.total, reserve);
+    assert_eq!(client.get_total_liabilities(&token_id), reserve);
+
+    let destination = Address::generate(&env);
+    client.withdraw_tokens(&admin, &sec_admin, &token_id, &(reserve + 1), &destination);
+}
+
+/// All three blocking components are reported independently and add up to the
+/// total liability and the surplus computation (#919).
+#[test]
+fn test_get_liability_breakdown_reports_each_component() {
+    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    // Component 1: un-withdrawn instructor earnings (80% of the price).
+    let share = enroll_one(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-BREAKDOWN-EARN",
+    );
+
+    // Component 2: arbitration fee held for an open dispute.
+    let fee_per_case = 4_000_000i128;
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-BREAKDOWN-ARB",
+        fee_per_case,
+    );
+    client.escalate_to_arbitration(
+        &student,
+        &String::from_str(&env, "COURSE-BREAKDOWN-ARB"),
+    );
+
+    // Component 3: admin-funded refund reserve, plus an unrelated surplus.
+    let reserve = 7_000_000i128;
+    let surplus = 3_000_000i128;
+    fund_refund_reserve_for_test(&env, &client, &token_id, reserve);
+    token::StellarAssetClient::new(&env, &token_id).mint(&contract_id, &surplus);
+
+    let breakdown = client.get_liability_breakdown(&token_id);
+    // The arbitration helper enrolls its student first, so both courses'
+    // instructor shares (80% each) are credited as earnings liabilities.
+    assert_eq!(breakdown.instructor_earnings, share + 800_000_000);
+    assert_eq!(
+        breakdown.instructor_earnings,
+        client.get_outstanding_earnings(&token_id)
+    );
+    assert_eq!(breakdown.arbitration_fees_held, fee_per_case);
+    assert_eq!(breakdown.refund_reserve, reserve);
+    let total = breakdown.instructor_earnings + fee_per_case + reserve;
+    assert_eq!(breakdown.total, total);
+    assert_eq!(client.get_total_liabilities(&token_id), total);
+    assert_eq!(client.get_owed_balance(&token_id), total);
+
+    // Surplus is exactly the contract balance minus the reported total (#919).
+    let balance = token::Client::new(&env, &token_id).balance(&contract_id);
+    assert!(balance >= total + surplus);
+    assert_eq!(client.get_surplus_balance(&token_id), balance - total);
+
+    // Sweeping above the surplus still fails with the dedicated code (#919).
+    let destination = Address::generate(&env);
+    let over_sweep = client.get_surplus_balance(&token_id) + 1;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.withdraw_tokens(&admin, &sec_admin, &token_id, &over_sweep, &destination);
+    }));
+    assert!(res.is_err(), "surplus-blocking sweep must fail");
+}
