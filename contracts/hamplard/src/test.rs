@@ -63,6 +63,41 @@ fn setup() -> (Env, Address, Address, Address, Address, Address, Address) {
     )
 }
 
+fn setup_paused() -> (Env, Address, Address, Address, Address, Address, Address) {
+    let (env, contract_id, token_id, admin, sec_admin, treasury, instructor) = setup();
+    HamplardContractClient::new(&env, &contract_id).pause_platform(&admin);
+    (
+        env,
+        contract_id,
+        token_id,
+        admin,
+        sec_admin,
+        treasury,
+        instructor,
+    )
+}
+
+macro_rules! paused_failure_test {
+    ($test_name:ident, $method:ident $(, $arg:expr)* $(,)?) => {
+        #[test]
+        #[should_panic(expected = "Error(Contract, #30)")]
+        fn $test_name() {
+            let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) =
+                setup_paused();
+            let client = HamplardContractClient::new(&env, &contract_id);
+            let _student = Address::generate(&env);
+            let _course_id = String::from_str(&env, "COURSE-PAUSED-ENTRY");
+            let _certificate_id = String::from_str(&env, "CERTIFICATE-PAUSED-ENTRY");
+            let _content_hash = BytesN::from_array(&env, &[0u8; 32]);
+            let _categories: Vec<String> = Vec::new(&env);
+            let _co_instructors: Vec<Address> = Vec::new(&env);
+            let _co_instructor_shares: Vec<u32> = Vec::new(&env);
+
+            let _ = client.$method($($arg),*);
+        }
+    };
+}
+
 #[track_caller]
 fn assert_only_auths(env: &Env, expected: &[Address]) {
     let auths = env.auths();
@@ -11169,52 +11204,204 @@ fn test_platform_pause_lifecycle_end_to_end() {
     assert!(client.is_enrolled(&student2, &String::from_str(&env, "COURSE-PAUSE-TEST")));
 }
 
+paused_failure_test!(
+    test_set_enrollment_start_ledger_blocked_during_platform_pause,
+    set_enrollment_start_ledger,
+    &_instructor,
+    &_course_id,
+    &None
+);
+paused_failure_test!(
+    test_register_course_blocked_during_platform_pause,
+    register_course,
+    &_instructor,
+    &_course_id,
+    &0i128,
+    &_token_id,
+    &0u32,
+    &None,
+    &_content_hash,
+    &_categories
+);
+paused_failure_test!(
+    test_resubmit_course_blocked_during_platform_pause,
+    resubmit_course,
+    &_instructor,
+    &_course_id
+);
+paused_failure_test!(
+    test_pause_course_blocked_during_platform_pause,
+    pause_course,
+    &_instructor,
+    &_course_id
+);
+paused_failure_test!(
+    test_unpause_course_blocked_during_platform_pause,
+    unpause_course,
+    &_instructor,
+    &_course_id
+);
+paused_failure_test!(
+    test_update_course_blocked_during_platform_pause,
+    update_course,
+    &_instructor,
+    &_course_id,
+    &Some(1i128),
+    &None,
+    &None
+);
+paused_failure_test!(
+    test_clear_course_max_capacity_blocked_during_platform_pause,
+    clear_course_max_capacity,
+    &_instructor,
+    &_course_id
+);
+paused_failure_test!(
+    test_set_enrollment_expiry_blocked_during_platform_pause,
+    set_enrollment_expiry,
+    &_instructor,
+    &_course_id,
+    &Some(1u32)
+);
+paused_failure_test!(
+    test_set_course_expiry_blocked_during_platform_pause,
+    set_course_expiry,
+    &_instructor,
+    &_course_id,
+    &Some(1u32)
+);
+paused_failure_test!(
+    test_set_prerequisite_courses_blocked_during_platform_pause,
+    set_prerequisite_courses,
+    &_instructor,
+    &_course_id,
+    &_categories
+);
+paused_failure_test!(
+    test_update_content_hash_blocked_during_platform_pause,
+    update_content_hash,
+    &_instructor,
+    &_course_id,
+    &_content_hash
+);
+paused_failure_test!(
+    test_set_max_certificates_blocked_during_platform_pause,
+    set_max_certificates,
+    &_instructor,
+    &_course_id,
+    &None
+);
+paused_failure_test!(
+    test_set_co_instructors_blocked_during_platform_pause,
+    set_co_instructors,
+    &_instructor,
+    &_course_id,
+    &_co_instructors,
+    &_co_instructor_shares
+);
+paused_failure_test!(
+    test_accept_co_instructor_blocked_during_platform_pause,
+    accept_co_instructor,
+    &_instructor,
+    &_course_id
+);
+paused_failure_test!(
+    test_enroll_blocked_during_platform_pause,
+    enroll,
+    &_student,
+    &_course_id,
+    &i128::MAX
+);
+paused_failure_test!(
+    test_batch_enroll_blocked_during_platform_pause,
+    batch_enroll,
+    &_student,
+    &_categories,
+    &i128::MAX
+);
+paused_failure_test!(
+    test_re_enroll_blocked_during_platform_pause,
+    re_enroll,
+    &_student,
+    &_course_id,
+    &i128::MAX
+);
+paused_failure_test!(
+    test_withdraw_earnings_blocked_during_platform_pause,
+    withdraw_earnings,
+    &_instructor,
+    &_token_id,
+    &1i128,
+    &None
+);
+paused_failure_test!(
+    test_withdraw_all_earnings_blocked_during_platform_pause,
+    withdraw_all_earnings,
+    &_instructor,
+    &_token_id,
+    &None
+);
+paused_failure_test!(
+    test_expire_enrollment_blocked_during_platform_pause,
+    expire_enrollment,
+    &_student,
+    &_course_id
+);
+paused_failure_test!(
+    test_challenge_revocation_blocked_during_platform_pause,
+    challenge_revocation,
+    &_student,
+    &_certificate_id
+);
+paused_failure_test!(
+    test_finalize_treasury_update_blocked_during_platform_pause,
+    finalize_treasury_update
+);
+paused_failure_test!(
+    test_fund_refund_reserve_blocked_during_platform_pause,
+    fund_refund_reserve,
+    &_student,
+    &_token_id,
+    &1i128
+);
+paused_failure_test!(
+    test_sweep_platform_fees_blocked_during_platform_pause,
+    sweep_platform_fees,
+    &_student,
+    &_token_id
+);
+paused_failure_test!(
+    test_extend_certificate_ttl_blocked_during_platform_pause,
+    extend_certificate_ttl,
+    &_certificate_id
+);
+paused_failure_test!(
+    test_escalate_to_arbitration_blocked_during_platform_pause,
+    escalate_to_arbitration,
+    &_student,
+    &_course_id
+);
+paused_failure_test!(
+    test_join_waitlist_blocked_during_platform_pause,
+    join_waitlist,
+    &_student,
+    &_course_id
+);
+paused_failure_test!(
+    test_leave_waitlist_blocked_during_platform_pause,
+    leave_waitlist,
+    &_student,
+    &_course_id
+);
+
 #[test]
-#[should_panic(expected = "Error(Contract, #30)")]
-fn test_enroll_blocked_during_platform_pause() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
+fn test_unpause_platform_works_while_paused() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup_paused();
     let client = HamplardContractClient::new(&env, &contract_id);
 
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-001",
-        100_000_000,
-    );
+    client.unpause_platform(&admin);
 
-    let student = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-
-    client.pause_platform(&admin);
-    client.enroll(&student, &String::from_str(&env, "COURSE-001"), &i128::MAX);
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #30)")]
-fn test_batch_enroll_blocked_during_platform_pause() {
-    let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
-    let client = HamplardContractClient::new(&env, &contract_id);
-
-    register_and_approve_course(
-        &env,
-        &client,
-        &token_id,
-        &admin,
-        &instructor,
-        "COURSE-001",
-        100_000_000,
-    );
-
-    let student = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
-
-    client.pause_platform(&admin);
-
-    let courses = Vec::from_array(&env, [String::from_str(&env, "COURSE-001")]);
-    client.batch_enroll(&student, &courses, &i128::MAX);
+    assert!(!client.is_platform_paused());
 }
 
 // ============================================================
