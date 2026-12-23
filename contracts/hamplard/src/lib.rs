@@ -987,6 +987,31 @@ pub enum CertificateStatus {
     Disputed,
 }
 
+/// Standard revocation catalogue. Unknown legacy text maps to Other.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RevocationReason {
+    Plagiarism,
+    Error,
+    Fraud,
+    Other,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevocationDetails {
+    pub reason: RevocationReason,
+    pub note_hash: Option<BytesN<32>>,
+}
+
+/// Public verification state plus non-private revocation metadata.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CertificateStatusView {
+    pub status: CertificateStatus,
+    pub revocation: Option<RevocationDetails>,
+}
+
 /// Pending platform treasury update with effective ledger sequence
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -1777,6 +1802,7 @@ pub enum DataKey2 {
     InstructorFeeQueue(Address, u64),
     InstructorFeeQueueBounds(Address),
     AttributedPlatformFees(Address),
+    CertificateRevocationDetails(String),
 }
 
 /// Optional course-management permissions; revenue sharing grants none by default.
@@ -8555,6 +8581,47 @@ impl HamplardContract {
     /// # Panics
     /// - If `reason` is empty or longer than 64 bytes
     pub fn revoke_certificate(env: Env, admin: Address, certificate_id: String, reason: String) {
+        let details = RevocationDetails {
+            reason: Self::classify_revocation(&env, &reason),
+            note_hash: None,
+        };
+        Self::revoke_certificate_internal(env, admin, certificate_id, reason, details);
+    }
+
+    /// Revoke using the standard catalogue and an optional off-chain note commitment.
+    /// Preserves the legacy admin, duplicate, challenge and certificate checks.
+    pub fn revoke_with_reason(
+        env: Env,
+        admin: Address,
+        certificate_id: String,
+        reason: RevocationReason,
+        note_hash: Option<BytesN<32>>,
+    ) {
+        let text = String::from_str(
+            &env,
+            match reason {
+                RevocationReason::Plagiarism => "PLAGIARISM",
+                RevocationReason::Error => "ISSUED_IN_ERROR",
+                RevocationReason::Fraud => "FRAUD",
+                RevocationReason::Other => "OTHER",
+            },
+        );
+        Self::revoke_certificate_internal(
+            env,
+            admin,
+            certificate_id,
+            text,
+            RevocationDetails { reason, note_hash },
+        );
+    }
+
+    fn revoke_certificate_internal(
+        env: Env,
+        admin: Address,
+        certificate_id: String,
+        reason: String,
+        details: RevocationDetails,
+    ) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "revoke_certificate");
         if reason.len() == 0 {
@@ -8580,7 +8647,7 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::CertificateError);
         }
 
-        Self::apply_revocation(&env, &admin, &certificate_id, &reason);
+        Self::apply_revocation(&env, &admin, &certificate_id, &reason, &details);
     }
 
     /// Admin revokes a page of certificates issued for a single course.
@@ -8654,7 +8721,13 @@ impl HamplardContract {
             let certificate_id = certificate_ids
                 .get(i)
                 .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
-            if Self::apply_revocation(&env, &admin, &certificate_id, &reason) {
+            if Self::apply_revocation(
+                &env,
+                &admin,
+                &certificate_id,
+                &reason,
+                &RevocationDetails { reason: Self::classify_revocation(&env, &reason), note_hash: None },
+            ) {
                 revoked_count = revoked_count.checked_add(1).unwrap_or_else(|| {
                     soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
                 });
@@ -8672,6 +8745,18 @@ impl HamplardContract {
         (revoked_count, end)
     }
 
+    fn classify_revocation(env: &Env, text: &String) -> RevocationReason {
+        if text == &String::from_str(env, "PLAGIARISM") {
+            RevocationReason::Plagiarism
+        } else if text == &String::from_str(env, "ISSUED_IN_ERROR") {
+            RevocationReason::Error
+        } else if text == &String::from_str(env, "FRAUD") {
+            RevocationReason::Fraud
+        } else {
+            RevocationReason::Other
+        }
+    }
+
     /// Apply a pending revocation to a single certificate.
     ///
     /// Returns `true` when the certificate was newly flagged as revoked and
@@ -8685,6 +8770,7 @@ impl HamplardContract {
         admin: &Address,
         certificate_id: &String,
         reason: &String,
+        details: &RevocationDetails,
     ) -> bool {
         let certificate_key = DataKey::Certificate(certificate_id.clone());
         let mut cert: Certificate = env
@@ -8709,6 +8795,18 @@ impl HamplardContract {
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
 
         cert.revoked = true;
+        Self::persist(
+            env,
+            &DataKey2::CertificateRevocationDetails(certificate_id.clone()),
+            details,
+        );
+        env.events().publish(
+            (
+                Symbol::new(env, "revocation_reason"),
+                certificate_id.clone(),
+            ),
+            (details.reason.clone(), details.note_hash.clone()),
+        );
 
         // #407 - a revoked certificate no longer counts toward the
         // instructor's track record.
@@ -8852,6 +8950,7 @@ impl HamplardContract {
             cert.revoked_by = None;
             cert.revocation_ledger = None;
             cert.revocation_reason = None;
+            env.storage().persistent().remove(&DataKey2::CertificateRevocationDetails(certificate_id.clone()));
             cert.revocation_deadline = None;
             Self::update_instructor_stats(&env, &cert.instructor, |stats| {
                 stats.total_certificates =
@@ -12143,7 +12242,31 @@ impl HamplardContract {
     ///
     /// A challenged revocation reports `Disputed` and remains unresolved until
     /// an admin calls `resolve_revocation_challenge()`.
-    pub fn get_certificate_status(env: Env, certificate_id: String) -> CertificateStatus {
+    pub fn get_certificate_status(env: Env, certificate_id: String) -> CertificateStatusView {
+        let status = Self::get_certificate_state(env.clone(), certificate_id.clone());
+        let cert = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Certificate>(&DataKey::Certificate(certificate_id.clone()));
+        let revocation = cert.filter(|cert| cert.revoked).map(|cert| {
+            let key = DataKey2::CertificateRevocationDetails(certificate_id);
+            Self::extend_persistent_ttl_if_exists(&env, &key);
+            env.storage()
+                .persistent()
+                .get(&key)
+                .unwrap_or_else(|| RevocationDetails {
+                    reason: cert
+                        .revocation_reason
+                        .map(|text| Self::classify_revocation(&env, &text))
+                        .unwrap_or(RevocationReason::Other),
+                    note_hash: None,
+                })
+        });
+        CertificateStatusView { status, revocation }
+    }
+
+    /// Legacy enum-only verification state; existing verification semantics are unchanged.
+    pub fn get_certificate_state(env: Env, certificate_id: String) -> CertificateStatus {
         let certificate_key = DataKey::Certificate(certificate_id.clone());
         let Some(cert) = env
             .storage()
@@ -12191,7 +12314,7 @@ impl HamplardContract {
     pub fn verify_certificate(env: Env, certificate_id: String) -> bool {
         let key = DataKey::Certificate(certificate_id.clone());
         let is_valid =
-            Self::get_certificate_status(env.clone(), certificate_id) == CertificateStatus::Valid;
+            Self::get_certificate_state(env.clone(), certificate_id) == CertificateStatus::Valid;
         if is_valid {
             env.storage().persistent().extend_ttl(
                 &key,
@@ -12215,7 +12338,7 @@ impl HamplardContract {
             return false;
         };
         cert.student == student
-            && Self::get_certificate_status(env, certificate_id) == CertificateStatus::Valid
+            && Self::get_certificate_state(env, certificate_id) == CertificateStatus::Valid
     }
 
     /// Permissionlessly extend the persistent storage TTL of an existing

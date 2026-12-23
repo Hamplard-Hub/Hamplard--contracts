@@ -40,6 +40,8 @@ approximate merge date until a versioned release is tagged.
 - On-chain course ratings (#962): `rate_course(student, course_id, stars, review_hash)` lets a student with a completed, non-refunded enrollment rate the course 1–5 stars (other values fail with `Error::InvalidRating`, 79). One rating per enrollment — re-rating updates the stored stars/review hash and adjusts the aggregate sum without increasing the count. `get_course_rating(course_id)` returns the `CourseRating { count, sum }` aggregate (`{0, 0}` when unrated), and each rating emits a `course_rated` event.
 - Also restored compilation of `lib.rs` on this branch: removed declarations of non-existent modules (`types`, `storage`, `errors`, `fees`, `enrollment`, `certificate`, `admin`), a duplicate `EnrollmentStatus` definition, duplicated nested conditions and a duplicated function signature, and added the missing `DataKey2` variants the code already referenced (`ApprovedTokenDecimals`, `PendingCoInstructor`, `PendingCoInstructorList`, `PlatformFeesAccumulated`, `PendingAdminExpiresAt`, `ArbitrationCaseCounter`, `CourseStats`).
 
+- Add revocation reason catalogue and optional note commitments. `get_certificate_status` now returns a structured status/metadata view; enum-only callers can migrate to `get_certificate_state`. Stored Certificate encoding is unchanged (#988).
+
 ### Storage layout change
 
 ---
