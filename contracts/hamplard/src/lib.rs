@@ -192,8 +192,6 @@ mod admin;
 pub use types::*;
 // Embed version and source metadata into the deployed Wasm so operators can
 // identify which build is live after an upgrade.
-soroban_sdk::contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
-soroban_sdk::contractmeta!(key = "repo", val = "https://github.com/hamplard/hamplard");
 soroban_sdk::contractmeta!(key = "version", val = "0.1.0");
 soroban_sdk::contractmeta!(key = "repo", val = "https://github.com/Hamplard-Hub/Hamplard--contracts");
 
@@ -934,8 +932,7 @@ pub struct LearningPathCertificate {
 }
 
 /// Overflow keys split out to avoid the #[contracttype] variant-count limit.
-/// `DataKey` is frozen: add new keys here, then to a new `DataKey3` when full.
-/// Never move or rename variants in any storage-key enum.
+/// Rule: Append only, never rename or reorder existing variants (on-chain keys depend on variant names).
 #[contracttype]
 pub enum DataKey2 {
     /// Maximum pending courses per instructor limit
@@ -1008,45 +1005,20 @@ pub enum DataKey2 {
     CourseCount,
     /// Course ID at position `u32` in an instructor's course list (#396).
     InstructorCourseIndex(Address, u32),
-    /// Scheduled end-of-life archive ledger for a course (#1037).
-    ScheduledArchive(String),
-    /// Bounded list of localized `(language, title)` pairs for a certificate (#1038).
-    CertificateLocalizedTitles(String),
-    /// Registered Ed25519 public key used to verify off-chain completion receipts (#1039).
-    InstructorSigningKey(Address),
-    /// Replay-protection marker for a consumed `(instructor, nonce)` completion receipt (#1039).
-    UsedCompletionNonce(Address, u64),
-}
-
-/// A single `(language, title)` entry for a certificate template (#1038).
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct LocalizedTitle {
-    /// BCP-47-style language code (2..=12 ASCII alphanumeric / hyphen chars, e.g. "en", "pt-BR").
-    pub lang: String,
-    /// Localized title string (1..=MAX_COURSE_TITLE_LEN bytes).
-    pub title: String,
-}
-
-/// Rich verification result returning validity alongside primary and localized titles (#1038).
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct CertificateVerification {
-    pub valid: bool,
-    pub course_title: Option<String>,
-    pub localized_titles: Vec<LocalizedTitle>,
-}
-
-/// Off-chain completion receipt signed by an instructor's registered Ed25519 key (#1039).
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct CompletionReceipt {
-    pub student: Address,
-    pub course_id: String,
-    pub instructor: Address,
-    pub nonce: u64,
-    pub evidence_hash: Option<BytesN<32>>,
-    pub expires_at_ledger: u32,
+    /// Cached token decimals for approved tokens.
+    ApprovedTokenDecimals(Address),
+    /// Pending co-instructor invitation for a course.
+    PendingCoInstructor(String, Address),
+    /// List of pending co-instructor addresses for a course.
+    PendingCoInstructorList(String),
+    /// Accumulated platform fees for a token (swept to treasury).
+    PlatformFeesAccumulated(Address),
+    /// Expiration ledger for pending admin transfer.
+    PendingAdminExpiresAt,
+    /// Course statistics (total enrollments, active enrollments, etc.).
+    CourseStats(String),
+    /// Counter for generating unique arbitration case IDs.
+    ArbitrationCaseCounter,
 }
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
