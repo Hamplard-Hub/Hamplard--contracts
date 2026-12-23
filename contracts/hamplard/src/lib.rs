@@ -981,7 +981,15 @@ pub enum DataKey2 {
     CourseCount,
     /// Course ID at position `u32` in an instructor's course list (#396).
     InstructorCourseIndex(Address, u32),
+    /// Optional permission bits for an accepted course co-instructor.
+    CoPermissions(String, Address),
 }
+
+/// Optional course-management permissions; revenue sharing grants none by default.
+pub const CO_PERMISSION_CONTENT: u32 = 1;
+pub const CO_PERMISSION_COMPLETION: u32 = 2;
+pub const CO_PERMISSION_CERTIFICATE: u32 = 4;
+pub const CO_PERMISSION_ALL: u32 = 7;
 
 /// A proposed contract code upgrade awaiting its governance time-lock.
 #[contracttype]
@@ -2956,21 +2964,15 @@ impl HamplardContract {
         let mut course = Self::get_course_internal(&env, &course_id)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
 
-        let is_admin = Self::is_admin(&env, &caller);
-        let is_instructor = caller == course.instructor;
-
-        if !is_admin && !is_instructor {
-            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
-        }
-
-        // One authorization path and one frozen-instructor guard (#639).
-        // A frozen instructor may not alter the content commitment, but an
-        // admin may still update it as an administrative intervention.
-        Self::require_admin_or_instructor(&env, &caller, &course);
-        if !Self::is_admin(&env, &caller)
-            && Self::is_instructor_frozen_internal(&env, &course.instructor)
-        {
-            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        if Self::is_admin(&env, &caller) || caller == course.instructor {
+            Self::require_admin_or_instructor(&env, &caller, &course);
+            if !Self::is_admin(&env, &caller)
+                && Self::is_instructor_frozen_internal(&env, &course.instructor)
+            {
+                soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+            }
+        } else {
+            Self::require_co_permission(&env, &caller, &course_id, &course, CO_PERMISSION_CONTENT);
         }
 
         if course.status == CourseStatus::Archived {
@@ -3167,6 +3169,11 @@ impl HamplardContract {
 
         // Clear the live co-instructor list — new assignments are not active
         // until each address calls accept_co_instructor().
+        for co in course.co_instructors.iter() {
+            env.storage().persistent().remove(
+                &DataKey2::CoPermissions(course_id.clone(), co.address),
+            );
+        }
         course.co_instructors = Vec::new(&env);
         course.last_updated_ledger = env.ledger().sequence();
         Self::persist_course(&env, &course_id, &course);
@@ -3215,6 +3222,78 @@ impl HamplardContract {
             ),
             (course_id, co_instructors, env.ledger().sequence()),
         );
+    }
+
+    /// Replace an accepted co-instructor's optional permissions (1 content,
+    /// 2 completion, 4 certificate). Only the lead instructor may sign; zero
+    /// revokes all permissions. Revenue shares and existing records are unchanged.
+    pub fn set_co_permissions(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        co_instructor: Address,
+        permissions: u32,
+    ) {
+        caller.require_auth();
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        if caller != course.instructor {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+        if Self::is_instructor_frozen_internal(&env, &caller) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+        if permissions & !CO_PERMISSION_ALL != 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCourseInput);
+        }
+        if !course
+            .co_instructors
+            .iter()
+            .any(|co| co.address == co_instructor)
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCoInstructorAddress);
+        }
+        let key = DataKey2::CoPermissions(course_id.clone(), co_instructor.clone());
+        if permissions == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &permissions);
+            env.storage().persistent().extend_ttl(
+                &key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
+        env.events().publish(
+            (Symbol::new(&env, "co_permissions_updated"), course_id),
+            (co_instructor, permissions),
+        );
+    }
+
+    /// Return effective permissions, or zero for nonmembers and legacy records.
+    pub fn get_co_permissions(env: Env, course_id: String, co_instructor: Address) -> u32 {
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        if !course
+            .co_instructors
+            .iter()
+            .any(|co| co.address == co_instructor)
+        {
+            return 0;
+        }
+        let key = DataKey2::CoPermissions(course_id, co_instructor);
+        let permissions = env.storage().persistent().get(&key).unwrap_or(0);
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().extend_ttl(
+                &key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+        }
+        permissions
     }
 
     /// Accept a co-instructor invitation for a course.
@@ -4498,7 +4577,13 @@ impl HamplardContract {
         evidence_hash: Option<BytesN<32>>,
     ) {
         admin.require_auth();
-        Self::require_admin(&env, &admin, "mark_completed");
+        if Self::is_admin(&env, &admin) {
+            Self::require_admin(&env, &admin, "mark_completed");
+        } else {
+            let permission_course = Self::get_course_internal(&env, &course_id)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+            Self::require_co_permission(&env, &admin, &course_id, &permission_course, CO_PERMISSION_COMPLETION);
+        }
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -4727,7 +4812,13 @@ impl HamplardContract {
         instructor_attestation: Option<BytesN<64>>,
     ) -> String {
         admin.require_auth();
-        Self::require_admin(&env, &admin, "issue_certificate");
+        if Self::is_admin(&env, &admin) {
+            Self::require_admin(&env, &admin, "issue_certificate");
+        } else {
+            let permission_course = Self::get_course_internal(&env, &course_id)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+            Self::require_co_permission(&env, &admin, &course_id, &permission_course, CO_PERMISSION_CERTIFICATE);
+        }
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -8354,6 +8445,25 @@ impl HamplardContract {
                     soroban_sdk::panic_with_error!(&env, Error::AdminExpired);
                 }
             }
+        }
+    }
+
+    fn require_co_permission(
+        env: &Env,
+        caller: &Address,
+        course_id: &String,
+        course: &Course,
+        required: u32,
+    ) {
+        if !course.co_instructors.iter().any(|co| &co.address == caller)
+            || Self::get_co_permissions(env.clone(), course_id.clone(), caller.clone()) & required == 0
+        {
+            soroban_sdk::panic_with_error!(env, Error::Unauthorized);
+        }
+        if Self::is_instructor_frozen_internal(env, caller)
+            || Self::is_instructor_frozen_internal(env, &course.instructor)
+        {
+            soroban_sdk::panic_with_error!(env, Error::InstructorFrozen);
         }
     }
 
