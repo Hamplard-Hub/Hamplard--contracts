@@ -8118,6 +8118,175 @@ fn test_get_courses_by_instructor_pagination() {
     assert_eq!(all.len(), 3);
 }
 
+
+// ============================================================
+// ISSUE #996: STUDENT DASHBOARD OVERVIEW GETTER
+// ============================================================
+
+#[test]
+fn test_get_student_overview_multiple_courses_status_and_certificate() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    for id in ["COURSE-OVERVIEW-1", "COURSE-OVERVIEW-2"] {
+        register_and_approve_course(&env, &client, &token_id, &admin, &instructor, id, 100_000_000);
+    }
+
+    // First course: enrolled, completed, and certified.
+    enroll_and_certify(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &student,
+        "COURSE-OVERVIEW-1",
+        "CERT-OVERVIEW-1",
+    );
+    // Second course: enrolled only, still active.
+    let active_id = String::from_str(&env, "COURSE-OVERVIEW-2");
+    client.enroll(&student, &active_id, &i128::MAX);
+
+    let overview = client.get_student_overview(&student, &0u32, &10u32);
+    assert_eq!(overview.len(), 2);
+
+    let completed = overview.get(0).unwrap();
+    assert_eq!(
+        completed.course_id,
+        String::from_str(&env, "COURSE-OVERVIEW-1")
+    );
+    assert_eq!(completed.status, EnrollmentStatus::Completed);
+    assert_eq!(completed.progress_bps, 10_000);
+    assert_eq!(
+        completed.certificate_id,
+        Some(String::from_str(&env, "CERT-OVERVIEW-1"))
+    );
+    assert!(completed.completed_at_ledger.is_some());
+
+    let active = overview.get(1).unwrap();
+    assert_eq!(active.course_id, active_id);
+    assert_eq!(active.status, EnrollmentStatus::Active);
+    assert_eq!(active.progress_bps, 0);
+    assert!(active.certificate_id.is_none());
+    assert!(active.completed_at_ledger.is_none());
+}
+
+#[test]
+fn test_get_student_overview_pagination_and_empty_student() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    // Unknown student: empty page, not a panic.
+    let unknown = Address::generate(&env);
+    assert_eq!(client.get_student_overview(&unknown, &0u32, &10u32).len(), 0);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    let ids = [
+        "COURSE-OVERVIEW-PAGE-1",
+        "COURSE-OVERVIEW-PAGE-2",
+        "COURSE-OVERVIEW-PAGE-3",
+    ];
+    for id in ids.iter() {
+        register_and_approve_course(&env, &client, &token_id, &admin, &instructor, id, 100_000_000);
+        client.enroll(&student, &String::from_str(&env, id), &i128::MAX);
+    }
+
+    let first = client.get_student_overview(&student, &0u32, &2u32);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first.get(0).unwrap().course_id, String::from_str(&env, ids[0]));
+    assert_eq!(first.get(1).unwrap().course_id, String::from_str(&env, ids[1]));
+
+    let second = client.get_student_overview(&student, &2u32, &2u32);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second.get(0).unwrap().course_id, String::from_str(&env, ids[2]));
+
+    // Edge cases: limit == 0, offset past the end, oversized limit clamped.
+    assert_eq!(client.get_student_overview(&student, &0u32, &0u32).len(), 0);
+    assert_eq!(client.get_student_overview(&student, &3u32, &10u32).len(), 0);
+    assert_eq!(
+        client.get_student_overview(&student, &0u32, &u32::MAX).len(),
+        3
+    );
+}
+
+#[test]
+fn test_get_student_overview_re_enroll_does_not_duplicate() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-OVERVIEW-REENROLL",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-OVERVIEW-REENROLL");
+
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "evidence_overview")),
+    );
+    client.re_enroll(&student, &course_id, &i128::MAX);
+
+    // Still a single entry, now reflecting the fresh active enrollment.
+    let overview = client.get_student_overview(&student, &0u32, &10u32);
+    assert_eq!(overview.len(), 1);
+    let entry = overview.get(0).unwrap();
+    assert_eq!(entry.course_id, course_id);
+    assert_eq!(entry.status, EnrollmentStatus::Active);
+    assert_eq!(entry.progress_bps, 0);
+    assert!(entry.certificate_id.is_none());
+}
+
+#[test]
+fn test_get_student_overview_refunded_enrollment() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    fund_refund_reserve_for_test(&env, &client, &token_id, 10_000_000_000);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-OVERVIEW-REFUND",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-OVERVIEW-REFUND");
+
+    client.enroll(&student, &course_id, &i128::MAX);
+    client.request_refund(&student, &course_id);
+    env.mock_all_auths_allowing_non_root_auth();
+    client.process_refund(&admin, &student, &course_id, &true, &None);
+    assert!(!client.is_enrolled(&student, &course_id));
+
+    // The index entry remains and reports the archived refund.
+    let overview = client.get_student_overview(&student, &0u32, &10u32);
+    assert_eq!(overview.len(), 1);
+    let entry = overview.get(0).unwrap();
+    assert_eq!(entry.course_id, course_id);
+    assert_eq!(entry.status, EnrollmentStatus::Refunded);
+    assert_eq!(entry.progress_bps, 0);
+    assert!(entry.certificate_id.is_none());
+}
+
 // ============================================================
 // ISSUE #97: MINIMUM ENROLLMENT DURATION BEFORE MARK_COMPLETED
 // ============================================================

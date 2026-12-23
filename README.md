@@ -405,6 +405,7 @@ Third-party verifiers can call `get_certificate_proof(certificate_id)` in a sing
 | `get_certificate_status(certificate_id)` | `CertificateStatusView { status, revocation }` — reports whether the certificate is valid, disputed, revoked, expired, or missing |
 | `is_enrolled(student, course_id)` | `Option<bool>` |
 | `get_enrollment_status(student, course_id)` | `Option<EnrollmentStatus>` |
+| `get_student_overview(student, offset, limit)` | `Vec<StudentOverviewEntry>` — paginated dashboard rows (course, status, binary progress bps, certificate ID, ledgers) in first-enrollment order; `limit` clamped to 50, empty page past the end |
 | `has_completed(student, course_id)` | `Option<bool>` |
 | `get_course_rating(course_id)` | `CourseRating { count, sum }` — aggregate star ratings from completed students (`{0, 0}` when unrated) |
 | `verify_certificate(certificate_id)` | `bool` — true only when the certificate is valid, unexpired, and has no unresolved revocation dispute (extends TTL when called on-chain for a valid cert) |

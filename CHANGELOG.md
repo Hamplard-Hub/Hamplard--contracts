@@ -12,6 +12,10 @@ approximate merge date until a versioned release is tagged.
 
 - `register_instructor(instructor, profile_hash)` lets instructors register an updatable profile hash and appear in the indexed instructor registry before publishing a course; emits `instructor_registered`. `get_instructor_profile(instructor)` reads the stored hash. (#997)
 
+### Added
+
+- `get_student_overview(student, offset, limit)` (#996): paginated student dashboard getter returning `StudentOverviewEntry` rows (course ID, derived `EnrollmentStatus`, binary `progress_bps`, certificate ID, enrolled/completed ledgers) in first-enrollment order, backed by a new append-only per-student enrollment index (`DataKey2::StudentCourseIndex`/`StudentCourseCount`/`StudentCourseIndexed`) maintained on enroll/re-enroll without duplicates. `limit` is clamped to 50; refunded/expired enrollments report from their archived history record. Enrollments made before the index existed are not backfilled.
+
 ### Fixed
 
 - Pause-blocked state-changing entry points now reject calls while the platform is paused; unpausing remains available.
