@@ -309,6 +309,7 @@ The only initialization path: initializes the contract atomically at deployment 
 | `reject_course(caller, course_id, reason)` / `reject_course_with_note(caller, course_id, reason, review_note_hash)` | Admin or Approver | Move Pending → Rejected |
 | `pause_course(caller, course_id)` / `unpause_course(caller, course_id)` | Lead instructor, Admin, or Moderator | Move Active ↔ Paused |
 | `update_course(caller, course_id, new_price, new_max_capacity, new_capacity_mode)` | Lead instructor or Admin | Update price/capacity/mode and increment the course version. Emits `course_updated` with `(course_id, new_version, caller, old_price, new_price, old_max_capacity, new_max_capacity)`. |
+| `set_course_fee_waiver(admin, course_id, waived)` | Admin | Waive the platform fee, including risk surcharges, for future course enrollments. Pass `false` to restore the course's previous fee rules. |
 | `set_co_instructors(caller, course_id, addresses, shares_bps)` | Lead instructor or Admin | Configure co-instructors before the first enrollment |
 | `set_enrollment_start_ledger` / `set_enrollment_expiry` / `set_course_expiry` | Lead instructor or Admin | Configure enrollment windows |
 | `set_course_min_completion_ledgers(caller, course_id, min_completion_ledgers)` | Lead instructor or Admin | Set per-course minimum completion duration (`0..=MAX_MIN_COMPLETION_LEDGERS`) or `None` to reset to platform default |

@@ -1199,6 +1199,8 @@ pub enum DataKey2 {
     /// when it is resolved, so `get_total_liabilities` protects the funds
     /// outstanding requests will need from `withdraw_tokens`.
     CommittedRefundReserve(Address),
+    /// Explicit fee override in basis points for an unarchived course.
+    CourseFeeOverrideBps(String),
     /// Snapshot of course terms keyed by `(course_id, version)` (#371).
     CourseTerms(String, u32),
     /// Per-instructor set of token addresses in which the instructor currently
@@ -3169,6 +3171,9 @@ impl HamplardContract {
             .persistent()
             .remove(&DataKey::CourseFailureCount(course_id.clone()));
         env.storage()
+            .persistent()
+            .remove(&DataKey2::CourseFeeOverrideBps(course_id.clone()));
+        env.storage()
             .instance()
             .remove(&DataKey2::HighValueCourseApproval(course_id.clone()));
 
@@ -4185,11 +4190,34 @@ impl HamplardContract {
     // ENROLLMENT & PAYMENT
     // ----------------------------------------------------------
 
+    /// Waive the entire platform fee for future payments on a course.
+    /// Passing `false` restores the course's previous fee rules.
+    pub fn set_course_fee_waiver(env: Env, admin: Address, course_id: String, waived: bool) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "set_course_fee_waiver");
+
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+
+        let key = DataKey2::CourseFeeOverrideBps(course_id.clone());
+        if waived {
+            Self::persist(&env, &key, &0u32);
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+        env.events()
+            .publish((Symbol::new(&env, "course_fee_waiver"), course_id), waived);
+    }
+
     /// Quote the payment split for enrolling a student in a course.
     ///
     /// Returns `(price, platform_fee, instructor_share)` using the course's
-    /// token fee configuration, registration-time fee floor, and current risk
-    /// settings, with all fees waived during an active instructor fee holiday.
+    /// fee waiver or its token fee configuration, registration-time fee floor,
+    /// and current risk settings, with all fees waived during an active
+    /// instructor fee holiday.
     pub fn quote_enrollment(env: Env, course_id: String, student: Address) -> (i128, i128, i128) {
         let mut course = Self::get_course_internal(&env, &course_id)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
@@ -4931,7 +4959,7 @@ impl HamplardContract {
             env,
             &course.token,
             course.price,
-            None,
+            Self::course_fee_override_bps(env, course_id),
             Some(course_id.clone()),
             student.clone(),
             is_new_customer,
@@ -10218,14 +10246,21 @@ impl HamplardContract {
     }
 
     fn course_fee_override_bps(env: &Env, course_id: &String) -> Option<u32> {
-        // `platform_fee_percent == 0` means "follow the live token rate";
-        // any other value is an explicit override captured at registration.
+        let key = DataKey2::CourseFeeOverrideBps(course_id.clone());
+        let storage = env.storage().persistent();
+        if let Some(bps) = storage.get::<_, u32>(&key) {
+            storage.extend_ttl(
+                &key,
+                Self::PERSISTENT_TTL_THRESHOLD,
+                Self::PERSISTENT_TTL_EXTEND_TO,
+            );
+            return Some(bps);
+        }
+
+        // Legacy courses store zero when the live token rate applies.
         Self::get_course_internal(env, course_id).and_then(|course| {
-            if course.platform_fee_percent == 0 {
-                None
-            } else {
-                Some(course.platform_fee_percent.saturating_mul(100))
-            }
+            (course.platform_fee_percent != 0)
+                .then(|| course.platform_fee_percent.saturating_mul(100))
         })
     }
 
@@ -11468,11 +11503,7 @@ impl HamplardContract {
     /// (falling back to `DefaultFee`) plus any risk surcharge, capped at
     /// 100%. Shared by `deduct_fee()` and `get_effective_fee_for_payment()`.
     ///
-    /// `course_fee_override_bps` is the course's explicit registration-time
-    /// fee override, if any. It acts as a floor on the live fee. Quotes pass
-    /// `None` because the public quote API is not course-scoped; the charge
-    /// path passes the enrolled course's override. Keeping the floor here
-    /// means every fee multiplication goes through the same overflow guard.
+    /// A course fee floor applies after computing the live fee.
     fn compute_fee_breakdown(
         env: &Env,
         token: &Address,
@@ -11560,8 +11591,7 @@ impl HamplardContract {
     /// - `env`        — the contract environment
     /// - `token`      — the payment token address
     /// - `amount`     — the total payment amount (in stroops)
-    /// - `course_fee_override_bps` — the course's explicit registration-time
-    ///   fee override, if any; used as a floor on the live per-token fee
+    /// - `course_fee_override_bps` — the course's fee waiver or positive fee floor
     /// - `is_new_customer` — whether the student has no prior enrollments
     /// - `is_btc_eth` — whether the token is BTC/ETH (higher volatility)
     ///
@@ -11625,6 +11655,9 @@ impl HamplardContract {
     ) -> (i128, i128, Option<RiskFeeApplied>) {
         if amount <= 0 {
             return (0, 0, None);
+        }
+        if course_fee_override_bps == Some(0) {
+            return (amount, 0, None);
         }
 
         if instructor
