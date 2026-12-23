@@ -27725,3 +27725,148 @@ fn test_approve_course_init_ledger_stored_correctly() {
     assert_eq!(client.get_platform_fee(&admin), 20);
     assert!(ledger_after >= ledger_before);
 }
+
+#[test]
+fn test_coupon_discounts_payment_and_fee_split() {
+    let (env, contract_id, token_id, admin, _, treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 1_000_000_000i128;
+    let discounted = 750_000_000i128;
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COUPON",
+        price,
+    );
+    let course_id = String::from_str(&env, "COUPON");
+    let code = Bytes::from_slice(&env, b"quarter-off");
+    let hash = env.crypto().sha256(&code).to_bytes();
+    let ledger = env.ledger().sequence();
+    client.create_coupon(&instructor, &course_id, &hash, &2_500, &1, &(ledger + 10));
+    client.set_risk_fee_config(&admin, &500, &900_000_000, &0, &0);
+    client.set_risk_config_enabled(&admin, &true);
+
+    let coupon = Some(code);
+    assert_eq!(
+        client.try_enroll(&student, &course_id, &(discounted - 1), &coupon),
+        Err(Ok(Error::InvalidPrice.into())),
+    );
+    assert!(!client.enroll(&student, &course_id, &discounted, &coupon));
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &discounted);
+    assert!(client.enroll(&student, &course_id, &discounted, &coupon));
+    let redemption = (
+        course_id.clone(),
+        student.clone(),
+        ledger,
+        hash,
+        2_500u32,
+        discounted,
+        1u32,
+    );
+    let expected_topics: Vec<Val> =
+        (Symbol::new(&env, "coupon_redeemed"), course_id.clone()).into_val(&env);
+    assert!(env.events().all().iter().any(|(address, topics, data)| {
+        address == contract_id
+            && topics == expected_topics
+            && TryFromVal::try_from_val(&env, &data) == Ok(redemption.clone())
+    }));
+
+    let platform = discounted / 5;
+    let enrollment = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert_eq!(enrollment.amount_paid, discounted);
+    assert_eq!(enrollment.platform_amount, platform);
+    assert_eq!(enrollment.instructor_amount, discounted - platform);
+    let token_client = token::Client::new(&env, &token_id);
+    assert_eq!(token_client.balance(&treasury), platform);
+    assert_eq!(token_client.balance(&student), 0);
+    assert_eq!(
+        client.get_instructor_earnings(&instructor, &token_id),
+        discounted - platform
+    );
+    let course = client.get_course(&course_id).unwrap();
+    assert_eq!(course.price, price);
+    assert_eq!(course.total_earned, discounted);
+
+    let second_student = Address::generate(&env);
+    assert_eq!(
+        client.try_enroll(&second_student, &course_id, &discounted, &coupon),
+        Err(Ok(Error::CouponExhausted.into())),
+    );
+}
+
+#[test]
+fn test_coupon_rejects_wrong_course_and_expires_at_ledger() {
+    let (env, contract_id, token_id, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    let price = 100_000_000;
+    for id in ["COUPON-HOME", "COUPON-OTHER"] {
+        register_and_approve_course(&env, &client, &token_id, &admin, &instructor, id, price);
+    }
+    let course_id = String::from_str(&env, "COUPON-HOME");
+    let other_id = String::from_str(&env, "COUPON-OTHER");
+    let code = Bytes::from_slice(&env, b"course-specific");
+    let hash = env.crypto().sha256(&code).to_bytes();
+    let expires_at = env.ledger().sequence() + 1;
+    assert_eq!(
+        client.try_create_coupon(&student, &course_id, &hash, &500, &1, &expires_at),
+        Err(Ok(Error::Unauthorized.into())),
+    );
+    client.create_coupon(&instructor, &course_id, &hash, &500, &1, &expires_at);
+    assert_eq!(
+        client.try_create_coupon(&instructor, &course_id, &hash, &500, &1, &expires_at),
+        Err(Ok(Error::CouponAlreadyExists.into())),
+    );
+
+    let coupon = Some(code);
+    assert_eq!(
+        client.try_enroll(&student, &other_id, &price, &coupon),
+        Err(Ok(Error::CouponNotFound.into())),
+    );
+    env.ledger()
+        .with_mut(|ledger| ledger.sequence_number = expires_at);
+    assert_eq!(
+        client.try_enroll(&student, &course_id, &price, &coupon),
+        Err(Ok(Error::CouponExpired.into())),
+    );
+}
+
+#[test]
+fn test_coupon_full_discount_creates_free_enrollment() {
+    let (env, contract_id, token_id, admin, _, _, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+    let student = Address::generate(&env);
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COUPON-FREE",
+        100_000_000,
+    );
+    let course_id = String::from_str(&env, "COUPON-FREE");
+    let code = Bytes::from_slice(&env, b"free-enrollment");
+    let hash = env.crypto().sha256(&code).to_bytes();
+    client.create_coupon(
+        &instructor,
+        &course_id,
+        &hash,
+        &10_000,
+        &1,
+        &(env.ledger().sequence() + 1),
+    );
+
+    assert!(client.enroll(&student, &course_id, &0, &Some(code)));
+    let enrollment = client
+        .get_enrollment(&student, &student, &course_id)
+        .unwrap();
+    assert_eq!(enrollment.amount_paid, 0);
+    assert_eq!(client.get_total_active_enrollments(), 0);
+}
