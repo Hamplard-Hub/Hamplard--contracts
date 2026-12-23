@@ -907,6 +907,24 @@ pub struct InstructorStats {
     pub total_certificates: u32,
 }
 
+/// Public reputation view. Stored InstructorStats records keep their original encoding.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstructorStatsView {
+    pub total_students: u32,
+    pub total_completions: u32,
+    pub total_certificates: u32,
+    /// Zero means unverified/revoked; nonzero levels are assigned by the admin.
+    pub verification_level: u32,
+}
+
+/// A distinct key tag avoids changing deployed counters or existing key enums.
+#[contracttype]
+#[derive(Clone)]
+enum InstructorVerificationKey {
+    InstructorVerificationLevel(Address),
+}
+
 /// Hot enrollment and revenue counters for a course, stored separately from
 /// the static `Course` metadata so enrollments do not rewrite the full
 /// `Course` entry.
@@ -2120,6 +2138,7 @@ impl HamplardContract {
                 course.token.clone(),
                 fee,
                 env.ledger().sequence(),
+                Self::instructor_verification_level(&env, &instructor),
             ),
         );
 
@@ -8886,15 +8905,48 @@ impl HamplardContract {
     /// this as `total_completions / total_students`.
     ///
     /// Returns zeroed stats if the instructor has no recorded activity yet.
-    pub fn get_instructor_stats(env: Env, instructor: Address) -> InstructorStats {
-        env.storage()
+    pub fn get_instructor_stats(env: Env, instructor: Address) -> InstructorStatsView {
+        let stats: InstructorStats = env
+            .storage()
             .persistent()
-            .get(&DataKey::InstructorStats(instructor))
+            .get(&DataKey::InstructorStats(instructor.clone()))
             .unwrap_or(InstructorStats {
                 total_students: 0,
                 total_completions: 0,
                 total_certificates: 0,
-            })
+            });
+        InstructorStatsView {
+            total_students: stats.total_students,
+            total_completions: stats.total_completions,
+            total_certificates: stats.total_certificates,
+            verification_level: Self::instructor_verification_level(&env, &instructor),
+        }
+    }
+
+    /// Primary admin grants/updates a badge. Level zero revokes it.
+    /// Levels are admin-defined labels; they do not grant contract permissions.
+    pub fn verify_instructor(env: Env, instructor: Address, level: u32) {
+        let admin = Self::get_admin(env.clone());
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "verify_instructor");
+        let previous_level = Self::instructor_verification_level(&env, &instructor);
+        let key = InstructorVerificationKey::InstructorVerificationLevel(instructor.clone());
+        if level == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            Self::persist(&env, &key, &level);
+        }
+        env.events().publish(
+            (Symbol::new(&env, "instructor_verified"), instructor),
+            (previous_level, level),
+        );
+    }
+
+    fn instructor_verification_level(env: &Env, instructor: &Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&InstructorVerificationKey::InstructorVerificationLevel(instructor.clone()))
+            .unwrap_or(0)
     }
 
     /// Get the global list of all instructors who have registered courses.
@@ -12213,3 +12265,6 @@ mod storage_key_encoding_tests;
 
 #[cfg(test)]
 mod instructor_counter_migration_tests;
+
+#[cfg(test)]
+mod instructor_verification_tests;

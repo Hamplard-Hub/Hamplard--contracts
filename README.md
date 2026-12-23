@@ -959,3 +959,28 @@ cargo test -p hamplard benchmark_batch_issue_certificates -- --ignored --nocaptu
 ```
 
 The benchmark measures CPU instructions and memory for batches of 1, 10, and 50 completed students, excluding fixture setup. It uses an unlimited measurement budget and does not claim that every maximum-size batch fits production transaction limits. Simulate the actual batch and split it into smaller transactions when necessary. No benchmark numbers are available for this change because the current upstream source has unrelated unclosed delimiters; resolve those build errors before running the benchmark and regression tests.
+
+### Verified instructor badge
+
+The primary admin calls `verify_instructor(instructor, level)` and must authorize
+the invocation; expired admin roles are rejected. `0` means unverified/revoked;
+nonzero `u32` values are admin-defined verification levels, not contract roles or
+permissions. The admin may verify an instructor before their first course.
+Calling with `0` revokes the badge without changing reputation counters.
+
+`get_instructor_stats(instructor)` now returns `InstructorStatsView`, retaining
+`total_students`, `total_completions`, and `total_certificates` and adding
+`verification_level`. Missing badge data defaults to zero. Badge storage is a
+separate persistent entry; deployed `InstructorStats` records and existing key
+enums keep their encodings. Normal counter updates do not overwrite badges.
+
+Changes emit topics `(instructor_verified, instructor)` with data
+`(previous_level, level)`, including revocation to zero. The `course_registered`
+event retains its topics and appends the level at registration to its data tuple:
+`(course_id, instructor, price, token, fee_pct, ledger_sequence, verification_level)`.
+This is a historical snapshot; consult current stats for later revocations.
+
+**Client migration:** regenerate contract bindings for the new stats response and
+update indexers from six to seven course-registration tuple fields. Stored course
+and reputation records need no migration. Badge entries use the existing
+persistent TTL policy; absent/archived badge data is not a verified status.

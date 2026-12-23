@@ -9,6 +9,11 @@
 
 - Add two-admin timelocked treasury splits for platform-fee sweeps, with exact-total rounding and legacy single-recipient fallback (#993).
 
+### Instructor verification (#963)
+
+- Add primary-admin `verify_instructor(instructor, level)` with event and revocation via level zero. Badge storage is separate from legacy counters.
+- **Client/event ABI change:** `get_instructor_stats` returns `InstructorStatsView` with `verification_level`; `course_registered` appends this level as its seventh data field. Regenerate bindings and update indexer tuple decoders. Existing stored stats remain readable.
+
 ### Storage layout change
 
 - `Course` gains two fields, `total_refunded: i128` and `refund_count: u32`, updated by both refund paths (`process_refund` and `archive_course`) so admins can read per-course refund rates on-chain via `get_course`. `Course` is a `#[contracttype]` struct, so courses stored before this change lack the new keys and will not deserialize against the new type; redeploy fresh, or migrate existing `Course` / `ArchivedCourse` entries before upgrading a live contract.
