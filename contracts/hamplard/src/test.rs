@@ -26981,3 +26981,165 @@ fn test_approver_can_approve_and_reject_with_note() {
         Some(note_hash)
     );
 }
+
+
+#[test]
+fn test_close_stale_arbitration_timeout_path() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let fee_per_case = 5_000_000i128;
+    let course_id_str = "COURSE-ARB-910";
+    let student = setup_arbitration(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        course_id_str,
+        fee_per_case,
+    );
+    let course_id = String::from_str(&env, course_id_str);
+
+    client.escalate_to_arbitration(&student, &course_id);
+    let case = client.get_arbitration_case(&student, &course_id).unwrap();
+    assert_eq!(
+        case.resolution_deadline_ledger,
+        case.opened_at_ledger + HamplardContract::ARBITRATION_RESOLUTION_DEADLINE_LEDGERS
+    );
+
+    // Closing before the deadline must fail.
+    let before_deadline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.close_stale_arbitration(&student, &course_id);
+    }));
+    assert!(before_deadline.is_err(), "cannot close before deadline");
+
+    // Advance ledger past the resolution deadline and close permissionlessly.
+    env.ledger().with_mut(|l| {
+        l.sequence_number = case.resolution_deadline_ledger;
+    });
+
+    let balance_before = token::Client::new(&env, &token_id).balance(&student);
+    client.close_stale_arbitration(&student, &course_id);
+    let balance_after = token::Client::new(&env, &token_id).balance(&student);
+
+    assert_eq!(balance_after - balance_before, fee_per_case);
+    assert_eq!(client.get_arbitration_fees_held(&token_id), 0);
+
+    let closed_case = client.get_arbitration_case(&student, &course_id).unwrap();
+    assert_eq!(closed_case.status, DisputeStatus::ClosedStale);
+}
+
+#[test]
+fn test_circuit_breaker_getter_and_reset_with_events() {
+    use soroban_sdk::testutils::Events;
+
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CB-907",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CB-907");
+
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::CourseFailureCount(course_id.clone()), &3u32);
+    });
+    client.pause_course(&instructor, &course_id);
+
+    let count = client.get_course_failure_count(&course_id);
+    assert_eq!(count, 3);
+    assert!(
+        !env.events().all().is_empty(),
+        "get_course_failure_count must emit an event"
+    );
+
+    client.reset_circuit_breaker(&admin, &course_id);
+    assert!(
+        !env.events().all().is_empty(),
+        "reset_circuit_breaker must emit an event"
+    );
+    assert_eq!(client.get_course_failure_count(&course_id), 0);
+    assert_eq!(
+        client.get_course(&course_id).unwrap().status,
+        CourseStatus::Paused,
+        "reset_circuit_breaker must not unpause the course"
+    );
+}
+
+#[test]
+fn test_persistent_ttl_extended_across_major_write_paths() {
+    use soroban_sdk::testutils::storage::Persistent;
+
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &contract_id);
+
+    let course_id_str = "COURSE-TTL-905";
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        course_id_str,
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, course_id_str);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
+    client.enroll(&student, &course_id, &i128::MAX);
+
+    let cert_id = String::from_str(&env, "CERT-TTL-905");
+    client.complete_course(
+        &instructor,
+        &student,
+        &course_id,
+        &Some(evidence_hash(&env, "ttl_evidence")),
+    );
+    client.issue_certificate(
+        &admin,
+        &student,
+        &course_id,
+        &cert_id,
+        &String::from_str(&env, "TTL Course"),
+        &get_enrollment_ref(&env, &client, &student, course_id_str),
+        &None,
+        &None,
+    );
+
+    let refund_student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&refund_student, &10_000_000_000);
+    client.enroll(&refund_student, &course_id, &i128::MAX);
+    client.request_refund(&refund_student, &course_id);
+
+    client.set_arbitration_fee_config(&admin, &token_id, &5_000_000);
+    client.escalate_to_arbitration(&student, &course_id);
+
+    env.as_contract(&contract_id, || {
+        let persistent = env.storage().persistent();
+        assert!(persistent.get_ttl(&DataKey::Course(course_id.clone())) > 0);
+        assert!(persistent.get_ttl(&DataKey::Enrollment(student.clone(), course_id.clone())) > 0);
+        assert!(persistent.get_ttl(&DataKey::Certificate(cert_id.clone())) > 0);
+        assert!(
+            persistent.get_ttl(&DataKey::RefundRequest(
+                refund_student.clone(),
+                course_id.clone()
+            )) > 0
+        );
+        assert!(
+            persistent.get_ttl(&ArbitrationCaseKey {
+                caller: student.clone(),
+                course_id: course_id.clone(),
+            }) > 0
+        );
+    });
+}

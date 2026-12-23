@@ -261,6 +261,8 @@ pub enum DisputeStatus {
     ResolvedForStudent,
     /// Admin ruled in favour of the instructor (fee paid to instructor).
     ResolvedForInstructor,
+    /// Closed as stale after the resolution deadline passed; fee refunded to caller.
+    ClosedStale,
 }
 
 /// A persistent record of an arbitration case created by `escalate_to_arbitration`.
@@ -281,6 +283,8 @@ pub struct ArbitrationCase {
     pub fee_paid: i128,
     /// Ledger sequence when the case was opened.
     pub opened_at_ledger: u32,
+    /// Ledger sequence after which an unresolved case is stale and can be closed.
+    pub resolution_deadline_ledger: u32,
     /// Current status of the case.
     pub status: DisputeStatus,
 }
@@ -1410,6 +1414,8 @@ impl HamplardContract {
     /// Without an upper bound an extreme value would make a course impossible
     /// to complete. (#444)
     pub(crate) const MAX_MIN_COMPLETION_LEDGERS: u32 = 1_000_000;
+    /// Default resolution window for open arbitration cases (~7 days at 5s/ledger).
+    pub const ARBITRATION_RESOLUTION_DEADLINE_LEDGERS: u32 = 120_960;
     /// Maximum number of categories a course can have (#165)
     const MAX_CATEGORIES: u32 = 10;
     /// Maximum length of a category name in characters (#165)
@@ -2306,12 +2312,7 @@ impl HamplardContract {
                     None => {
                         // Record first approval and return — need a second admin.
                         // Use persistent storage so the pending approval survives instance TTL bumps.
-                        env.storage().persistent().set(&approval_key, caller);
-                        env.storage().persistent().extend_ttl(
-                            &approval_key,
-                            Self::PERSISTENT_TTL_THRESHOLD,
-                            Self::PERSISTENT_TTL_EXTEND_TO,
-                        );
+                        Self::persist(&env, &approval_key, caller);
                         return;
                     }
                     Some(ref prior) if prior == caller => {
@@ -2335,14 +2336,7 @@ impl HamplardContract {
         let new_pending_count = pending_count
             .checked_sub(1)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::CounterUnderflow));
-        env.storage()
-            .persistent()
-            .set(&pending_key, &new_pending_count);
-        env.storage().persistent().extend_ttl(
-            &pending_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &pending_key, &new_pending_count);
 
         let ledger_seq = env.ledger().sequence();
         if include_note_in_event {
@@ -2499,12 +2493,7 @@ impl HamplardContract {
         let new_count = count
             .checked_sub(1)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::CounterUnderflow));
-        env.storage().persistent().set(&count_key, &new_count);
-        env.storage().persistent().extend_ttl(
-            &count_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &count_key, &new_count);
 
         // The course was Pending when rejected, so also release the pending slot.
         let pending_key = DataKey2::InstructorPendingCountPersistent(course.instructor.clone());
@@ -2512,14 +2501,7 @@ impl HamplardContract {
         let new_pending_count = pending_count
             .checked_sub(1)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::CounterUnderflow));
-        env.storage()
-            .persistent()
-            .set(&pending_key, &new_pending_count);
-        env.storage().persistent().extend_ttl(
-            &pending_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &pending_key, &new_pending_count);
 
         let ledger_seq = env.ledger().sequence();
         if include_note_in_event {
@@ -2607,24 +2589,10 @@ impl HamplardContract {
 
         // Increment both the total and pending counters.
         let count_key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
-        env.storage()
-            .persistent()
-            .set(&count_key, &(current_count + 1));
-        env.storage().persistent().extend_ttl(
-            &count_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &count_key, &(current_count + 1));
 
         let pending_key = DataKey2::InstructorPendingCountPersistent(instructor.clone());
-        env.storage()
-            .persistent()
-            .set(&pending_key, &(current_pending + 1));
-        env.storage().persistent().extend_ttl(
-            &pending_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &pending_key, &(current_pending + 1));
 
         env.events().publish(
             (Symbol::new(&env, "course_resubmitted"), course_id.clone()),
@@ -2867,22 +2835,8 @@ impl HamplardContract {
         let decremented_old = old_count
             .checked_sub(1)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
-        env.storage()
-            .persistent()
-            .set(&old_count_key, &decremented_old);
-        env.storage().persistent().extend_ttl(
-            &old_count_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-        env.storage()
-            .persistent()
-            .set(&new_count_key, &(new_count + 1));
-        env.storage().persistent().extend_ttl(
-            &new_count_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &old_count_key, &decremented_old);
+        Self::persist(&env, &new_count_key, &(new_count + 1));
 
         if course.status == CourseStatus::Pending {
             let old_pending_key =
@@ -2892,26 +2846,12 @@ impl HamplardContract {
             let decremented_pending = old_pending
                 .checked_sub(1)
                 .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
-            env.storage()
-                .persistent()
-                .set(&old_pending_key, &decremented_pending);
-            env.storage().persistent().extend_ttl(
-                &old_pending_key,
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
+            Self::persist(&env, &old_pending_key, &decremented_pending);
 
             let new_pending_key =
                 DataKey2::InstructorPendingCountPersistent(new_instructor.clone());
             let new_pending = Self::read_instructor_pending_course_count(&env, &new_instructor);
-            env.storage()
-                .persistent()
-                .set(&new_pending_key, &(new_pending + 1));
-            env.storage().persistent().extend_ttl(
-                &new_pending_key,
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
+            Self::persist(&env, &new_pending_key, &(new_pending + 1));
         }
 
         // The previous instructor's list is append-only (it records every
@@ -3117,12 +3057,7 @@ impl HamplardContract {
         let new_count = count
             .checked_sub(1)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
-        env.storage().persistent().set(&count_key, &new_count);
-        env.storage().persistent().extend_ttl(
-            &count_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &count_key, &new_count);
 
         // If the archived course was still Pending, release the pending slot too.
         if pre_archive_status == CourseStatus::Pending {
@@ -3132,14 +3067,7 @@ impl HamplardContract {
             let new_pending_count = pending_count
                 .checked_sub(1)
                 .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
-            env.storage()
-                .persistent()
-                .set(&pending_key, &new_pending_count);
-            env.storage().persistent().extend_ttl(
-                &pending_key,
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
+            Self::persist(&env, &pending_key, &new_pending_count);
         }
         // #697 — Remove per-course storage entries that are no longer needed
         // once a course is archived to avoid persistent rent leakage.
@@ -3952,22 +3880,10 @@ impl HamplardContract {
                 .get(i)
                 .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::InconsistentState));
             let inv_key = DataKey2::PendingCoInstructor(course_id.clone(), co.address.clone());
-            env.storage().persistent().set(&inv_key, &co.share_bps);
-            env.storage().persistent().extend_ttl(
-                &inv_key,
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
+            Self::persist(&env, &inv_key, &co.share_bps);
             pending_addresses.push_back(co.address.clone());
         }
-        env.storage()
-            .persistent()
-            .set(&pending_list_key, &pending_addresses);
-        env.storage().persistent().extend_ttl(
-            &pending_list_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &pending_list_key, &pending_addresses);
 
         env.events().publish(
             (
@@ -4031,12 +3947,7 @@ impl HamplardContract {
         if new_list.is_empty() {
             env.storage().persistent().remove(&list_key);
         } else {
-            env.storage().persistent().set(&list_key, &new_list);
-            env.storage().persistent().extend_ttl(
-                &list_key,
-                Self::PERSISTENT_TTL_THRESHOLD,
-                Self::PERSISTENT_TTL_EXTEND_TO,
-            );
+            Self::persist(&env, &list_key, &new_list);
         }
 
         // Add to the live co-instructor list on the course.
@@ -5768,12 +5679,7 @@ impl HamplardContract {
             .get(&history_key)
             .unwrap_or_else(|| Vec::new(&env));
         history.push_back(enrollment.clone());
-        env.storage().persistent().set(&history_key, &history);
-        env.storage().persistent().extend_ttl(
-            &history_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &history_key, &history);
 
         env.storage().persistent().remove(&enrollment_key);
 
@@ -7663,14 +7569,10 @@ impl HamplardContract {
         env.storage()
             .instance()
             .set(&DataKey::InstructorBlocked(instructor.clone()), &true);
-        env.storage().persistent().set(
+        Self::persist(
+            &env,
             &DataKey2::InstructorBlockReason(instructor.clone()),
             &reason,
-        );
-        env.storage().persistent().extend_ttl(
-            &DataKey2::InstructorBlockReason(instructor.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
         );
 
         // Pause and mark only currently Active courses so unfreezing can
@@ -7897,14 +7799,7 @@ impl HamplardContract {
         env.storage()
             .instance()
             .set(&DataKey::StudentBlocked(student.clone()), &true);
-        env.storage()
-            .persistent()
-            .set(&DataKey2::StudentBlockReason(student.clone()), &reason);
-        env.storage().persistent().extend_ttl(
-            &DataKey2::StudentBlockReason(student.clone()),
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &DataKey2::StudentBlockReason(student.clone()), &reason);
         env.events().publish(
             (Symbol::new(&env, "student_blocked"), student.clone()),
             (student, admin, reason),
@@ -8156,6 +8051,13 @@ impl HamplardContract {
     // Existing deployments may still have the legacy instance value. Read it
     // until the first mutation migrates it to persistent storage.
 
+    fn write_total_active_enrollments(env: &Env, count: u32) {
+        let key = DataKey::TotalActiveEnrollments;
+        Self::persist(env, &key, &count);
+        if env.storage().instance().has(&key) {
+            env.storage().instance().remove(&key);
+        }
+    }
 
 
 
@@ -8533,7 +8435,7 @@ impl HamplardContract {
         }
 
         request.status = RefundStatus::Cancelled;
-        env.storage().persistent().set(&key, &request);
+        Self::persist(&env, &key, &request);
 
         env.events().publish(
             (
@@ -10339,17 +10241,10 @@ impl HamplardContract {
             .get(&key)
             .or_else(|| env.storage().instance().get(&key))
             .unwrap_or(1);
-        env.storage().persistent().set(
-            &key,
-            &counter
-                .checked_add(1)
-                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow)),
-        );
-        env.storage().persistent().extend_ttl(
-            &key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        let next = counter
+            .checked_add(1)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+        Self::persist(env, &key, &next);
 
 
 
@@ -10497,12 +10392,7 @@ impl HamplardContract {
         let new_lifetime = current_lifetime
             .checked_add(amount)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
-        env.storage().persistent().set(&lifetime_key, &new_lifetime);
-        env.storage().persistent().extend_ttl(
-            &lifetime_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(env, &lifetime_key, &new_lifetime);
 
         // Track total outstanding instructor earnings for this token across all instructors
         let outstanding_key = DataKey2::TotalInstructorEarnings(token.clone());
@@ -10652,12 +10542,7 @@ impl HamplardContract {
                         &DataKey::InstructorCourseCount(instructor.clone()),
                     ));
                 if let Some(count) = legacy_count {
-                    env.storage().persistent().set(&course_key, &count);
-                    env.storage().persistent().extend_ttl(
-                        &course_key,
-                        Self::PERSISTENT_TTL_THRESHOLD,
-                        Self::PERSISTENT_TTL_EXTEND_TO,
-                    );
+                    Self::persist(&env, &course_key, &count);
                 }
             }
             env.storage().instance()
@@ -10674,12 +10559,7 @@ impl HamplardContract {
                         &DataKey::InstructorPendingCourseCount(instructor.clone()),
                     ));
                 if let Some(count) = legacy_count {
-                    env.storage().persistent().set(&pending_key, &count);
-                    env.storage().persistent().extend_ttl(
-                        &pending_key,
-                        Self::PERSISTENT_TTL_THRESHOLD,
-                        Self::PERSISTENT_TTL_EXTEND_TO,
-                    );
+                    Self::persist(&env, &pending_key, &count);
                 }
             }
             env.storage().instance()
@@ -10688,11 +10568,6 @@ impl HamplardContract {
                 .remove(&DataKey::InstructorPendingCourseCount(instructor.clone()));
         }
     }
-
-
-
-
-
 
 
     fn refund_enrollment(
@@ -10762,12 +10637,7 @@ impl HamplardContract {
             .get(&history_key)
             .unwrap_or_else(|| Vec::new(env));
         history.push_back(enrollment.clone());
-        env.storage().persistent().set(&history_key, &history);
-        env.storage().persistent().extend_ttl(
-            &history_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
+        Self::persist(&env, &history_key, &history);
         env.storage().persistent().remove(&enrollment_key);
 
         let mut stats = Self::read_course_stats(env, &course.id, course);
@@ -10787,7 +10657,30 @@ impl HamplardContract {
         }
     }
 
+    /// Add to the per-token arbitration fee reserve.
+    fn credit_arbitration_fees_held(env: &Env, token: &Address, amount: i128) {
+        let key = DataKey2::ArbitrationFeesHeld(token.clone());
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let new_balance = current
+            .checked_add(amount)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        Self::persist(env, &key, &new_balance);
+    }
 
+    /// Release from the per-token arbitration fee reserve.
+    fn debit_arbitration_fees_held(env: &Env, token: &Address, amount: i128) {
+        let key = DataKey2::ArbitrationFeesHeld(token.clone());
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if amount > current {
+            soroban_sdk::panic_with_error!(&env, Error::InconsistentState);
+        }
+        let new_balance = current - amount;
+        if new_balance == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            Self::persist(env, &key, &new_balance);
+        }
+    }
 
     /// Load an instructor's reputation stats, apply `f`, and persist the result.
     fn update_instructor_stats<F: FnOnce(&mut InstructorStats)>(
@@ -11543,6 +11436,9 @@ impl HamplardContract {
         Self::credit_arbitration_fees_held(&env, &course.token, config.fee_per_case);
 
         let case_id = Self::generate_arbitration_case_id(&env, &course_id);
+        let opened_at_ledger = env.ledger().sequence();
+        let resolution_deadline_ledger =
+            opened_at_ledger.saturating_add(Self::ARBITRATION_RESOLUTION_DEADLINE_LEDGERS);
 
         let record = ArbitrationCase {
             case_id: case_id.clone(),
@@ -11551,7 +11447,8 @@ impl HamplardContract {
             instructor: course.instructor.clone(),
             token: course.token.clone(),
             fee_paid: config.fee_per_case,
-            opened_at_ledger: env.ledger().sequence(),
+            opened_at_ledger,
+            resolution_deadline_ledger,
             status: DisputeStatus::Open,
         };
 
@@ -11625,7 +11522,7 @@ impl HamplardContract {
 
         // Release the reserved fee from tracked arbitration funds before
         // paying it out, so held balances always match open cases.
-        Self::debit_arbitration_fees_held(&env, &case.token, case.fee_paid);
+        Self::release_arbitration_fee(&env, &case.token, case.fee_paid);
 
         if for_student {
             // Refund the fee to the student who escalated.
@@ -11647,19 +11544,105 @@ impl HamplardContract {
 
         Self::persist(&env, &case_key, &case);
 
-        // Decrement total outstanding arbitration fees for this token
-        let arb_key = DataKey2::TotalArbitrationFees(case.token.clone());
+        env.events().publish(
+            (Symbol::new(&env, "arbitration_resolved"), course_id.clone()),
+            (caller, course_id, for_student, admin),
+        );
+    }
+
+    /// Permissionlessly close an open arbitration case after its resolution
+    /// deadline has passed.
+    ///
+    /// Default outcome: the escrowed arbitration fee is refunded to `case.caller`
+    /// so funds cannot remain locked indefinitely if no arbitrator acts.
+    pub fn close_stale_arbitration(env: Env, caller: Address, course_id: String) {
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let case_key = ArbitrationCaseKey {
+            caller: caller.clone(),
+            course_id: course_id.clone(),
+        };
+        let mut case: ArbitrationCase = env
+            .storage()
+            .persistent()
+            .get(&case_key)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArbitrationError));
+
+        if case.status != DisputeStatus::Open {
+            soroban_sdk::panic_with_error!(&env, Error::ArbitrationError);
+        }
+
+        if env.ledger().sequence() < case.resolution_deadline_ledger {
+            soroban_sdk::panic_with_error!(&env, Error::ArbitrationError);
+        }
+
+        Self::release_arbitration_fee(&env, &case.token, case.fee_paid);
+
+        let token_client = token::Client::new(&env, &case.token);
+        token_client.transfer(
+            &env.current_contract_address(),
+            &case.caller,
+            &case.fee_paid,
+        );
+        case.status = DisputeStatus::ClosedStale;
+
+        Self::persist(&env, &case_key, &case);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "arbitration_stale_closed"),
+                course_id.clone(),
+            ),
+            (caller, course_id, case.fee_paid, env.ledger().sequence()),
+        );
+    }
+
+    fn release_arbitration_fee(env: &Env, token: &Address, fee_paid: i128) {
+        Self::debit_arbitration_fees_held(env, token, fee_paid);
+
+        let arb_key = DataKey2::TotalArbitrationFees(token.clone());
         let current_arb: i128 = env.storage().instance().get(&arb_key).unwrap_or(0);
-        let new_arb = current_arb.saturating_sub(case.fee_paid);
+        let new_arb = current_arb.saturating_sub(fee_paid);
         if new_arb == 0 {
             env.storage().instance().remove(&arb_key);
         } else {
             env.storage().instance().set(&arb_key, &new_arb);
         }
+    }
+
+    /// Return the current circuit-breaker failure count for `course_id` and emit an event.
+    pub fn get_course_failure_count(env: Env, course_id: String) -> u32 {
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CourseFailureCount(course_id.clone()))
+            .unwrap_or(0);
+        env.events().publish(
+            (
+                Symbol::new(&env, "circuit_breaker_checked"),
+                course_id.clone(),
+            ),
+            (course_id, count, env.ledger().sequence()),
+        );
+        count
+    }
+
+    /// Admin function to reset a course's circuit-breaker failure counter without unpausing it.
+    pub fn reset_circuit_breaker(env: Env, admin: Address, course_id: String) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "reset_circuit_breaker");
+        Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        let failure_key = DataKey::CourseFailureCount(course_id.clone());
+        let previous_count: u32 = env.storage().persistent().get(&failure_key).unwrap_or(0);
+        Self::persist(&env, &failure_key, &0u32);
 
         env.events().publish(
-            (Symbol::new(&env, "arbitration_resolved"), course_id.clone()),
-            (caller, course_id, for_student, admin),
+            (Symbol::new(&env, "circuit_breaker_reset"), course_id.clone()),
+            (course_id, admin, previous_count, env.ledger().sequence()),
         );
     }
 
