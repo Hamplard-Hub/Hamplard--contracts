@@ -366,6 +366,7 @@ Initialises the contract atomically at deployment time. The admin must sign.
 | `get_certificate_status(certificate_id)` | `CertificateStatus` — reports whether the certificate is valid, disputed, revoked, expired, or missing |
 | `is_enrolled(student, course_id)` | `bool` |
 | `get_enrollment_status(student, course_id)` | `EnrollmentStatus` |
+| `get_student_overview(student, offset, limit)` | `Vec<StudentOverviewEntry>` — paginated dashboard rows (course, status, binary progress bps, certificate ID, ledgers) in first-enrollment order; `limit` clamped to 50, empty page past the end |
 | `has_completed(student, course_id)` | `Option<bool>` |
 | `verify_certificate(certificate_id)` | `bool` — true only when the certificate is valid, unexpired, and has no unresolved revocation dispute (extends TTL when called on-chain for a valid cert) |
 | `extend_certificate_ttl(certificate_id)` | `()` — permissionlessly extends a certificate's persistent storage TTL |
