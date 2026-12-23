@@ -29155,3 +29155,6 @@ fn test_resolve_arbitration_unknown_course_returns_course_not_found() {
         &true,
     );
 }
+
+#[path = "completion_rebate_tests.rs"]
+mod completion_rebate_tests;

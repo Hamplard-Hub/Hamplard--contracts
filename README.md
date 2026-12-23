@@ -657,6 +657,10 @@ All arithmetic uses integer `u64` intermediates. Worked examples:
 
 | Event name                    | Payload                                     | When                                      |
 | ----------------------------- | ------------------------------------------- | ----------------------------------------- |
+| `platform_fee_accrued` | `(token, amount, accumulated, ledger)`; course ID in topic | Platform fee retained for sweep |
+| `completion_rebate_config` | `(admin, threshold_bps, rebate_bps)` | Admin configures completion rebate |
+| `completion_fee_rebate` | `(token, attributed_fees, rebate, total_students, total_completions)`; instructor in topic | Rebate paid during fee sweep |
+| `platform_fees_swept` | `(treasury, token, treasury_amount, ledger)` | Remaining fees transferred after rebates |
 | `course_registered`           | `(course_id, instructor, price, token, fee_pct, ledger)` | Instructor registers a course |
 | `course_approved`             | `(course_id, instructor, caller, ledger)`   | Admin approves a course                   |
 | `course_paused`               | `(course_id, actor, ledger)`                | Course paused (also emitted per active course when an instructor is frozen) |
@@ -1212,3 +1216,32 @@ co-instructor list clears grants, so reinvitation cannot revive old permissions.
 Expired/absent grant entries deny access until the lead grants again.
 `co_permissions_updated` has topics `(symbol, course_id)` and data
 `(co_instructor, permissions)`.
+
+
+### Completion fee rebates
+
+`set_completion_rebate(admin, threshold_bps, rebate_bps)` configures both values
+in basis points (0 through 10,000). The default is disabled (`rebate_bps = 0`).
+At `sweep_platform_fees`, an instructor qualifies only when their current
+`InstructorStats.total_completions / total_students` strictly exceeds the
+threshold. Zero students never qualify. The comparison uses the exact ratio,
+not a rounded percentage, and clamps inconsistent completion counts to students.
+
+Each payment attributes only its platform-fee portion to its lead instructor.
+The sweep pays the configured fraction of those unswept fees directly to the
+eligible instructor, rounded down to token units, then sends the remainder to
+treasury. Ordinary instructor earnings and co-instructor shares are unchanged.
+Enrollment and re-enrollment both retain platform fees until sweep; historical
+fees without attribution go entirely to treasury. Fee holidays producing zero
+fees therefore produce no rebate base. Configuration and statistics are sampled
+at sweep time; this is not a retroactive claim against already swept fees.
+
+Each sweep processes at most 32 instructor fee buckets from a persistent queue.
+Repeat sweeps while `get_platform_fees_accumulated(token)` remains nonzero.
+Processed attribution is removed atomically with payment; remaining fees and
+queue entries are retained, so later sweeps cannot lose or repay a rebate.
+Insufficient available platform funds abort the sweep without spending instructor earnings, refund reserves, or
+arbitration balances. A failed recipient transfer reverts the entire sweep.
+Per-instructor buckets and queue entries are separate persistent records;
+accrual and each sweep access bounded numbers of records. Restore archived
+pending records using the standard Soroban restoration flow before sweeping.

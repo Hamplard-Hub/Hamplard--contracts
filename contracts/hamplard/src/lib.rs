@@ -20,7 +20,7 @@
 //! ## Enrollment payments and instructor earnings
 //!
 //! On enrollment, the contract transfers the course price from the student,
-//! sends the platform-fee share to the effective treasury, and credits the
+//! retains the platform-fee share for rebate/treasury sweeps, and credits the
 //! remaining instructor share to on-chain instructor earnings. Instructor
 //! revenue is pull-based: an instructor must call `withdraw_earnings` or
 //! `withdraw_all_earnings` to transfer accumulated earnings. Co-instructor
@@ -86,6 +86,8 @@ mod fees;
 
 mod content_history;
 pub use content_history::{ContentRevision, EnrollmentContentVersions};
+
+mod completion_rebate;
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, token, Address, BytesN, Env,
@@ -1742,6 +1744,14 @@ pub enum DataKey2 {
     StudentCourseRating(Address, String),
     /// Optional permission bits for an accepted course co-instructor (#1133).
     CoPermissions(String, Address),
+    /// Platform fees awaiting sweep (referenced by the existing accrual path).
+    PlatformFeesAccumulated(Address),
+    CompletionRebateConfig,
+    /// Unswept platform fees attributed to each instructor, by token.
+    InstructorFeeContributions(Address, Address),
+    InstructorFeeQueue(Address, u64),
+    InstructorFeeQueueBounds(Address),
+    AttributedPlatformFees(Address),
 }
 
 /// Optional course-management permissions; revenue sharing grants none by default.
@@ -6820,11 +6830,14 @@ impl HamplardContract {
             let treasury_amount = platform_amount
                 .checked_sub(referral_reward)
                 .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+            // The treasury share is accrued in-contract and paid out in
+            // bounded batches by sweep_platform_fees().
             if treasury_amount > 0 {
-                let treasury = Self::read_treasury(env);
-                token_client.transfer(&env.current_contract_address(), &treasury, &treasury_amount);
+                Self::accrue_platform_fee(env, course_id, course, treasury_amount);
             }
-            Self::increment_platform_fees_collected(env, &course.token, platform_amount);
+            if referral_reward > 0 {
+                Self::increment_platform_fees_collected(env, &course.token, referral_reward);
+            }
         }
         if instructor_amount > 0 {
             Self::credit_instructor_shares(env, course, instructor_amount);
@@ -11010,8 +11023,78 @@ impl HamplardContract {
             .unwrap_or(0)
     }
 
-    /// Return the total platform fees accumulated for `token` since the last
-    /// sweep (or since contract deployment).
+    /// Configure the strict completion-rate threshold and the fraction of fees
+    /// rebated, both in basis points. Zero rebate disables the incentive.
+    pub fn set_completion_rebate(env: Env, admin: Address, threshold_bps: u32, rebate_bps: u32) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "set_completion_rebate");
+        if threshold_bps > 10_000 || rebate_bps > 10_000 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidFeeConfig);
+        }
+        env.storage().instance().set(
+            &DataKey2::CompletionRebateConfig,
+            &(threshold_bps, rebate_bps),
+        );
+        env.events().publish(
+            (Symbol::new(&env, "completion_rebate_config"),),
+            (admin, threshold_bps, rebate_bps),
+        );
+    }
+
+    pub fn get_completion_rebate(env: Env) -> (u32, u32) {
+        env.storage()
+            .instance()
+            .get(&DataKey2::CompletionRebateConfig)
+            .unwrap_or((10_000, 0))
+    }
+
+    fn accrue_platform_fee(env: &Env, course_id: &String, course: &Course, amount: i128) {
+        let key = DataKey2::PlatformFeesAccumulated(course.token.clone());
+        let total: i128 = env.storage().instance().get(&key).unwrap_or(0);
+        let total = total
+            .checked_add(amount)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+        let contributions_key =
+            DataKey2::InstructorFeeContributions(course.token.clone(), course.instructor.clone());
+        let prior: i128 = env
+            .storage()
+            .persistent()
+            .get(&contributions_key)
+            .unwrap_or(0);
+        if prior == 0 {
+            let queue_key = DataKey2::InstructorFeeQueueBounds(course.token.clone());
+            let (head, tail): (u64, u64) =
+                env.storage().instance().get(&queue_key).unwrap_or((0, 0));
+            let next = tail
+                .checked_add(1)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+            Self::persist(
+                env,
+                &DataKey2::InstructorFeeQueue(course.token.clone(), tail),
+                &course.instructor,
+            );
+            env.storage().instance().set(&queue_key, &(head, next));
+        }
+        let instructor_total = prior
+            .checked_add(amount)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+        Self::persist(env, &contributions_key, &instructor_total);
+        let attributed_key = DataKey2::AttributedPlatformFees(course.token.clone());
+        let attributed: i128 = env.storage().instance().get(&attributed_key).unwrap_or(0);
+        let attributed = attributed
+            .checked_add(amount)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
+        env.storage().instance().set(&attributed_key, &attributed);
+        env.storage().instance().set(&key, &total);
+        Self::increment_platform_fees_collected(env, &course.token, amount);
+        env.events().publish(
+            (Symbol::new(env, "platform_fee_accrued"), course_id.clone()),
+            (course.token.clone(), amount, total, env.ledger().sequence()),
+        );
+    }
+
+    /// Return outstanding platform fees for `token`, including fees awaiting
+    /// subsequent calls after a partial sweep.
     pub fn get_platform_fees_accumulated(env: Env, token: Address) -> i128 {
         env.storage()
             .instance()
@@ -11019,11 +11102,12 @@ impl HamplardContract {
             .unwrap_or(0)
     }
 
-    /// Transfer all accumulated platform fees for `token` to the current
-    /// treasury address in a single call.
+    /// Pay completion rebates from attributed platform fees, then transfer the
+    /// remaining fees in the batch to treasury. Processes at most 32 instructors;
+    /// call again while `get_platform_fees_accumulated` is nonzero.
     ///
     /// This is permissionless: anyone may call it, and the funds always go to
-    /// the treasury (never to `caller`).  Callers pay the gas for the
+    /// configured recipients (never to `caller`). Callers pay the gas for the
     /// cross-contract transfer, which benefits the platform by reducing per-
     /// enrollment overhead.
     ///
@@ -11041,21 +11125,93 @@ impl HamplardContract {
             soroban_sdk::panic_with_error!(&env, Error::NoPlatformFeesToSweep);
         }
 
-        // Clear the accumulator before transferring to protect against
-        // re-entrancy (even though Soroban's single-threaded model makes it
-        // practically impossible today).
-        env.storage().instance().set(&acc_key, &0i128);
-
+        let token_client = token::Client::new(&env, &token);
+        // Never substitute instructor earnings, refund reserves or arbitration
+        // liabilities for fees if funds were withdrawn through another path.
+        let available = token_client
+            .balance(&env.current_contract_address())
+            .saturating_sub(Self::get_total_liabilities_internal(&env, &token));
+        if available < amount {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidWithdrawal);
+        }
+        let queue_key = DataKey2::InstructorFeeQueueBounds(token.clone());
+        let (mut head, tail): (u64, u64) =
+            env.storage().instance().get(&queue_key).unwrap_or((0, 0));
+        let attributed_key = DataKey2::AttributedPlatformFees(token.clone());
+        let attributed: i128 = env.storage().instance().get(&attributed_key).unwrap_or(0);
+        // Legacy fees with no attribution belong entirely to treasury.
+        let mut treasury_amount = amount
+            .checked_sub(attributed)
+            .filter(|v| *v >= 0)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        let mut consumed = 0i128;
+        let mut payouts: Map<Address, (i128, i128, u32, u32)> = Map::new(&env);
+        let (threshold_bps, rebate_bps) = Self::get_completion_rebate(env.clone());
+        // Bound both storage reads and token transfers per transaction. Further
+        // calls resume at the persisted queue head without forfeiting any fees.
+        for _ in 0..32 {
+            if head == tail {
+                break;
+            }
+            let entry_key = DataKey2::InstructorFeeQueue(token.clone(), head);
+            let instructor: Address = env.storage().persistent().get(&entry_key).unwrap();
+            let contribution_key =
+                DataKey2::InstructorFeeContributions(token.clone(), instructor.clone());
+            let fees: i128 = env.storage().persistent().get(&contribution_key).unwrap();
+            let stats = Self::get_instructor_stats(env.clone(), instructor.clone());
+            let rebate = completion_rebate::rebate_amount(
+                fees,
+                stats.total_students,
+                stats.total_completions,
+                threshold_bps,
+                rebate_bps,
+            );
+            consumed = consumed
+                .checked_add(fees)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+            treasury_amount = treasury_amount
+                .checked_add(fees - rebate)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+            payouts.set(
+                instructor,
+                (fees, rebate, stats.total_students, stats.total_completions),
+            );
+            env.storage().persistent().remove(&entry_key);
+            env.storage().persistent().remove(&contribution_key);
+            head += 1;
+        }
+        let remaining = attributed
+            .checked_sub(consumed)
+            .filter(|v| *v >= 0)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        env.storage().instance().set(&attributed_key, &remaining);
+        env.storage().instance().set(&acc_key, &remaining);
+        if head == tail {
+            env.storage().instance().remove(&queue_key);
+        } else {
+            env.storage().instance().set(&queue_key, &(head, tail));
+        }
+        // All accounting is committed before outbound transfers; a transfer
+        // failure rolls the entire invocation back, including queue progress.
+        for (instructor, (fees, rebate, students, completions)) in payouts.iter() {
+            if rebate > 0 {
+                token_client.transfer(&env.current_contract_address(), &instructor, &rebate);
+                Self::decrement_platform_fees_collected(&env, &token, rebate);
+                env.events().publish(
+                    (Symbol::new(&env, "completion_fee_rebate"), instructor),
+                    (token.clone(), fees, rebate, students, completions),
+                );
+            }
+        }
         let treasury = Self::read_treasury(&env);
         let recipients = Self::get_treasury_split(env.clone());
-        let token_client = token::Client::new(&env, &token);
         let mut paid = 0i128;
         for i in 0..recipients.len() {
             let recipient = recipients.get(i).unwrap();
             let payout = if i + 1 == recipients.len() {
-                amount - paid
+                treasury_amount - paid
             } else {
-                Self::treasury_share_amount(amount, recipient.share_bps)
+                Self::treasury_share_amount(treasury_amount, recipient.share_bps)
             };
             if payout > 0 {
                 token_client.transfer(&env.current_contract_address(), &recipient.address, &payout);
@@ -11066,10 +11222,9 @@ impl HamplardContract {
                 (recipient.address, payout),
             );
         }
-
         env.events().publish(
             (Symbol::new(&env, "platform_fees_swept"), token.clone()),
-            (treasury, token, amount, env.ledger().sequence()),
+            (treasury, token, treasury_amount, env.ledger().sequence()),
         );
     }
 
