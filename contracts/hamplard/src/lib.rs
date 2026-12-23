@@ -1740,6 +1740,8 @@ pub enum DataKey2 {
     CourseRating(String),
     /// A student's current rating of a course (#962).
     StudentCourseRating(Address, String),
+    /// Optional permission bits for an accepted course co-instructor (#1133).
+    CoPermissions(String, Address),
 }
 
 /// Optional course-management permissions; revenue sharing grants none by default.
