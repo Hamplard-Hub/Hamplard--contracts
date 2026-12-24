@@ -1,6 +1,6 @@
 use super::{
-    CapacityMode, CoInstructor, Course, CourseStats, CourseTerms, Enrollment, Error,
-    HamplardContract, InstructorStats, PausedBy,
+    ApproverAssignment, CapacityMode, CoInstructor, Course, CourseStats, CourseTerms, Enrollment,
+    Error, HamplardContract, InstructorStats, PausedBy,
 };
 use soroban_sdk::{
     contracttype, Address, Env, IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
@@ -205,6 +205,8 @@ pub enum DataKey2 {
     CourseCount,
     /// Course ID at position `u32` in an instructor's course list (#396).
     InstructorCourseIndex(Address, u32),
+    /// Assigned approver and review deadline for a pending course (#1000).
+    ApproverAssignment(String),
 }
 
 impl HamplardContract {
