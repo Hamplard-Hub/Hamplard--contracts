@@ -2967,6 +2967,177 @@ impl HamplardContract {
         course_id
     }
 
+    /// Create a new course by copying settings from an existing source course.
+    ///
+    /// Allows an instructor to start a new edition of a course without re-entering
+    /// all settings from scratch. The new course starts in Pending status with zero
+    /// enrollments and must go through the normal approval flow. Co-instructors and
+    /// enrollment data are not copied.
+    ///
+    /// # Arguments
+    /// - `instructor` — must be the owner of the source course
+    /// - `source_id`  — the existing course to copy settings from
+    /// - `new_id`     — the new course ID for the cloned edition
+    ///
+    /// # Returns
+    /// The validated new course ID.
+    ///
+    /// Emits `course_cloned` with `(new_id, source_id, instructor, ledger_seq)`.
+    pub fn clone_course(
+        env: Env,
+        instructor: Address,
+        source_id: String,
+        new_id: String,
+    ) -> String {
+        instructor.require_auth();
+
+        // Load source course — error if not found.
+        let source: Course = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Course(source_id.clone()))
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        // Only the course owner can clone it.
+        if source.instructor != instructor {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+
+        // Validate and normalise the new course ID.
+        let new_id = Self::validate_course_id(&env, &new_id);
+
+        // Reject if the new ID is already in use.
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Course(new_id.clone()))
+        {
+            soroban_sdk::panic_with_error!(&env, Error::CourseAlreadyRegistered);
+        }
+
+        // Check archival cooldown — same logic as register_course.
+        if let Some(old_course) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Course>(&DataKey::ArchivedCourse(new_id.clone()))
+        {
+            if let Some(archived_ledger) = old_course.archived_at_ledger {
+                let current_ledger = env.ledger().sequence();
+                if current_ledger < archived_ledger + Self::ARCHIVE_COOLDOWN_LEDGERS {
+                    soroban_sdk::panic_with_error!(&env, Error::CourseIdInCooldown);
+                }
+            }
+        }
+
+        // Reject if instructor is frozen.
+        if Self::is_instructor_frozen_internal(&env, &instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+
+        // Enforce instructor course limits — same checks as register_course.
+        let max_courses: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxCoursesPerInstructor)
+            .unwrap_or(50);
+
+        if max_courses == 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidMaxCoursesLimit);
+        }
+
+        let instructor_course_count = Self::instructor_course_index_count(&env, &instructor);
+
+        if instructor_course_count >= max_courses {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorCourseLimitReached);
+        }
+
+        let current_pending_count = Self::read_instructor_pending_course_count(&env, &instructor);
+
+        if current_pending_count >= Self::effective_max_pending_courses(&env, max_courses) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorCourseLimitReached);
+        }
+
+        // Reject if the platform is paused.
+        Self::require_not_paused(&env);
+
+        // Build the new course, copying settings from the source and resetting
+        // all counters, status, and per-edition fields.
+        let new_course = Course {
+            id: new_id.clone(),
+            instructor: instructor.clone(),
+            status: CourseStatus::Pending,
+            total_enrollments: 0,
+            active_enrollments: 0,
+            total_earned: 0,
+            total_refunded: 0,
+            refund_count: 0,
+            created_at_ledger: env.ledger().sequence(),
+            last_updated_ledger: env.ledger().sequence(),
+            version: 1,
+            archived_at_ledger: None,
+            certificates_issued: 0,
+            certificates_revoked: 0,
+            enrollment_start_ledger: None,
+            co_instructors: Vec::new(&env),
+            paused_by: PausedBy::None,
+            pending_price: None,
+            pending_price_effective_ledger: None,
+            // Copied from source
+            price: source.price,
+            platform_fee_percent: source.platform_fee_percent,
+            token: source.token.clone(),
+            max_capacity: source.max_capacity,
+            capacity_mode: source.capacity_mode.clone(),
+            enrollment_expiry_ledgers: source.enrollment_expiry_ledgers,
+            min_completion_ledgers: source.min_completion_ledgers,
+            expires_at_ledger: source.expires_at_ledger,
+            content_hash: source.content_hash.clone(),
+            max_certificates: source.max_certificates,
+            prerequisite_course_ids: source.prerequisite_course_ids.clone(),
+            categories: source.categories.clone(),
+            total_checkpoints: source.total_checkpoints,
+            language: source.language.clone(),
+        };
+
+        // Persist the new course.
+        Self::persist(&env, &DataKey::Course(new_id.clone()), &new_course);
+        Self::save_course_terms(&env, &new_course);
+        content_history::append(&env, &new_id, &new_course.content_hash);
+        Self::adjust_course_status_count(&env, &CourseStatus::Pending, 1);
+
+        // Append to the indexed on-chain catalog.
+        let catalog_count = Self::course_catalog_count(&env);
+        Self::persist(&env, &DataKey2::CourseIndex(catalog_count), &new_id);
+        Self::persist(&env, &DataKey2::CourseCount, &(catalog_count + 1));
+
+        // Update instructor course counts and index.
+        let course_count_key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
+        let pending_count_key = DataKey2::InstructorPendingCountPersistent(instructor.clone());
+        Self::persist(&env, &course_count_key, &(instructor_course_count + 1));
+        Self::persist(&env, &pending_count_key, &(current_pending_count + 1));
+        Self::persist(
+            &env,
+            &DataKey2::InstructorCourseIndex(instructor.clone(), instructor_course_count),
+            &new_id,
+        );
+
+        // Register instructor in the global registry if this is their first course.
+        Self::ensure_instructor_indexed(&env, &instructor);
+
+        // Emit course_cloned event.
+        env.events().publish(
+            (Symbol::new(&env, "course_cloned"), new_id.clone()),
+            (
+                new_id.clone(),
+                source_id.clone(),
+                instructor.clone(),
+                env.ledger().sequence(),
+            ),
+        );
+
+        new_id
+    }
+
     /// Admin or approved approver approves a Pending course, making it Active and enrollable.
     ///
     /// # Arguments
