@@ -1920,6 +1920,18 @@ pub struct CourseRegisteredEvent {
     pub course_id: String,
 }
 
+/// Assignment of a specific approver to review a pending course by a deadline.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApproverAssignment {
+    /// The approver assigned to review this course.
+    pub approver: Address,
+    /// Ledger sequence by which the review must be completed.
+    pub deadline_ledger: u32,
+    /// Ledger sequence when the assignment was made.
+    pub assigned_at_ledger: u32,
+}
+
 /// A monthly (or other period) pass granting a student access to all
 /// courses from one instructor (#957).
 #[contracttype]
@@ -2967,6 +2979,73 @@ impl HamplardContract {
         course_id
     }
 
+    /// Admin-only: assign a registered approver to review a pending course by a deadline.
+    ///
+    /// # Arguments
+    /// - `admin`           — must be an admin; will have `require_auth()` called
+    /// - `course_id`       — the course to assign (must exist and be Pending)
+    /// - `approver`        — a registered approver address
+    /// - `deadline_ledger` — ledger sequence by which the review must be completed
+    pub fn assign_approver(
+        env: Env,
+        admin: Address,
+        course_id: String,
+        approver: Address,
+        deadline_ledger: u32,
+    ) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "assign_approver");
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        if course.status != CourseStatus::Pending {
+            soroban_sdk::panic_with_error!(&env, Error::CourseNotPending);
+        }
+        if !Self::is_approver(&env, &approver) {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+
+        let ledger_seq = env.ledger().sequence();
+        let assignment = ApproverAssignment {
+            approver: approver.clone(),
+            deadline_ledger,
+            assigned_at_ledger: ledger_seq,
+        };
+        Self::persist(&env, &DataKey2::ApproverAssignment(course_id.clone()), &assignment);
+
+        env.events().publish(
+            (Symbol::new(&env, "approver_assigned"), course_id.clone()),
+            (course_id, approver, deadline_ledger, ledger_seq),
+        );
+    }
+
+    /// Returns the approver assignment for a course, if one exists.
+    pub fn get_approver_assignment(env: Env, course_id: String) -> Option<ApproverAssignment> {
+        env.storage()
+            .persistent()
+            .get::<DataKey2, ApproverAssignment>(&DataKey2::ApproverAssignment(course_id))
+    }
+
+    /// Returns `true` if an assignment exists for the course, the course is still Pending,
+    /// and the current ledger sequence exceeds the assignment's `deadline_ledger`.
+    pub fn is_review_overdue(env: Env, course_id: String) -> bool {
+        if let Some(assignment) = env
+            .storage()
+            .persistent()
+            .get::<DataKey2, ApproverAssignment>(&DataKey2::ApproverAssignment(course_id.clone()))
+        {
+            if env.ledger().sequence() > assignment.deadline_ledger {
+                if let Some(course) = Self::get_course_internal(&env, &course_id) {
+                    return course.status == CourseStatus::Pending;
+                }
+            }
+        }
+        false
+    }
+
     /// Admin or approved approver approves a Pending course, making it Active and enrollable.
     ///
     /// # Arguments
@@ -2996,6 +3075,16 @@ impl HamplardContract {
     ) {
         caller.require_auth();
         Self::require_moderator_or_admin_or_approver(&env, &caller, "approve_course");
+        // If a specific approver is assigned, only that approver or admin may decide.
+        if let Some(assignment) = env
+            .storage()
+            .persistent()
+            .get::<DataKey2, ApproverAssignment>(&DataKey2::ApproverAssignment(course_id.clone()))
+        {
+            if !Self::is_admin(env, caller) && *caller != assignment.approver {
+                soroban_sdk::panic_with_error!(env, Error::Unauthorized);
+            }
+        }
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
@@ -3239,6 +3328,12 @@ impl HamplardContract {
     ) {
         caller.require_auth();
         Self::require_moderator_or_admin_or_approver(&env, &caller, "reject_course");
+        // If an approver assignment exists, only the assigned approver or admin may decide.
+        if let Some(assignment) = env.storage().persistent().get::<DataKey2, ApproverAssignment>(&DataKey2::ApproverAssignment(course_id.clone())) {
+            if !Self::is_admin(env, caller) && *caller != assignment.approver {
+                soroban_sdk::panic_with_error!(env, Error::Unauthorized);
+            }
+        }
         env.storage()
             .instance()
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
