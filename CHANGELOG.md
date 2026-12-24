@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Changed
+
+- `get_course_certificates(course_id)` now returns at most `MAX_PAGE_SIZE` (50)
+  certificate IDs instead of the full unbounded list. Callers that need the
+  complete list must switch to `get_course_certificates_page(course_id, offset,
+  limit)` and iterate until the page is empty, and may use
+  `get_course_certificate_count(course_id)` to know the total ahead of time.
+  The function is marked deprecated in its doc comment. Closes #921.
+
+### Added
+
+- `CONTRACT_SPEC.md` — a committed, human-readable record of every public
+  function signature. Added alongside `scripts/extract_spec.py` (a Python
+  helper that extracts and normalises signatures from `lib.rs`) and
+  `.github/workflows/spec-drift.yml` (a CI workflow that diffs the committed
+  spec against the source on every PR and blocks merge when they diverge
+  without an accompanying CHANGELOG entry). Closes #922.
+
 ### Storage layout change
 
 - `Course` gains two fields, `total_refunded: i128` and `refund_count: u32`, updated by both refund paths (`process_refund` and `archive_course`) so admins can read per-course refund rates on-chain via `get_course`. `Course` is a `#[contracttype]` struct, so courses stored before this change lack the new keys and will not deserialize against the new type; redeploy fresh, or migrate existing `Course` / `ArchivedCourse` entries before upgrading a live contract.

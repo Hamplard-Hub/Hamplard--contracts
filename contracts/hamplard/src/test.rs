@@ -23760,3 +23760,89 @@ fn test_failed_enrollment_does_not_trip_course_or_persist_failure_counter() {
         assert_eq!(failures, 0);
     });
 }
+
+// ---------------------------------------------------------------------------
+// Issue #921 — get_course_certificates pagination guard
+// ---------------------------------------------------------------------------
+
+/// `get_course_certificates` must return at most MAX_PAGE_SIZE (50) results
+/// even when more certificates have been issued. Callers that need the full
+/// list should use `get_course_certificates_page`.
+#[test]
+fn test_get_course_certificates_capped_at_max_page_size() {
+    let (env, _contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = HamplardContractClient::new(&env, &_contract_id);
+
+    // Register one cheap course so we can issue many certificates.
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PAGEGUARD",
+        1_000_000, // 0.10 USDC — cheap so we can mint freely
+    );
+
+    let course_id = String::from_str(&env, "COURSE-PAGEGUARD");
+    const TOTAL: u32 = 52; // intentionally above MAX_PAGE_SIZE (50)
+
+    for i in 0..TOTAL {
+        let student = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+        client.enroll(&student, &course_id, &i128::MAX);
+        client.mark_completed(
+            &admin,
+            &student,
+            &course_id,
+            &Some(evidence_hash(&env, "evidence")),
+        );
+        let cert_id = String::from_str(&env, &format!("CERT-PAGEGUARD-{}", i));
+        let enrollment_ref = get_enrollment_ref(&env, &client, &student, "COURSE-PAGEGUARD");
+        client.issue_certificate(
+            &admin,
+            &student,
+            &course_id,
+            &cert_id,
+            &String::from_str(&env, "Pagination Guard Course"),
+            &enrollment_ref,
+            &None,
+            &None,
+        );
+    }
+
+    // The total indexed count must reflect all 52 issued certificates.
+    assert_eq!(
+        client.get_course_certificate_count(&course_id),
+        TOTAL,
+        "count must reflect all issued certificates"
+    );
+
+    // The deprecated getter must be capped at MAX_PAGE_SIZE (50).
+    let capped = client.get_course_certificates(&course_id);
+    assert_eq!(
+        capped.len(),
+        50,
+        "get_course_certificates must not return more than MAX_PAGE_SIZE entries"
+    );
+
+    // The paged getter must be able to reach the certificates beyond the cap.
+    let page2 = client.get_course_certificates_page(&course_id, &50u32, &10u32);
+    assert_eq!(
+        page2.len(),
+        2,
+        "get_course_certificates_page must return the two entries past the cap"
+    );
+
+    // Pages must be non-overlapping: the first page-2 entry must not appear in
+    // the capped list returned by the deprecated getter.
+    let first_overflow_cert = page2.get(0).unwrap();
+    let capped_len = capped.len();
+    for j in 0..capped_len {
+        assert_ne!(
+            capped.get(j).unwrap(),
+            first_overflow_cert,
+            "deprecated getter must not contain certs beyond the cap"
+        );
+    }
+}
