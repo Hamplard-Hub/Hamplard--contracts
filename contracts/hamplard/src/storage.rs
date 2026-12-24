@@ -209,6 +209,27 @@ pub enum DataKey2 {
     ApproverAssignment(String),
 }
 
+/// Additional overflow keys introduced for payout schedules, organisation
+/// revenue shares, course verifiers, and platform announcements.
+/// New variants are appended only; existing encodings never change.
+#[contracttype]
+pub enum DataKey3 {
+    /// Automated payout configuration keyed by `(instructor, token)`.
+    PayoutConfig(Address, Address),
+    /// Pending delayed payout address change keyed by `(instructor, token)`.
+    PendingPayoutAddress(Address, Address),
+    /// `(instructor, token)` pair at position `u32` in the payout index.
+    PayoutConfigIndex(u32),
+    /// Number of indexed payout configurations.
+    PayoutConfigCount,
+    /// Organisation revenue share for a course.
+    OrganizationShare(String),
+    /// Authorized completion verifiers for a course.
+    CourseVerifiers(String),
+    /// Bounded latest platform announcements.
+    Announcements,
+}
+
 impl HamplardContract {
     pub(super) fn read_total_active_enrollments(env: &Env) -> u32 {
         let key = DataKey::TotalActiveEnrollments;

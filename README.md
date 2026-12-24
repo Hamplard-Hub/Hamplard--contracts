@@ -42,8 +42,19 @@ described by the getter.
 - arbitration cases, course waitlists, and platform-level safety controls
 - instructor reputation scoring from completions, refunds, lost disputes, and ratings
 - Soroban event emission for off-chain systems and indexers
+- permissionless paginated instructor payouts with delayed payout-address changes (#969)
+- organisation revenue shares alongside co-instructors (#970)
+- per-course third-party completion verifiers (#972)
+- bounded platform-wide admin announcements (#973)
 
 The detailed documentation below expands on the architecture, data model, contract functions, and deployment flow.
+
+### Automated payouts, organisation shares, verifiers, and announcements
+
+- **Instructor payouts (#969):** `set_payout_config(instructor, token, payout_address, threshold)` registers an indexed payout configuration. Changing the payout address creates a pending change that matures after `PAYOUT_ADDRESS_CHANGE_DELAY_LEDGERS` (17,280 ledgers); `finalize_payout_address_change(instructor, token)` is permissionless, and the next `process_payouts` batch also applies a matured change lazily. `process_payouts(offset, limit)` is permissionless, clamps each page to `MAX_PAGE_SIZE` (50), skips frozen instructors and balances below threshold, transfers the full balance to the configured address, and restores the balance while emitting `payout_failed` when a token transfer fails.
+- **Organisation revenue sharing (#970):** `set_course_organization(caller, course_id, organization, share_bps)` assigns an organisation share before the first enrollment. The share counts toward the same 10,000 bps cap as co-instructor shares (including pending invitations), is credited/debited by the same enrollment and refund split helpers, and is withdrawable by the organisation through the normal `withdraw_earnings` path. The organisation is not added to `course.co_instructors` and receives no course permissions. Passing `share_bps = 0` removes the share.
+- **Third-party verifiers (#972):** `add_course_verifier(caller, course_id, verifier)` and `remove_course_verifier(...)` are lead-instructor/admin operations bounded by `MAX_COURSE_VERIFIERS` (20). Registered verifiers may call `mark_completed` for that course; the existing `course_completed` event records the verifier in its actor field.
+- **Platform announcements (#973):** `post_announcement(admin, hash, severity, expires_at)` is primary-admin-only, validates a non-zero hash and a future expiry, retains the latest `MAX_ANNOUNCEMENTS` (5) entries, and emits `announcement_posted`. Read them with `get_announcements`, `get_active_announcements`, `get_latest_announcements(limit)`, or `get_announcement(hash)`.
 
 This is **Repo 1 of 3** in the Hamplard project:
 
@@ -102,7 +113,7 @@ After a student completes a course (verified off-chain by the backend), the admi
 
 > **Keeping Certificates Live (TTL):** Certificate entries are stored in Soroban persistent storage with a requested TTL of ~6.3M ledgers (~1 year at 5 seconds per ledger; the network's maximum entry TTL caps it, see [Ledger-Based Durations](#ledger-based-durations)). Read-only RPC simulations of `verify_certificate(certificate_id)` do not persist TTL extensions on-chain. To prevent archival, anyone (verifiers, students, issuers, or keeper bots) can call the permissionless `extend_certificate_ttl(certificate_id)` entrypoint on-chain to renew a certificate's TTL, or submit `verify_certificate(certificate_id)` as an on-chain transaction (which also extends the TTL for valid certificates).
 
-> **Storage key enums:** `#[contracttype]` unions are limited to 50 cases. The original `DataKey` enum (50 variants, in their original order) holds the long-standing keys; the overflow enum `DataKey2` holds arbitration, course-terms, certificate-index and the seven newest keys (`LastAdminTransferLedger`, `CourseFailureCount`, `BtcEthToken`, `ApprovedTokenList`, `StudentEnrollmentCount`, `InstructorCourseCountPersistent`, `InstructorPendingCourseCountPersistent`). Keys are never reordered within an enum, so deployed storage encodings for existing keys are unchanged.
+> **Storage key enums:** `#[contracttype]` unions are limited to 50 cases. The original `DataKey` enum (50 variants, in their original order) holds the long-standing keys; the overflow enum `DataKey2` holds arbitration, course-terms, certificate-index and newer keys (`LastAdminTransferLedger`, `CourseFailureCount`, `BtcEthToken`, `ApprovedTokenList`, `StudentEnrollmentCount`, `InstructorCourseCountPersistent`, `InstructorPendingCourseCountPersistent`). A third overflow enum `DataKey3` holds automated payout configuration, pending payout addresses, organisation shares, course verifiers, and platform announcements (#969, #970, #972, #973). Keys are never reordered within an enum, so deployed storage encodings for existing keys are unchanged.
 
 **4. Refunds**
 Both admins can jointly issue refunds by archiving a course and specifying which students to refund. Refunds return the full enrollment amount to students with incomplete enrollments. This provides dispute resolution and quality control mechanisms without requiring a time window.
@@ -419,6 +430,12 @@ Third-party verifiers can call `get_certificate_proof(certificate_id)` in a sing
 | `get_instructor_stats(instructor)` | `InstructorStats` — students, completions, and certificates |
 | `get_instructor_reputation(instructor)` | `InstructorReputation` — stored reputation counters and computed score |
 | `get_course_rating(course_id)` | `CourseRatingStats` — aggregate star-rating count and sum |
+| `get_payout_config(instructor, token)` | `Option<PayoutConfig>` — active automated payout configuration |
+| `get_pending_payout_address(instructor, token)` | `Option<PendingPayoutAddressChange>` — un-matured delayed payout address change |
+| `get_payout_config_count()` | `u32` — total indexed payout configurations |
+| `get_course_organization(course_id)` | `Option<OrganizationShare>` — configured organisation share |
+| `get_course_verifiers(course_id)` / `is_course_verifier(course_id, verifier)` | Registered verifier list / membership check |
+| `get_announcements()` / `get_active_announcements()` / `get_latest_announcements(limit)` / `get_announcement(hash)` | Retained announcements, filtered by expiry or hash |
 
 The first instructor-registry query or registration after upgrading migrates
 the legacy `InstructorRegistry` vector into indexed persistent entries and
@@ -715,6 +732,16 @@ All arithmetic uses integer `u64` intermediates. Worked examples:
 | `risk_config_toggled` | `(admin, enabled, ledger)` | Admin toggles risk-surcharge pricing |
 | `risk_fee_applied` | `RiskFeeApplied` struct; topics are `(topic, token)` | A risk surcharge was charged at enrollment |
 | `waitlist_promoted` | `(student, course_id)` | A waitlisted student is promoted to self-enroll (renamed from `waitlist_ready`, #913) |
+| `payout_config_registered` | `(instructor, instructor, ledger, token, payout_address, threshold)`; instructor in topic | Instructor registers automated payout config (#969) |
+| `payout_config_updated` | `(instructor, instructor, ledger, token, payout_address, threshold)`; instructor in topic | Instructor updates payout config without changing address (#969) |
+| `payout_address_change_requested` | `(instructor, instructor, ledger, token, previous_address, new_address, effective_ledger)`; instructor in topic | Delayed payout address change queued (#969) |
+| `payout_address_updated` | `(instructor, contract, ledger, token, new_address, effective_ledger)`; instructor in topic | Matured payout address change applied (#969) |
+| `payout_processed` | `(instructor, contract, ledger, token, recipient, amount)`; instructor in topic | Batch payout transfer succeeded (#969) |
+| `payout_failed` | `(instructor, contract, ledger, token, recipient, amount)`; instructor in topic | Batch payout transfer failed and balance restored (#969) |
+| `organization_share_updated` | `(course_id, caller, ledger, organization, share_bps)`; course ID in topic | Organisation share set, updated, or removed (#970) |
+| `verifier_added` | `(course_id, caller, ledger, verifier)`; course ID in topic | Third-party verifier registered (#972) |
+| `verifier_removed` | `(course_id, caller, ledger, verifier)`; course ID in topic | Third-party verifier removed (#972) |
+| `announcement_posted` | `(hash, admin, ledger, severity, expires_at)`; hash in topic | Admin posts platform announcement (#973) |
 
 ### `student_enrolled` is the single enrollment event
 
@@ -843,6 +870,16 @@ Clients should match on `N`; the numeric values are part of the public interface
 | 77 | `TokenNotApproved` | Token is not on the approved-token list |
 | 78 | `TreasuryUpdatePending` | Another treasury update is already pending |
 | 79 | `InsufficientWithdrawalSurplus` | `withdraw_tokens` amount exceeds the surplus above tracked liabilities; call `get_liability_breakdown(token)` to see the blocking components (#919) |
+| 93 | `PayoutConfigNotFound` | No automatic payout configuration exists for the instructor/token pair (#969) |
+| 94 | `InvalidPayoutThreshold` | Automated payout threshold is negative (#969) |
+| 95 | `InvalidPayoutAddress` | Automated payout destination is invalid, e.g. the contract itself (#969) |
+| 96 | `PayoutAddressChangeNotFound` | No pending payout address change exists to finalize (#969) |
+| 97 | `PayoutAddressChangeNotReady` | The payout address change delay has not elapsed (#969) |
+| 98 | `InvalidVerifierAddress` | Verifier address is invalid for this course (#972) |
+| 99 | `DuplicateVerifier` | Address is already a verifier for this course (#972) |
+| 100 | `VerifierNotFound` | Address is not a verifier for this course (#972) |
+| 101 | `VerifierLimitExceeded` | Course verifier list is already at its maximum of 20 (#972) |
+| 102 | `InvalidAnnouncement` | Announcement hash is zero or expiry is not in the future (#973) |
 
 ---
 

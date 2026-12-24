@@ -40,7 +40,7 @@ data = (primary_id: T, actor: Address, ledger_seq: u32, ...extra_fields)
 
 ---
 
-## Reference Table: All 19 Corrected Events
+## Reference Table: Corrected and Feature Events
 
 The table shows the exact `data` tuple for every event that was brought into
 compliance. The slot layout follows the canonical schema above.
@@ -68,11 +68,30 @@ compliance. The slot layout follows the canonical schema above.
 | 17 | `refund_processed` | `(student, course_id, approved, admin, ledger_seq)` |
 | 18 | `enrollment_start_set` | `(course_id, caller, ledger_seq, enrollment_start_ledger)` |
 | 19 | `course_paused` *(freeze path)* | `(course_id, instructor, ledger_seq)` |
+| 20 | `payout_config_registered` | `(instructor, instructor, ledger_seq, token, payout_address, threshold)` |
+| 21 | `payout_config_updated` | `(instructor, instructor, ledger_seq, token, payout_address, threshold)` |
+| 22 | `payout_address_change_requested` | `(instructor, instructor, ledger_seq, token, previous_address, new_address, effective_ledger)` |
+| 23 | `payout_address_updated` | `(instructor, contract, ledger_seq, token, new_address, effective_ledger)` |
+| 24 | `payout_processed` | `(instructor, contract, ledger_seq, token, recipient, amount)` |
+| 25 | `payout_failed` | `(instructor, contract, ledger_seq, token, recipient, amount)` |
+| 26 | `organization_share_updated` | `(course_id, caller, ledger_seq, organization, share_bps)` |
+| 27 | `verifier_added` | `(course_id, caller, ledger_seq, verifier)` |
+| 28 | `verifier_removed` | `(course_id, caller, ledger_seq, verifier)` |
+| 29 | `announcement_posted` | `(hash, admin, ledger_seq, severity, expires_at)` |
 
 > **Note on `completion_ledger` / `issued_at_ledger`:** These named fields carry
 > the same value as `ledger_seq` but retain a more specific name because they
 > carry additional semantic meaning (the ledger at which completion or issuance
 > was recorded). They satisfy the `data.2` ledger-sequence requirement.
+>
+> **Feature event topics (#969, #970, #972, #973):** `payout_*` events use the
+> `instructor` as the primary topic key; `organization_share_updated`,
+> `verifier_added`, and `verifier_removed` use `course_id`; and
+> `announcement_posted` uses the announcement `hash`. The payout batch events
+> record the contract address in the actor slot (`data.1`) because the caller
+> is permissionless and the contract is the address executing the transfer.
+> `course_completed` emitted through a third-party verifier (#972) keeps its
+> existing schema and places that verifier address in the `admin`/actor field.
 
 ### Config updates
 
