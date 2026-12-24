@@ -95,7 +95,7 @@ use soroban_sdk::{
 };
 
 mod storage;
-pub use storage::{DataKey, DataKey2};
+pub use storage::{DataKey, DataKey2, DataKey3};
 /// Stable contract error codes returned by every failure path.
 ///
 /// Codes are part of the public interface: clients and indexers should
@@ -276,6 +276,26 @@ pub enum Error {
     InvalidRating = 79,
     /// register_instructor() received an all-zero profile hash.
     InvalidInstructorProfile = 79,
+    /// No automated payout configuration exists for the instructor/token pair.
+    PayoutConfigNotFound = 93,
+    /// Payout threshold must be non-negative.
+    InvalidPayoutThreshold = 94,
+    /// Payout destination address is invalid.
+    InvalidPayoutAddress = 95,
+    /// No payout address change is pending for the instructor/token pair.
+    PayoutAddressChangeNotFound = 96,
+    /// The payout address change delay has not elapsed yet.
+    PayoutAddressChangeNotReady = 97,
+    /// Verifier address is invalid for this course.
+    InvalidVerifierAddress = 98,
+    /// Address is already registered as a verifier for this course.
+    DuplicateVerifier = 99,
+    /// Address is not a verifier for this course.
+    VerifierNotFound = 100,
+    /// Course verifier list is already at its maximum size.
+    VerifierLimitExceeded = 101,
+    /// Announcement hash or expiry is invalid.
+    InvalidAnnouncement = 102,
 }
 
 impl From<Error> for soroban_sdk::Error {
@@ -555,6 +575,57 @@ pub struct CoInstructor {
     pub address: Address,
     /// Revenue share in basis points (0-10000).
     pub share_bps: u32,
+}
+
+/// Revenue share assigned to an organisation for a course.
+///
+/// Organisation shares count toward the same 10 000 bps cap as co-instructor
+/// shares, but organisations are not co-instructors and receive no course
+/// management permissions. Earnings credited to the organisation address can
+/// be withdrawn by that address through the normal earnings withdrawal path.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrganizationShare {
+    pub address: Address,
+    pub share_bps: u32,
+}
+
+/// Automated payout configuration for one `(instructor, token)` pair.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PayoutConfig {
+    pub instructor: Address,
+    pub token: Address,
+    pub payout_address: Address,
+    pub threshold: i128,
+}
+
+/// A time-locked payout address change awaiting activation.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingPayoutAddressChange {
+    pub new_address: Address,
+    pub effective_ledger: u32,
+}
+
+/// Summary returned by a paginated `process_payouts` batch.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PayoutBatchResult {
+    pub processed: u32,
+    pub failed: u32,
+    pub skipped: u32,
+    pub total_paid: i128,
+}
+
+/// A platform-wide announcement published by an admin.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Announcement {
+    pub hash: BytesN<32>,
+    pub severity: u32,
+    pub expires_at_ledger: u32,
+    pub posted_at_ledger: u32,
 }
 
 /// A pending co-instructor invitation awaiting acceptance before `expires_at_ledger`.
@@ -2154,6 +2225,13 @@ impl HamplardContract {
     pub const MAX_CO_INSTRUCTOR_INVITATION_EXPIRY_LEDGERS: u32 = 1_000_000;
     /// Revenue shares are expressed in basis points (100% = 10 000 bps).
     const MAX_SHARE_BPS: u32 = 10_000;
+    /// Time-lock delay before a payout address change activates
+    /// (~17,280 ledgers ≈ 1 day at 5s/ledger).
+    pub const PAYOUT_ADDRESS_CHANGE_DELAY_LEDGERS: u32 = 17_280;
+    /// Maximum number of third-party verifiers attached to one course.
+    const MAX_COURSE_VERIFIERS: u32 = 20;
+    /// Maximum number of platform announcements retained on-chain.
+    pub const MAX_ANNOUNCEMENTS: u32 = 5;
     /// Token precision required for every approved token (#705).
     const EXPECTED_TOKEN_DECIMALS: u32 = 7;
     /// Maximum number of prerequisite courses stored on a course. The list is
@@ -4862,6 +4940,7 @@ impl HamplardContract {
         let secondary_admin: Option<Address> =
             env.storage().instance().get(&DataKey::SecondaryAdmin);
         let treasury = Self::read_treasury(&env);
+        let existing_organization = Self::read_organization_share(&env, &course_id);
 
         let mut co_instructors: Vec<CoInstructor> = Vec::new(&env);
         let mut total_share_bps: u32 = 0;
@@ -4876,6 +4955,12 @@ impl HamplardContract {
 
             if share_bps > Self::MAX_SHARE_BPS {
                 soroban_sdk::panic_with_error!(&env, Error::CoInstructorShareTooLarge);
+            }
+
+            if let Some(organization) = &existing_organization {
+                if organization.address == address {
+                    soroban_sdk::panic_with_error!(&env, Error::DuplicateCoInstructor);
+                }
             }
 
             if address == course.instructor {
@@ -4911,7 +4996,13 @@ impl HamplardContract {
             co_instructors.push_back(CoInstructor { address, share_bps });
         }
 
-        if total_share_bps > Self::MAX_SHARE_BPS {
+        let organization_share_bps = existing_organization
+            .map(|organization| organization.share_bps)
+            .unwrap_or(0);
+        let combined_share_bps = total_share_bps
+            .checked_add(organization_share_bps)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        if combined_share_bps > Self::MAX_SHARE_BPS {
             soroban_sdk::panic_with_error!(&env, Error::CoInstructorSharesExceedTotal);
         }
 
@@ -5092,6 +5183,20 @@ impl HamplardContract {
         // Add to the live co-instructor list on the course.
         let mut course = Self::get_course_internal(&env, &course_id)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+        let organization_share_bps = Self::read_organization_share(&env, &course_id)
+            .map(|organization| organization.share_bps)
+            .unwrap_or(0);
+        let mut combined_share_bps = organization_share_bps
+            .checked_add(share_bps)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        for existing in course.co_instructors.iter() {
+            combined_share_bps = combined_share_bps
+                .checked_add(existing.share_bps)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        }
+        if combined_share_bps > Self::MAX_SHARE_BPS {
+            soroban_sdk::panic_with_error!(&env, Error::CoInstructorSharesExceedTotal);
+        }
         course.co_instructors.push_back(CoInstructor {
             address: co_instructor.clone(),
             share_bps,
@@ -7605,6 +7710,9 @@ impl HamplardContract {
         destination: Option<Address>,
     ) {
         Self::require_not_paused(&env);
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
         instructor.require_auth();
 
         if Self::is_instructor_frozen_internal(&env, &instructor) {
@@ -8137,6 +8245,10 @@ impl HamplardContract {
         admin.require_auth();
         if Self::is_admin(&env, &admin) {
             Self::require_admin(&env, &admin, "mark_completed");
+        } else if Self::is_course_verifier(env.clone(), course_id.clone(), admin.clone()) {
+            // Third-party verifiers registered for this course may attest
+            // completion. The `course_completed` event records this address
+            // in its actor field so indexers can identify who marked it.
         } else {
             let permission_course = Self::get_course_internal(&env, &course_id)
                 .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
@@ -13964,6 +14076,28 @@ impl HamplardContract {
             }
         }
 
+        if let Some(organization) = Self::read_organization_share(env, &course.id) {
+            if organization.share_bps > 0 {
+                let share_amount = total_amount
+                    .checked_mul(organization.share_bps as i128)
+                    .unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    })
+                    / Self::MAX_SHARE_BPS as i128;
+                if share_amount > 0 {
+                    Self::credit_instructor_earnings(
+                        env,
+                        &organization.address,
+                        &course.token,
+                        share_amount,
+                    );
+                    distributed = distributed.checked_add(share_amount).unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    });
+                }
+            }
+        }
+
         let lead_share = total_amount
             .checked_sub(distributed)
             .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CounterUnderflow));
@@ -13999,6 +14133,23 @@ impl HamplardContract {
                 distributed = distributed.checked_add(share_amount).unwrap_or_else(|| {
                     soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
                 });
+            }
+        }
+
+        if let Some(organization) = Self::read_organization_share(env, &course.id) {
+            if organization.share_bps > 0 {
+                let share_amount = total_amount
+                    .checked_mul(organization.share_bps as i128)
+                    .unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    })
+                    / Self::MAX_SHARE_BPS as i128;
+                if share_amount > 0 {
+                    payouts.push_back((organization.address, share_amount));
+                    distributed = distributed.checked_add(share_amount).unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    });
+                }
             }
         }
 
@@ -14040,6 +14191,28 @@ impl HamplardContract {
                 debited = debited.checked_add(share_amount).unwrap_or_else(|| {
                     soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
                 });
+            }
+        }
+
+        if let Some(organization) = Self::read_organization_share(env, &course.id) {
+            if organization.share_bps > 0 {
+                let share_amount = total_amount
+                    .checked_mul(organization.share_bps as i128)
+                    .unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    })
+                    / Self::MAX_SHARE_BPS as i128;
+                if share_amount > 0 {
+                    Self::debit_instructor_earnings(
+                        env,
+                        &organization.address,
+                        &course.token,
+                        share_amount,
+                    );
+                    debited = debited.checked_add(share_amount).unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    });
+                }
             }
         }
 
@@ -16686,6 +16859,777 @@ impl HamplardContract {
         true
     }
 
+    // ----------------------------------------------------------
+    // AUTOMATED INSTRUCTOR PAYOUTS (#969)
+    // ----------------------------------------------------------
+
+    /// Register or update an automated payout configuration for `instructor`
+    /// and `token`.
+    ///
+    /// The first call activates immediately and indexes the pair for
+    /// permissionless batch processing. Changing the payout address on an
+    /// existing configuration does not take effect immediately: the new
+    /// address is stored as a pending change with an `effective_ledger`
+    /// `PAYOUT_ADDRESS_CHANGE_DELAY_LEDGERS` in the future. Keep the old
+    /// address active until the delay elapses.
+    pub fn set_payout_config(
+        env: Env,
+        instructor: Address,
+        token: Address,
+        payout_address: Address,
+        threshold: i128,
+    ) {
+        Self::require_not_paused(&env);
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+        instructor.require_auth();
+
+        if Self::is_instructor_frozen_internal(&env, &instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+        if threshold < 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidPayoutThreshold);
+        }
+        if payout_address == env.current_contract_address() {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidPayoutAddress);
+        }
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::ApprovedToken(token.clone()))
+        {
+            soroban_sdk::panic_with_error!(&env, Error::TokenNotApproved);
+        }
+
+        let ledger_seq = env.ledger().sequence();
+        let config_key = DataKey3::PayoutConfig(instructor.clone(), token.clone());
+        let pending_key = DataKey3::PendingPayoutAddress(instructor.clone(), token.clone());
+
+        if let Some(mut config) = env
+            .storage()
+            .persistent()
+            .get::<DataKey3, PayoutConfig>(&config_key)
+        {
+            let previous_address = config.payout_address.clone();
+            let address_changed = payout_address != previous_address;
+            config.threshold = threshold;
+            Self::persist(&env, &config_key, &config);
+
+            if address_changed {
+                let effective_ledger = ledger_seq
+                    .checked_add(Self::PAYOUT_ADDRESS_CHANGE_DELAY_LEDGERS)
+                    .unwrap_or_else(|| {
+                        soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                    });
+                let pending = PendingPayoutAddressChange {
+                    new_address: payout_address.clone(),
+                    effective_ledger,
+                };
+                Self::persist(&env, &pending_key, &pending);
+                env.events().publish(
+                    (
+                        Symbol::new(&env, "payout_address_change_requested"),
+                        instructor.clone(),
+                    ),
+                    (
+                        instructor.clone(),
+                        instructor.clone(),
+                        ledger_seq,
+                        token.clone(),
+                        previous_address,
+                        payout_address.clone(),
+                        effective_ledger,
+                    ),
+                );
+            } else {
+                if env.storage().persistent().has(&pending_key) {
+                    env.storage().persistent().remove(&pending_key);
+                }
+                env.events().publish(
+                    (Symbol::new(&env, "payout_config_updated"), instructor.clone()),
+                    (
+                        instructor.clone(),
+                        instructor,
+                        ledger_seq,
+                        token,
+                        payout_address,
+                        threshold,
+                    ),
+                );
+            }
+            return;
+        }
+
+        let config = PayoutConfig {
+            instructor: instructor.clone(),
+            token: token.clone(),
+            payout_address: payout_address.clone(),
+            threshold,
+        };
+        Self::persist(&env, &config_key, &config);
+
+        let count_key = DataKey3::PayoutConfigCount;
+        Self::extend_persistent_ttl_if_exists(&env, &count_key);
+        let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let next_count = count
+            .checked_add(1)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        Self::persist(
+            &env,
+            &DataKey3::PayoutConfigIndex(count),
+            &(instructor.clone(), token.clone()),
+        );
+        Self::persist(&env, &count_key, &next_count);
+
+        env.events().publish(
+            (Symbol::new(&env, "payout_config_registered"), instructor.clone()),
+            (
+                instructor.clone(),
+                instructor,
+                ledger_seq,
+                token,
+                payout_address,
+                threshold,
+            ),
+        );
+    }
+
+    /// Read the active payout configuration for an `(instructor, token)` pair.
+    /// Pending address changes are not applied by this read; inspect
+    /// `get_pending_payout_address` for delayed changes.
+    pub fn get_payout_config(
+        env: Env,
+        instructor: Address,
+        token: Address,
+    ) -> Option<PayoutConfig> {
+        let key = DataKey3::PayoutConfig(instructor, token);
+        Self::extend_persistent_ttl_if_exists(&env, &key);
+        env.storage().persistent().get(&key)
+    }
+
+    /// Read the pending payout address change if it has not matured yet.
+    pub fn get_pending_payout_address(
+        env: Env,
+        instructor: Address,
+        token: Address,
+    ) -> Option<PendingPayoutAddressChange> {
+        let key = DataKey3::PendingPayoutAddress(instructor, token);
+        Self::extend_persistent_ttl_if_exists(&env, &key);
+        env.storage()
+            .persistent()
+            .get::<DataKey3, PendingPayoutAddressChange>(&key)
+            .filter(|pending| env.ledger().sequence() < pending.effective_ledger)
+    }
+
+    /// Return the number of indexed payout configurations.
+    pub fn get_payout_config_count(env: Env) -> u32 {
+        Self::read_payout_config_count(&env)
+    }
+
+    /// Apply a matured payout address change. Permissionless; fails when no
+    /// change is pending or the delay has not elapsed.
+    pub fn finalize_payout_address_change(
+        env: Env,
+        instructor: Address,
+        token: Address,
+    ) -> PayoutConfig {
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+        let pending_key = DataKey3::PendingPayoutAddress(instructor.clone(), token.clone());
+        let pending = env
+            .storage()
+            .persistent()
+            .get::<DataKey3, PendingPayoutAddressChange>(&pending_key)
+            .unwrap_or_else(|| {
+                soroban_sdk::panic_with_error!(&env, Error::PayoutAddressChangeNotFound)
+            });
+        if env.ledger().sequence() < pending.effective_ledger {
+            soroban_sdk::panic_with_error!(&env, Error::PayoutAddressChangeNotReady);
+        }
+        Self::apply_matured_payout_address_change(&env, &instructor, &token)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::PayoutConfigNotFound))
+    }
+
+    /// Process a paginated slice of configured payouts.
+    ///
+    /// Permissionless. For each `(instructor, token)` entry in
+    /// `[offset, offset + min(limit, MAX_PAGE_SIZE))` whose withdrawable
+    /// balance is positive and at least the configured threshold, the full
+    /// balance is transferred to the configured payout address. A failed
+    /// token transfer leaves the balance intact and emits `payout_failed`;
+    /// processing continues to the next entry.
+    pub fn process_payouts(env: Env, offset: u32, limit: u32) -> PayoutBatchResult {
+        Self::require_not_paused(&env);
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+
+        let total = Self::read_payout_config_count(&env);
+        let page_limit = limit.min(Self::MAX_PAGE_SIZE);
+        let start = offset.min(total);
+        let end = start.saturating_add(page_limit).min(total);
+
+        let mut processed: u32 = 0;
+        let mut failed: u32 = 0;
+        let mut skipped: u32 = 0;
+        let mut total_paid: i128 = 0;
+
+        for index in start..end {
+            let index_key = DataKey3::PayoutConfigIndex(index);
+            Self::extend_persistent_ttl_if_exists(&env, &index_key);
+            let pair: Option<(Address, Address)> = env.storage().persistent().get(&index_key);
+            let (instructor, token) = match pair {
+                Some(pair) => pair,
+                None => {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+            };
+
+            let config = match Self::apply_matured_payout_address_change(&env, &instructor, &token)
+            {
+                Some(config) => config,
+                None => {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+            };
+
+            if Self::is_instructor_frozen_internal(&env, &instructor) {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+
+            let earnings_key = DataKey::InstructorEarnings(instructor.clone(), token.clone());
+            let balance: i128 = env.storage().persistent().get(&earnings_key).unwrap_or(0);
+            if balance <= 0 || balance < config.threshold {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+
+            let recipient = config.payout_address.clone();
+            let source = env.current_contract_address();
+            let token_client = token::Client::new(&env, &token);
+
+            env.storage().persistent().remove(&earnings_key);
+            Self::remove_instructor_earning_token(&env, &instructor, &token);
+
+            let outstanding_key = DataKey2::TotalInstructorEarnings(token.clone());
+            let current_outstanding: i128 =
+                env.storage().instance().get(&outstanding_key).unwrap_or(0);
+            let new_outstanding = current_outstanding.saturating_sub(balance);
+            if new_outstanding == 0 {
+                env.storage().instance().remove(&outstanding_key);
+            } else {
+                env.storage()
+                    .instance()
+                    .set(&outstanding_key, &new_outstanding);
+            }
+
+            let transfer_ok = matches!(
+                token_client.try_transfer(&source, &recipient, &balance),
+                Ok(Ok(()))
+            );
+            let ledger_seq = env.ledger().sequence();
+
+            if !transfer_ok {
+                Self::persist(&env, &earnings_key, &balance);
+                Self::add_instructor_earning_token(&env, &instructor, &token);
+                if current_outstanding == 0 {
+                    env.storage().instance().remove(&outstanding_key);
+                } else {
+                    env.storage()
+                        .instance()
+                        .set(&outstanding_key, &current_outstanding);
+                }
+                failed = failed.saturating_add(1);
+                env.events().publish(
+                    (Symbol::new(&env, "payout_failed"), instructor.clone()),
+                    (
+                        instructor,
+                        source,
+                        ledger_seq,
+                        token,
+                        recipient,
+                        balance,
+                    ),
+                );
+                continue;
+            }
+
+            processed = processed.saturating_add(1);
+            total_paid = total_paid.checked_add(balance).unwrap_or_else(|| {
+                soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+            });
+            env.events().publish(
+                (Symbol::new(&env, "payout_processed"), instructor.clone()),
+                (
+                    instructor,
+                    source,
+                    ledger_seq,
+                    token,
+                    recipient,
+                    balance,
+                ),
+            );
+        }
+
+        PayoutBatchResult {
+            processed,
+            failed,
+            skipped,
+            total_paid,
+        }
+    }
+
+    fn read_payout_config_count(env: &Env) -> u32 {
+        let key = DataKey3::PayoutConfigCount;
+        Self::extend_persistent_ttl_if_exists(env, &key);
+        env.storage().persistent().get(&key).unwrap_or(0)
+    }
+
+    fn apply_matured_payout_address_change(
+        env: &Env,
+        instructor: &Address,
+        token: &Address,
+    ) -> Option<PayoutConfig> {
+        let config_key = DataKey3::PayoutConfig(instructor.clone(), token.clone());
+        let mut config: PayoutConfig = env.storage().persistent().get(&config_key)?;
+        let pending_key = DataKey3::PendingPayoutAddress(instructor.clone(), token.clone());
+
+        if let Some(pending) = env
+            .storage()
+            .persistent()
+            .get::<DataKey3, PendingPayoutAddressChange>(&pending_key)
+        {
+            if env.ledger().sequence() >= pending.effective_ledger {
+                config.payout_address = pending.new_address.clone();
+                Self::persist(env, &config_key, &config);
+                env.storage().persistent().remove(&pending_key);
+                let ledger_seq = env.ledger().sequence();
+                env.events().publish(
+                    (
+                        Symbol::new(env, "payout_address_updated"),
+                        instructor.clone(),
+                    ),
+                    (
+                        instructor.clone(),
+                        env.current_contract_address(),
+                        ledger_seq,
+                        token.clone(),
+                        pending.new_address,
+                        pending.effective_ledger,
+                    ),
+                );
+            }
+        }
+
+        Some(config)
+    }
+
+    // ----------------------------------------------------------
+    // ORGANISATION REVENUE SHARING (#970)
+    // ----------------------------------------------------------
+
+    /// Configure an organisation revenue share for a course.
+    ///
+    /// The organisation receives `share_bps` of the instructor portion of each
+    /// enrollment, but is not added to `course.co_instructors`, so it cannot
+    /// edit course content or metadata and receives no co-instructor
+    /// permissions. Its shares count toward the same 10 000 bps cap as
+    /// co-instructor shares and are locked once enrollments exist. Passing
+    /// `share_bps == 0` removes an existing organisation share.
+    pub fn set_course_organization(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        organization: Address,
+        share_bps: u32,
+    ) {
+        Self::require_not_paused(&env);
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+        caller.require_auth();
+
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        let is_admin = Self::is_admin(&env, &caller);
+        if !is_admin && caller != course.instructor {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        }
+        if !is_admin && Self::is_instructor_frozen_internal(&env, &course.instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+        if course.total_enrollments > 0 {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorState);
+        }
+        if share_bps > Self::MAX_SHARE_BPS {
+            soroban_sdk::panic_with_error!(&env, Error::CoInstructorShareTooLarge);
+        }
+
+        let key = DataKey3::OrganizationShare(course_id.clone());
+        let ledger_seq = env.ledger().sequence();
+
+        if share_bps == 0 {
+            env.storage().persistent().remove(&key);
+            env.events().publish(
+                (Symbol::new(&env, "organization_share_updated"), course_id.clone()),
+                (
+                    course_id,
+                    caller,
+                    ledger_seq,
+                    organization,
+                    share_bps,
+                ),
+            );
+            return;
+        }
+
+        let admin: Option<Address> = env.storage().instance().get(&DataKey::Admin);
+        let secondary_admin: Option<Address> =
+            env.storage().instance().get(&DataKey::SecondaryAdmin);
+        let treasury = Self::read_treasury(&env);
+
+        if organization == course.instructor
+            || organization == env.current_contract_address()
+            || admin.as_ref() == Some(&organization)
+            || secondary_admin.as_ref() == Some(&organization)
+            || organization == treasury
+        {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidCoInstructorAddress);
+        }
+
+        let mut total_share_bps = share_bps;
+        for co_instructor in course.co_instructors.iter() {
+            if co_instructor.address == organization {
+                soroban_sdk::panic_with_error!(&env, Error::DuplicateCoInstructor);
+            }
+            total_share_bps = total_share_bps
+                .checked_add(co_instructor.share_bps)
+                .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
+        }
+
+        let pending_list_key = DataKey2::PendingCoInstructorList(course_id.clone());
+        if let Some(pending_list) = env
+            .storage()
+            .persistent()
+            .get::<DataKey2, Vec<Address>>(&pending_list_key)
+        {
+            for i in 0..pending_list.len() {
+                let pending_address = pending_list.get(i).unwrap_or_else(|| {
+                    soroban_sdk::panic_with_error!(&env, Error::InconsistentState)
+                });
+                if pending_address == organization {
+                    soroban_sdk::panic_with_error!(&env, Error::DuplicateCoInstructor);
+                }
+                let invitation_key =
+                    DataKey2::PendingCoInstructor(course_id.clone(), pending_address);
+                if let Some(invitation) = env
+                    .storage()
+                    .persistent()
+                    .get::<DataKey2, PendingCoInstructorInvitation>(&invitation_key)
+                {
+                    total_share_bps =
+                        total_share_bps
+                            .checked_add(invitation.share_bps)
+                            .unwrap_or_else(|| {
+                                soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow)
+                            });
+                }
+            }
+        }
+
+        if total_share_bps > Self::MAX_SHARE_BPS {
+            soroban_sdk::panic_with_error!(&env, Error::CoInstructorSharesExceedTotal);
+        }
+
+        let organization_share = OrganizationShare {
+            address: organization.clone(),
+            share_bps,
+        };
+        Self::persist(&env, &key, &organization_share);
+        env.events().publish(
+            (Symbol::new(&env, "organization_share_updated"), course_id.clone()),
+            (
+                course_id,
+                caller,
+                ledger_seq,
+                organization,
+                share_bps,
+            ),
+        );
+    }
+
+    /// Read the organisation revenue share configured for a course.
+    pub fn get_course_organization(env: Env, course_id: String) -> Option<OrganizationShare> {
+        Self::read_organization_share(&env, &course_id)
+    }
+
+    fn read_organization_share(env: &Env, course_id: &String) -> Option<OrganizationShare> {
+        let key = DataKey3::OrganizationShare(course_id.clone());
+        Self::extend_persistent_ttl_if_exists(env, &key);
+        env.storage().persistent().get(&key)
+    }
+
+    // ----------------------------------------------------------
+    // THIRD-PARTY COMPLETION VERIFIERS (#972)
+    // ----------------------------------------------------------
+
+    /// Register a third-party verifier allowed to call `mark_completed` for
+    /// this course. Only the lead instructor or an admin may manage the list.
+    pub fn add_course_verifier(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        verifier: Address,
+    ) {
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+        caller.require_auth();
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        if Self::is_admin(&env, &caller) {
+            Self::require_admin(&env, &caller, "add_course_verifier");
+        } else if caller != course.instructor {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        } else if Self::is_instructor_frozen_internal(&env, &course.instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+        if verifier == env.current_contract_address() || verifier == course.instructor {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidVerifierAddress);
+        }
+
+        let key = DataKey3::CourseVerifiers(course_id.clone());
+        let mut verifiers: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        if verifiers.contains(&verifier) {
+            soroban_sdk::panic_with_error!(&env, Error::DuplicateVerifier);
+        }
+        if verifiers.len() >= Self::MAX_COURSE_VERIFIERS {
+            soroban_sdk::panic_with_error!(&env, Error::VerifierLimitExceeded);
+        }
+        verifiers.push_back(verifier.clone());
+        Self::persist(&env, &key, &verifiers);
+
+        let ledger_seq = env.ledger().sequence();
+        env.events().publish(
+            (Symbol::new(&env, "verifier_added"), course_id.clone()),
+            (course_id, caller, ledger_seq, verifier),
+        );
+    }
+
+    /// Remove a third-party verifier from a course. Only the lead instructor
+    /// or an admin may remove verifiers.
+    pub fn remove_course_verifier(
+        env: Env,
+        caller: Address,
+        course_id: String,
+        verifier: Address,
+    ) {
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+        caller.require_auth();
+        let course = Self::get_course_internal(&env, &course_id)
+            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::CourseNotFound));
+
+        if Self::is_admin(&env, &caller) {
+            Self::require_admin(&env, &caller, "remove_course_verifier");
+        } else if caller != course.instructor {
+            soroban_sdk::panic_with_error!(&env, Error::Unauthorized);
+        } else if Self::is_instructor_frozen_internal(&env, &course.instructor) {
+            soroban_sdk::panic_with_error!(&env, Error::InstructorFrozen);
+        }
+
+        if course.status == CourseStatus::Archived {
+            soroban_sdk::panic_with_error!(&env, Error::ArchivedCourseImmutable);
+        }
+
+        let key = DataKey3::CourseVerifiers(course_id.clone());
+        let verifiers: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut position: Option<u32> = None;
+        for i in 0..verifiers.len() {
+            if verifiers.get(i) == Some(verifier.clone()) {
+                position = Some(i);
+                break;
+            }
+        }
+        let position = position.unwrap_or_else(|| {
+            soroban_sdk::panic_with_error!(&env, Error::VerifierNotFound)
+        });
+        let mut updated = verifiers;
+        updated.remove(position);
+        if updated.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            Self::persist(&env, &key, &updated);
+        }
+
+        let ledger_seq = env.ledger().sequence();
+        env.events().publish(
+            (Symbol::new(&env, "verifier_removed"), course_id.clone()),
+            (course_id, caller, ledger_seq, verifier),
+        );
+    }
+
+    /// List all third-party verifiers registered for a course.
+    pub fn get_course_verifiers(env: Env, course_id: String) -> Vec<Address> {
+        let key = DataKey3::CourseVerifiers(course_id);
+        Self::extend_persistent_ttl_if_exists(&env, &key);
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Return whether `verifier` is registered for `course_id`.
+    pub fn is_course_verifier(env: Env, course_id: String, verifier: Address) -> bool {
+        let key = DataKey3::CourseVerifiers(course_id);
+        Self::extend_persistent_ttl_if_exists(&env, &key);
+        env.storage()
+            .persistent()
+            .get::<DataKey3, Vec<Address>>(&key)
+            .map(|verifiers| verifiers.contains(&verifier))
+            .unwrap_or(false)
+    }
+
+    // ----------------------------------------------------------
+    // PLATFORM-WIDE ANNOUNCEMENTS (#973)
+    // ----------------------------------------------------------
+
+    /// Publish a platform-wide announcement. Only the primary admin may call
+    /// this. The latest `MAX_ANNOUNCEMENTS` announcements are retained in a
+    /// bounded on-chain list; older entries are discarded as new ones are
+    /// posted.
+    pub fn post_announcement(
+        env: Env,
+        admin: Address,
+        hash: BytesN<32>,
+        severity: u32,
+        expires_at: u32,
+    ) {
+        env.storage()
+            .instance()
+            .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_EXTEND_TO);
+        admin.require_auth();
+        Self::require_admin(&env, &admin, "post_announcement");
+
+        if hash.to_array().iter().all(|&b| b == 0) {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidAnnouncement);
+        }
+        let ledger_seq = env.ledger().sequence();
+        if expires_at <= ledger_seq {
+            soroban_sdk::panic_with_error!(&env, Error::InvalidAnnouncement);
+        }
+
+        let announcement = Announcement {
+            hash: hash.clone(),
+            severity,
+            expires_at_ledger: expires_at,
+            posted_at_ledger: ledger_seq,
+        };
+
+        let key = DataKey3::Announcements;
+        let stored: Vec<Announcement> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let max = Self::MAX_ANNOUNCEMENTS;
+        let skip = if stored.len() >= max {
+            stored.len() - (max - 1)
+        } else {
+            0
+        };
+        let mut updated: Vec<Announcement> = Vec::new(&env);
+        for i in skip..stored.len() {
+            if let Some(entry) = stored.get(i) {
+                updated.push_back(entry);
+            }
+        }
+        updated.push_back(announcement);
+        Self::persist(&env, &key, &updated);
+
+        let event_hash = hash.clone();
+        env.events().publish(
+            (Symbol::new(&env, "announcement_posted"), event_hash.clone()),
+            (event_hash, admin, ledger_seq, severity, expires_at),
+        );
+    }
+
+    /// Return the retained announcements, oldest to newest (bounded by
+    /// `MAX_ANNOUNCEMENTS`).
+    pub fn get_announcements(env: Env) -> Vec<Announcement> {
+        let key = DataKey3::Announcements;
+        Self::extend_persistent_ttl_if_exists(&env, &key);
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Return retained announcements that have not expired, oldest to newest.
+    pub fn get_active_announcements(env: Env) -> Vec<Announcement> {
+        let stored = Self::get_announcements(env.clone());
+        let ledger_seq = env.ledger().sequence();
+        let mut active: Vec<Announcement> = Vec::new(&env);
+        for i in 0..stored.len() {
+            if let Some(entry) = stored.get(i) {
+                if entry.expires_at_ledger > ledger_seq {
+                    active.push_back(entry);
+                }
+            }
+        }
+        active
+    }
+
+    /// Return up to `limit` announcements, newest first.
+    pub fn get_latest_announcements(env: Env, limit: u32) -> Vec<Announcement> {
+        let stored = Self::get_announcements(env.clone());
+        let count = limit.min(stored.len());
+        let mut latest: Vec<Announcement> = Vec::new(&env);
+        for i in 0..count {
+            let index = stored.len() - 1 - i;
+            if let Some(entry) = stored.get(index) {
+                latest.push_back(entry);
+            }
+        }
+        latest
+    }
+
+    /// Find a retained announcement by its content hash.
+    pub fn get_announcement(env: Env, hash: BytesN<32>) -> Option<Announcement> {
+        let stored = Self::get_announcements(env);
+        for i in 0..stored.len() {
+            if let Some(entry) = stored.get(i) {
+                if entry.hash == hash {
+                    return Some(entry);
+                }
+            }
+        }
+        None
+    }
+
 }
 
 }
@@ -16712,3 +17656,6 @@ mod instructor_registry_migration_tests;
 
 #[cfg(test)]
 mod data_key_encoding_tests;
+
+#[cfg(test)]
+mod feature_tests;
