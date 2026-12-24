@@ -347,6 +347,10 @@ The only initialization path: initializes the contract atomically at deployment 
 | `process_refund(admin, student, course_id, approved, refund_amount)` | Admin | Approve or reject a refund and debit each revenue recipient proportionally |
 | `claim_refund(student, course_id)` | Student | Claim a pending refund after its processing deadline; blocked students cannot self-approve |
 | `fund_refund_reserve(funder, token, amount)` | Funder | Prefund platform-fee refunds, which are paid from the reserve rather than the treasury |
+| `set_course_token_price(instructor, course_id, token, price)` | Lead instructor | Add or update a course price in an approved token (#968) |
+| `enroll_with_token(student, course_id, token, max_price, coupon_code, referral)` | Student | Enroll paying with a specific approved token price; refunds return the token paid (#968) |
+| `get_course_token_price(course_id, token)` / `get_course_token_prices(course_id)` | Anyone | Read one or all per-token course prices (#968) |
+| `get_course_earnings_by_token(course_id, token)` | Anyone | Read course earnings tracked per token (#968) |
 
 Coupon codes are shareable promotions. The instructor registers the hash of the code bytes, and the student supplies those bytes to `enroll`. The code is visible on-chain when redeemed. A coupon applies only to the course it was created for, and each successful redemption uses one slot.
 
@@ -363,6 +367,9 @@ Coupon codes are shareable promotions. The instructor registers the hash of the 
 | `challenge_revocation(student, certificate_id)` | Certificate holder | Record a dispute before the deadline; the certificate remains unverifiable pending admin review |
 | `resolve_revocation_challenge(admin, certificate_id, uphold_revocation)` | Admin | Uphold the revocation or overturn it and restore the certificate |
 | `bulk_revoke_course_certificates(admin, course_id)` | Admin | Revoke every certificate of a course |
+| `issue_certificate_with_metadata(...)` / `update_certificate_metadata(issuer, certificate_id, metadata_hash, metadata_uri)` | Admin / Issuer | Issue or update optional credential metadata (URI limited to 256 bytes) and emit `certificate_metadata_updated` (#964) |
+| `get_certificate_metadata(certificate_id)` / `verify_certificate_with_metadata(certificate_id)` | Anyone | Read certificate metadata or verification plus metadata (#964) |
+| `emit_expiring_certificates(course_id, within_ledgers, offset, limit) -> u32` | Anyone | Permissionless, paginated read-only scan emitting `certificate_expiring` events for unrevoked certificates nearing expiry (#965) |
 
 Third-party verifiers can call `get_certificate_proof(certificate_id)` in a single Soroban read-only simulation and inspect `issuer`, `course`, `student`, `issued_at_ledger`, and `status`. `issuer` is the contract deployment address recorded when the certificate was issued (not the course instructor). The method returns `None` if the ID is unknown. A pending, unchallenged revocation remains `Valid` during its challenge period; a challenged revocation is `Disputed`, and a permanent revocation is `Revoked`. `Expired` takes precedence once the certificate's expiry ledger is reached.
 
@@ -391,6 +398,11 @@ Third-party verifiers can call `get_certificate_proof(certificate_id)` in a sing
 | `update_default_fee`, `update_max_courses_limit`, `update_refund_window` | Admin | Global parameters |
 | `block_student` / `unblock_student`, `freeze_instructor` / `unfreeze_instructor` | Admin | Moderation controls |
 | `add_approver` / `remove_approver`, `add_approved_token` / `remove_approved_token` | Admin | Manage approvers and accepted tokens; removing a token clears its fee overrides |
+| `queue_admin_action(admin, action)` | Admin | Queue a sensitive action (fee, treasury, limits, refund/completion settings) behind the shared action timelock (#979) |
+| `execute_admin_action(admin, action_id)` | Admin | Apply a queued action only after its timelock has elapsed (#979) |
+| `cancel_admin_action(admin, action_id)` | Either admin | Cancel a queued action before execution (#979) |
+| `list_queued_admin_actions()` / `get_queued_admin_action(action_id)` | Anyone | List and inspect queued admin actions (#979) |
+| `set_admin_action_timelock(admin, ledgers)` / `get_admin_action_timelock()` | Admin / Anyone | Configure and read the shared action timelock (#979) |
 
 ### Read-only queries
 

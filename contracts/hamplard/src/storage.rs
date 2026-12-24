@@ -1,9 +1,9 @@
 use super::{
-    ApproverAssignment, CapacityMode, CoInstructor, Course, CourseStats, CourseTerms, Enrollment,
-    Error, HamplardContract, InstructorStats, PausedBy,
+    CapacityMode, CoInstructor, Course, CourseRevenue, CourseStats, CourseStatus, CourseTerms,
+    Enrollment, Error, HamplardContract, PausedBy,
 };
 use soroban_sdk::{
-    contracttype, Address, Env, IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
+    contracttype, Address, BytesN, Env, IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
 };
 
 // STORAGE KEYS
@@ -207,6 +207,145 @@ pub enum DataKey2 {
     InstructorCourseIndex(Address, u32),
     /// Assigned approver and review deadline for a pending course (#1000).
     ApproverAssignment(String),
+    InstructorFeeTiers,
+    /// Platform-fee refunds committed to pending refund requests, per token
+    /// (in stroops). Incremented when a refund request is filed and released
+    /// when it is resolved, so `get_total_liabilities` protects the funds
+    /// outstanding requests will need from `withdraw_tokens`.
+    CommittedRefundReserve(Address),
+    /// Explicit fee override in basis points for an unarchived course.
+    CourseFeeOverrideBps(String),
+    /// Keyed by course ID, registration ledger, and coupon code hash.
+    CourseCoupon(String, u32, BytesN<32>),
+    /// Incremental number of courses currently in each lifecycle status.
+    CourseStatusCount(CourseStatus),
+    /// Incremental number of currently live (not revoked) certificates.
+    TotalCertificates,
+    /// Append-only list of tokens that have accrued platform fees.
+    PlatformFeeTokens,
+    /// Cached token decimals for approved tokens.
+    ApprovedTokenDecimals(Address),
+    /// Pending co-instructor invitation for a course.
+    PendingCoInstructor(String, Address),
+    /// List of pending co-instructor addresses for a course.
+    PendingCoInstructorList(String),
+    /// Accumulated platform fees for a token (swept to treasury).
+    PlatformFeesAccumulated(Address),
+    /// Expiration ledger for pending admin transfer.
+    PendingAdminExpiresAt,
+    /// Course statistics (total enrollments, active enrollments, etc.).
+    CourseStats(String),
+    /// Counter for generating unique arbitration case IDs.
+    ArbitrationCaseCounter,
+    /// Exclusive ledger deadline for an instructor promotion.
+    InstructorFeeHoliday(Address),
+    TreasurySplit,
+    PendingTreasurySplit,
+    /// Immutable certificate template snapshot keyed by `(course_id, version)`.
+    CertificateTemplate(String, u32),
+    /// Latest registered certificate template version for a course (0/absent = none).
+    CertificateTemplateVersion(String),
+    /// Optional 32-byte review note hash recorded by an approver or admin
+    /// on `approve_course_with_note` or `reject_course_with_note`.
+    CourseReviewNoteHash(String),
+}
+
+/// Second overflow key enum (keeps each enum within the Soroban
+/// `#[contracttype]` variant-count limit).
+#[contracttype]
+pub enum DataKey3 {
+    /// Configurable validity window (in ledgers) for pending co-instructor
+    /// invitations.
+    CoInstructorInviteExpiryLedgers,
+    /// Instructor address at position `u32` in the global registry (#901).
+    InstructorRegistryIndex(u32),
+    /// Number of indexed entries in the global instructor registry (#901).
+    InstructorRegistryCount,
+    /// O(1) membership check for the global instructor registry (#901).
+    InstructorRegistryMembership(Address),
+    ReferralShareBps,
+    ReferralEarnings(Address, Address),
+    ReferralTotalEarnings(Address),
+    SubscriptionPlan(u32),
+    SubscriptionPlanCounter,
+    Subscription(Address, Address),
+    CourseCohorts(String),
+    TransferPolicy(String),
+    /// Bundled course offering keyed by bundle ID.
+    Bundle(String),
+    /// Monotonic scholarship pool counter.
+    ScholarshipPoolCounter,
+    /// Sponsor-funded scholarship pool keyed by pool ID.
+    ScholarshipPool(String),
+    /// Whether a student has already claimed a given scholarship pool.
+    ScholarshipClaimed(String, Address),
+    /// Original payer for an enrollment when different from the student.
+    EnrollmentPayer(Address, String),
+    /// Installment configuration for a course.
+    InstallmentPlan(String),
+    /// Per-enrollment installment payment state.
+    InstallmentState(Address, String),
+    /// Maps a course ID to the latest scholarship pool created for it.
+    ScholarshipPoolAlias(String),
+    /// Incremental reputation counters for an instructor (#978).
+    InstructorReputationStats(Address),
+    /// Aggregate star-rating counters for a course (#978).
+    CourseRatingStats(String),
+    /// Star rating submitted by a student for a course (#978).
+    StudentCourseRating(Address, String),
+    /// Optional permission bits for an accepted course co-instructor (#1133).
+    CoPermissions(String, Address),
+    CompletionRebateConfig,
+    /// Unswept platform fees attributed to each instructor, by token.
+    InstructorFeeContributions(Address, Address),
+    InstructorFeeQueue(Address, u64),
+    InstructorFeeQueueBounds(Address),
+    AttributedPlatformFees(Address),
+    CertificateRevocationDetails(String),
+    /// Off-chain instructor profile commitment set by
+    /// `register_instructor()` before (or after) publishing a course (#997).
+    InstructorProfile(Address),
+    /// Course ID at position `u32` in a student's enrollment list (#996),
+    /// in first-enrollment order. Append-only: refunds, expiry, and
+    /// re-enrollment never remove or duplicate an entry, so
+    /// `get_student_overview` can page a student's courses without
+    /// scanning the catalog.
+    StudentCourseIndex(Address, u32),
+    /// Number of indexed entries in a student's enrollment list (#996).
+    StudentCourseCount(Address),
+    /// Dedupe marker: present once `course_id` is in the student's
+    /// enrollment index (#996), so re-enrolling never duplicates it.
+    StudentCourseIndexed(Address, String),
+    CertificateLocalizedTitles(String),
+    CourseCertificateCount(String),
+    CourseCertificateIndex(String, u32),
+    InstructorSigningKey(Address),
+    LearningPath(String),
+    LearningPathCertificate(Address, String),
+    LearningPathList,
+    LearningPathsForCourse(String),
+    ScheduledArchive(String),
+    StudentCertificateCount(Address),
+    StudentCertificateIndex(Address, u32),
+    UsedCompletionNonce(Address, u64),
+}
+
+/// Third overflow key enum for newer features (admin action queue,
+/// multi-token course pricing).
+#[contracttype]
+pub enum DataKey4 {
+    /// Additional accepted token price for a course.
+    CourseTokenPrice(String, Address),
+    /// Ordered list of non-primary accepted token addresses for a course.
+    CourseTokenList(String),
+    /// Queued timelocked admin action keyed by action ID.
+    AdminAction(u64),
+    /// Ordered list of currently queued admin action IDs.
+    AdminActionIds,
+    /// Monotonic admin action ID counter.
+    AdminActionCount,
+    /// Shared timelock delay for queued admin actions.
+    AdminActionTimelock,
 }
 
 impl HamplardContract {
@@ -223,18 +362,6 @@ impl HamplardContract {
         env.storage().instance().get(&key).unwrap_or(0)
     }
 
-    pub(super) fn write_total_active_enrollments(env: &Env, count: u32) {
-        let key = DataKey::TotalActiveEnrollments;
-        env.storage().persistent().set(&key, &count);
-        env.storage().persistent().extend_ttl(
-            &key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-        if env.storage().instance().has(&key) {
-            env.storage().instance().remove(&key);
-        }
-    }
 
     /// Apply one paid-enrollment counter mutation, migrating any legacy
     /// instance value on the first write.
@@ -328,38 +455,6 @@ impl HamplardContract {
         legacy.len()
     }
 
-    /// Number of courses registered by `instructor` in the indexed list (#396).
-    ///
-    /// Migrates a legacy `InstructorCourseList` Vec on first access so the
-    /// stored count and the indexed entries stay in sync.
-    pub(super) fn instructor_course_index_count(env: &Env, instructor: &Address) -> u32 {
-        let legacy_key = DataKey::InstructorCourseList(instructor.clone());
-        if let Some(legacy) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Vec<String>>(&legacy_key)
-        {
-            for (i, course_id) in legacy.iter().enumerate() {
-                Self::persist(
-                    env,
-                    &DataKey2::InstructorCourseIndex(instructor.clone(), i as u32),
-                    &course_id,
-                );
-            }
-            let count_key = DataKey::InstructorCourseCountPersistent(instructor.clone());
-            if env
-                .storage()
-                .persistent()
-                .get::<DataKey, u32>(&count_key)
-                .unwrap_or(0)
-                < legacy.len()
-            {
-                Self::persist(env, &count_key, &legacy.len());
-            }
-            env.storage().persistent().remove(&legacy_key);
-        }
-        Self::read_instructor_course_count(env, instructor)
-    }
 
     /// Persist a `CourseTerms` snapshot for `course.version` (#371).
     pub(super) fn save_course_terms(env: &Env, course: &Course) {
@@ -430,21 +525,6 @@ impl HamplardContract {
         course
     }
 
-    pub(super) fn get_course_internal(env: &Env, course_id: &String) -> Option<Course> {
-        if let Some(course) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Course>(&DataKey::Course(course_id.clone()))
-        {
-            return Some(Self::merge_course_stats(env, course_id, course));
-        }
-
-        // If not found in active courses, check archived courses
-        env.storage()
-            .persistent()
-            .get::<DataKey, Course>(&DataKey::ArchivedCourse(course_id.clone()))
-            .map(|course| Self::merge_course_stats(env, course_id, course))
-    }
 
     pub(super) fn get_enrollment_internal(
         env: &Env,
@@ -497,89 +577,8 @@ impl HamplardContract {
         String::from_bytes(env, &digits[..len])
     }
 
-    pub(super) fn generate_arbitration_case_id(env: &Env, course_id: &String) -> String {
-        let key = DataKey2::ArbitrationCaseCounter;
-        let counter: u32 = env.storage().persistent().get(&key).unwrap_or(1);
-        let next_counter = counter
-            .checked_add(1)
-            .expect("arbitration case ID counter overflow");
-        Self::persist(env, &key, &next_counter);
 
-        let mut bytes = course_id.to_bytes();
-        let separator = String::from_str(env, "-arb-").to_bytes();
-        for byte in separator.iter() {
-            bytes.push_back(byte);
-        }
-        for byte in Self::counter_to_string(env, counter).to_bytes().iter() {
-            bytes.push_back(byte);
-        }
-        String::from_bytes(env, &bytes)
-    }
 
-    /// Generate a unique enrollment reference.
-    pub(super) fn generate_enrollment_ref(env: &Env) -> String {
-        let key = DataKey::EnrollmentRefCounter;
-        let counter: u32 = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .or_else(|| env.storage().instance().get(&key))
-            .unwrap_or(1);
-        env.storage().persistent().set(
-            &key,
-            &counter
-                .checked_add(1)
-                .expect("enrollment reference counter overflow"),
-        );
-        env.storage().persistent().extend_ttl(
-            &key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-
-        Self::counter_to_string(env, counter)
-    }
-
-    pub(super) fn credit_instructor_earnings(
-        env: &Env,
-        instructor: &Address,
-        token: &Address,
-        amount: i128,
-    ) {
-        let key = DataKey::InstructorEarnings(instructor.clone(), token.clone());
-        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        let new_balance = current
-            .checked_add(amount)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
-        Self::persist(env, &key, &new_balance);
-        if new_balance > 0 {
-            Self::add_instructor_earning_token(env, instructor, token);
-        }
-        // Update the token-scoped lifetime net earnings accumulator. The
-        // counter is per-token so amounts denominated in different assets are
-        // never added together (#645).
-        let lifetime_key = DataKey::InstructorLifetimeEarnings(instructor.clone(), token.clone());
-        let current_lifetime: i128 = env.storage().persistent().get(&lifetime_key).unwrap_or(0);
-        let new_lifetime = current_lifetime
-            .checked_add(amount)
-            .unwrap_or_else(|| panic!("overflow computing instructor lifetime earnings"));
-        env.storage().persistent().set(&lifetime_key, &new_lifetime);
-        env.storage().persistent().extend_ttl(
-            &lifetime_key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-
-        // Track total outstanding instructor earnings for this token across all instructors
-        let outstanding_key = DataKey2::TotalInstructorEarnings(token.clone());
-        let current_outstanding: i128 = env.storage().instance().get(&outstanding_key).unwrap_or(0);
-        let new_outstanding = current_outstanding
-            .checked_add(amount)
-            .unwrap_or_else(|| panic!("overflow computing total outstanding instructor earnings"));
-        env.storage()
-            .instance()
-            .set(&outstanding_key, &new_outstanding);
-    }
 
     pub(super) fn migrate_course_record(env: &Env, key: &DataKey) {
         let stored: Val = env
@@ -622,43 +621,13 @@ impl HamplardContract {
             fields.set(field, PausedBy::None.into_val(env));
         }
 
-        let stored = fields.into_val(env);
+        let stored: Val = fields.into_val(env);
         let course = Course::try_from_val(env, &stored)
             .unwrap_or_else(|_| panic!("course record has an unsupported storage layout"));
         Self::persist(env, key, &course);
     }
 
-    /// Read an instructor's total course count.
-    ///
-    /// Reads the persistent counter, falling back to the legacy instance
-    /// entry for instructors whose counters were written before the
-    /// storage-layout migration. See `migrate_instructor_counters`.
-    pub(super) fn read_instructor_course_count(env: &Env, instructor: &Address) -> u32 {
-        let key = DataKey2::InstructorCourseCountPersistent(instructor.clone());
-        if let Some(count) = env.storage().persistent().get::<DataKey2, u32>(&key) {
-            return count;
-        }
-        env.storage()
-            .instance()
-            .get::<DataKey2, u32>(&DataKey2::InstructorCourseCountLegacy(instructor.clone()))
-            .unwrap_or(0)
-    }
 
-    /// Read an instructor's pending course count.
-    ///
-    /// Reads the persistent counter, falling back to the legacy instance
-    /// entry for instructors whose counters were written before the
-    /// storage-layout migration. See `migrate_instructor_counters`.
-    pub(super) fn read_instructor_pending_course_count(env: &Env, instructor: &Address) -> u32 {
-        let key = DataKey2::InstructorPendingCountPersistent(instructor.clone());
-        if let Some(count) = env.storage().persistent().get::<DataKey2, u32>(&key) {
-            return count;
-        }
-        env.storage()
-            .instance()
-            .get::<DataKey2, u32>(&DataKey2::InstructorPendingCountLegacy(instructor.clone()))
-            .unwrap_or(0)
-    }
 
     pub(super) fn debit_instructor_earnings(
         env: &Env,
@@ -766,53 +735,6 @@ impl HamplardContract {
         }
     }
 
-    /// Add to the per-token arbitration fee reserve.
-    pub(super) fn credit_arbitration_fees_held(env: &Env, token: &Address, amount: i128) {
-        let key = DataKey2::ArbitrationFeesHeld(token.clone());
-        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        let new_balance = current
-            .checked_add(amount)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(&env, Error::ArithmeticOverflow));
-        env.storage().persistent().set(&key, &new_balance);
-        env.storage().persistent().extend_ttl(
-            &key,
-            Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_EXTEND_TO,
-        );
-    }
 
-    /// Release from the per-token arbitration fee reserve.
-    pub(super) fn debit_arbitration_fees_held(env: &Env, token: &Address, amount: i128) {
-        let key = DataKey2::ArbitrationFeesHeld(token.clone());
-        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        if amount > current {
-            soroban_sdk::panic_with_error!(&env, Error::InconsistentState);
-        }
-        let new_balance = current - amount;
-        if new_balance == 0 {
-            env.storage().persistent().remove(&key);
-        } else {
-            env.storage().persistent().set(&key, &new_balance);
-        }
-    }
 
-    /// Load an instructor's reputation stats, apply `f`, and persist the result.
-    pub(super) fn update_instructor_stats<F: FnOnce(&mut InstructorStats)>(
-        env: &Env,
-        instructor: &Address,
-        f: F,
-    ) {
-        let key = DataKey::InstructorStats(instructor.clone());
-        let mut stats: InstructorStats =
-            env.storage()
-                .persistent()
-                .get(&key)
-                .unwrap_or(InstructorStats {
-                    total_students: 0,
-                    total_completions: 0,
-                    total_certificates: 0,
-                });
-        f(&mut stats);
-        Self::persist(&env, &key, &stats);
-    }
 }

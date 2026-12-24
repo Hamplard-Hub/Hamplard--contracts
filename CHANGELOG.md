@@ -56,6 +56,13 @@ approximate merge date until a versioned release is tagged.
 
 ## [Unreleased]
 
+### Added
+
+- **#979** — Generic timelocked admin action queue: `queue_admin_action`, `execute_admin_action`, `cancel_admin_action`, `list_queued_admin_actions`, `get_queued_admin_action`, plus shared timelock setters/getters. Covers fee changes, treasury updates, limits, and time window settings; execution is allowed only after the timelock and either admin may cancel.
+- **#968** — Multi-token course pricing: `set_course_token_price`, `enroll_with_token`, per-token price/earnings getters. Prices are validated against approved tokens, earnings are tracked per token, and refunds are paid in the enrollment payment token.
+- **#964** — Optional certificate `metadata_hash` and `metadata_uri` (256-byte limit) at issuance, `update_certificate_metadata` for issuers with event emission, and metadata exposure through `get_certificate_metadata` / `verify_certificate_with_metadata`.
+- **#965** — Permissionless paginated `emit_expiring_certificates(course_id, within_ledgers, offset, limit)` that emits `certificate_expiring` events for unrevoked, expiring certificates without changing state.
+
 ### Breaking change
 
 - The `admin_transferred` event data is now `(previous_admin, new_admin, previous_secondary_admin, new_secondary_admin, ledger_seq)` (was `(previous_admin, new_admin, ledger_seq)`), so the event fully describes the admin key rotation. Indexers decoding the old 3-tuple must be updated. (#429)
