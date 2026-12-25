@@ -316,6 +316,25 @@ The only initialization path: initializes the contract atomically at deployment 
 
 ### Course management
 
+#### Course ID format
+
+A `course_id` is a **case-sensitive** string of **1–256 bytes** of printable
+ASCII (byte range `0x20`–`0x7E`), **excluding** the backtick (`` ` ``) and
+tilde (`~`) characters. The ID must not already be in use by an active or
+pending course, and must not refer to a course archived within the last
+172 800 ledgers (~30 days at 5 s/ledger).
+
+| Property | Rule |
+|---|---|
+| Character set | Printable ASCII `0x20`–`0x7E`, excluding `` ` `` and `~` |
+| Case sensitivity | IDs are stored and matched exactly as supplied; `COURSE-1` and `course-1` are distinct |
+| Length | 1–256 bytes |
+| Uniqueness | No active or pending course may share the same ID |
+| Cooldown | A previously-archived ID cannot be reused for 172 800 ledgers (~30 days) |
+
+Violations return `Error::InvalidCourseInput` (code 11) or
+`Error::CourseIdInCooldown` (code 14).
+
 | Function | Signer | Description |
 |---|---|---|
 | `register_instructor(instructor, profile_hash)` | Instructor | Register/update an instructor profile before publishing; adds the instructor to the indexed registry and emits `instructor_registered` |
@@ -331,6 +350,30 @@ The only initialization path: initializes the contract atomically at deployment 
 | `set_course_min_completion_ledgers(caller, course_id, min_completion_ledgers)` | Lead instructor or Admin | Set per-course minimum completion duration (`0..=MAX_MIN_COMPLETION_LEDGERS`) or `None` to reset to platform default |
 | `set_prerequisite_courses` / `set_max_certificates` / `update_content_hash` | Lead instructor or Admin | Configure prerequisites, certificate cap, and content commitment |
 | `archive_course(admin1, admin2, course_id, students_to_refund)` | Both admins | Permanently archive; optionally refund students |
+
+#### High-value course approval
+
+When an admin sets a price threshold with `set_high_value_course_threshold`,
+any course whose price meets or exceeds that threshold requires **two distinct
+admins (or approvers) to call `approve_course`** before it becomes Active.
+
+**Sequence:**
+
+1. Admin A calls `approve_course(caller=A, course_id)`. The contract records A's
+   address in persistent storage under `HighValueCourseApproval(course_id)` and
+   returns without changing the course status.
+2. Admin B calls `approve_course(caller=B, course_id)`. Because B ≠ A, the
+   contract clears the pending record and proceeds with the normal approval
+   flow — the course moves to Active.
+
+**Rules:**
+- The same address cannot supply both approvals. If A calls again before B
+  approves, the contract panics with `Error::HighValueApprovalConflict` (code 18).
+- Either call may use `approve_course` or `approve_course_with_note`
+  interchangeably.
+- Rejecting the course (via `reject_course`) or re-registering it clears the
+  pending first-approval record, so the two-approval sequence starts fresh.
+- If no threshold is set, all courses follow the standard single-approval flow.
 
 ### Enrollment and payments
 
@@ -434,6 +477,26 @@ index, membership, and count entries. Read the registry in pages by advancing
 > The full, generated interface includes many more configuration and query
 > entrypoints. See the `#[contractimpl]` block in `lib.rs` for the exhaustive
 > list and exact argument types.
+
+#### `list_courses` and `list_courses_by_status`
+
+`list_courses(offset, limit)` returns a page of up to `MAX_PAGE_SIZE` course
+IDs from the on-chain catalog in registration order. It reads exactly `limit`
+index entries — cost is O(`limit`).
+
+`list_courses_by_status(status, offset, limit)` filters the catalog by
+`CourseStatus` and returns a page of matching IDs. Because there is no
+per-status index, it scans the **entire catalog** from the beginning until it
+has collected `offset + limit` matches. For large catalogs with many archived
+courses, the read cost can grow proportionally to the total catalog size and
+may exceed the per-transaction read limit.
+
+**Recommendation for production use:** maintain a per-status index off-chain
+(via the `course_registered`, `course_approved`, `course_archived`, etc.
+events) and use `get_course(course_id)` to look up individual records rather
+than calling `list_courses_by_status` on a large catalog. Use
+`list_courses_by_status` only for small catalogs or low-frequency admin
+operations.
 
 ### Platform statistics
 
@@ -681,6 +744,25 @@ All arithmetic uses integer `u64` intermediates. Worked examples:
 ---
 
 ## Events
+
+### Event schema versioning
+
+Each event's topics tuple includes a **schema version** (`u32`) as the third
+element so indexers can detect payload changes without guessing:
+
+```
+topics = (event_name: Symbol, primary_id: T, schema_version: u32)
+```
+
+The current schema version for all events is **`1u32`**. The version is bumped
+only when the shape of the data tuple changes (fields added, removed, or
+reordered). Indexers should read `topics.2` and reject or route events whose
+version they do not understand, rather than attempting to decode an unknown
+layout.
+
+See [`docs/event-conventions.md`](docs/event-conventions.md) for the full
+convention reference, including guidance on bumping versions and a complete
+per-event payload table.
 
 | Event name                    | Payload                                     | When                                      |
 | ----------------------------- | ------------------------------------------- | ----------------------------------------- |
