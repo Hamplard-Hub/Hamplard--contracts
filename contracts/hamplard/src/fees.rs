@@ -289,4 +289,36 @@ impl HamplardContract {
         is_new_customer: bool,
         is_btc_eth: bool,
     ) -> RiskFeeApplied {
-        let base_fee_bps = Se
+        let configured_fee_bps = Self::get_fee_config(env.clone(), token.clone()).fee_bps;
+        let base_fee_bps = configured_fee_bps;
+
+        if payment_amount <= 0 {
+            return RiskFeeApplied {
+                payment_amount,
+                base_fee_bps,
+                risk_surcharge_bps: 0,
+                effective_fee_bps: base_fee_bps,
+                platform_fee: 0,
+                course_id: String::from_str(env, ""),
+                student: env.current_contract_address(),
+            };
+        }
+
+        let risk_surcharge_bps =
+            Self::risk_score_internal(env, payment_amount, is_new_customer, is_btc_eth)
+                .surcharge_bps;
+
+        let effective_fee_bps = base_fee_bps.saturating_add(risk_surcharge_bps).min(10000);
+        let platform_fee = Self::compute_fee_amount(env, payment_amount, effective_fee_bps);
+
+        RiskFeeApplied {
+            payment_amount,
+            base_fee_bps,
+            risk_surcharge_bps,
+            effective_fee_bps,
+            platform_fee,
+            course_id: String::from_str(env, ""),
+            student: env.current_contract_address(),
+        }
+    }
+}

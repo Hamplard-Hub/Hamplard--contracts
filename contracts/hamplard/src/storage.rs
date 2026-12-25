@@ -1,9 +1,9 @@
 use super::{
-    ApproverAssignment, CapacityMode, CoInstructor, Course, CourseStats, CourseTerms, Enrollment,
-    Error, HamplardContract, InstructorStats, PausedBy,
+    ApproverAssignment, CapacityMode, CoInstructor, Course, CourseStats, CourseStatus, CourseTerms,
+    Enrollment, Error, HamplardContract, InstructorStats, PausedBy,
 };
 use soroban_sdk::{
-    contracttype, Address, Env, IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
+    contracttype, Address, BytesN, Env, IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
 };
 
 // STORAGE KEYS
@@ -151,19 +151,19 @@ pub enum DataKey2 {
     ApprovedTokenList,
     /// Lifetime enrollment count per student (new-customer risk flag).
     StudentEnrollmentCount(Address),
-    /// Legacy instance-storage key for the per-instructor course count.
-    /// Retained only so the migration helper can read and clear the old
-    /// instance entry; new writes go to `InstructorCourseCountPersistent`.
+    /// Second-generation legacy instance key for the per-instructor course
+    /// count. Read only as a fallback after the authoritative persistent key
+    /// and before the original DataKey::InstructorCourseCount key.
     InstructorCourseCountLegacy(Address),
-    /// Legacy instance-storage key for the per-instructor pending count.
-    /// Retained only so the migration helper can read and clear the old
-    /// instance entry; new writes go to `InstructorPendingCountPersistent`.
+    /// Second-generation legacy instance key for the per-instructor pending
+    /// count. Read only as a fallback after the authoritative persistent key
+    /// and before DataKey::InstructorPendingCourseCount.
     InstructorPendingCountLegacy(Address),
-    /// Persistent per-instructor course count (migrated out of instance
-    /// storage so instance size no longer grows with the instructor count).
+    /// AUTHORITATIVE per-instructor course count. All reads must go through
+    /// read_instructor_course_count so legacy deployments remain supported.
     InstructorCourseCountPersistent(Address),
-    /// Persistent per-instructor pending course count (migrated out of
-    /// instance storage so instance size no longer grows with the instructor count).
+    /// AUTHORITATIVE per-instructor pending course count. All reads must go
+    /// through read_instructor_pending_course_count.
     InstructorPendingCountPersistent(Address),
     /// Threshold price (in stroops) above which a course is "high-value"
     /// and requires co-signature from two different admins to approve
@@ -180,6 +180,7 @@ pub enum DataKey2 {
     /// These funds are reserved for pending arbitration cases and are not
     /// available for instructor withdrawals or emergency sweeps.
     ArbitrationFeesHeld(Address),
+    InstructorFeeTiers,
     /// Bounded admin-supplied reason for freezing an instructor.
     InstructorBlockReason(Address),
     /// Bounded admin-supplied reason for blocking a student.
@@ -187,8 +188,17 @@ pub enum DataKey2 {
     /// Contract-held reserve, per token, that funds the platform-fee share of
     /// refunds so they never need a signature from the treasury account
     RefundReserve(Address),
+    /// Platform-fee refunds committed to pending refund requests, per token
+    /// (in stroops). Incremented when a refund request is filed and released
+    /// when it is resolved, so `get_total_liabilities` protects the funds
+    /// outstanding requests will need from `withdraw_tokens`.
+    CommittedRefundReserve(Address),
+    /// Explicit fee override in basis points for an unarchived course.
+    CourseFeeOverrideBps(String),
     /// Snapshot of course terms keyed by `(course_id, version)` (#371).
     CourseTerms(String, u32),
+    /// Keyed by course ID, registration ledger, and coupon code hash.
+    CourseCoupon(String, u32, BytesN<32>),
     /// Per-instructor set of token addresses in which the instructor currently
     /// holds a non-zero withdrawable earnings balance.
     InstructorEarningTokens(Address),
@@ -203,11 +213,127 @@ pub enum DataKey2 {
     CourseIndex(u32),
     /// Number of indexed entries in the on-chain catalog (#395).
     CourseCount,
+    /// Incremental number of courses currently in each lifecycle status.
+    CourseStatusCount(CourseStatus),
+    /// Incremental number of currently live (not revoked) certificates.
+    TotalCertificates,
+    /// Append-only list of tokens that have accrued platform fees.
+    PlatformFeeTokens,
     /// Course ID at position `u32` in an instructor's course list (#396).
     InstructorCourseIndex(Address, u32),
-    /// Assigned approver and review deadline for a pending course (#1000).
-    ApproverAssignment(String),
+    /// Cached token decimals for approved tokens.
+    ApprovedTokenDecimals(Address),
+    /// Pending co-instructor invitation for a course.
+    PendingCoInstructor(String, Address),
+    /// List of pending co-instructor addresses for a course.
+    PendingCoInstructorList(String),
+    /// Accumulated platform fees for a token (swept to treasury).
+    PlatformFeesAccumulated(Address),
+    /// Expiration ledger for pending admin transfer.
+    PendingAdminExpiresAt,
+    /// Course statistics (total enrollments, active enrollments, etc.).
+    CourseStats(String),
+    /// Counter for generating unique arbitration case IDs.
+    ArbitrationCaseCounter,
+    /// Exclusive ledger deadline for an instructor promotion.
+    InstructorFeeHoliday(Address),
+    TreasurySplit,
+    PendingTreasurySplit,
+    /// Immutable certificate template snapshot keyed by `(course_id, version)`.
+    CertificateTemplate(String, u32),
+    /// Latest registered certificate template version for a course (0/absent = none).
+    CertificateTemplateVersion(String),
+    /// Optional 32-byte review note hash recorded by an approver or admin
+    /// on `approve_course_with_note` or `reject_course_with_note`.
+    CourseReviewNoteHash(String),
+    /// Counter for generating unique dispute IDs
+    DisputeCounter,
+    /// Dispute record by dispute ID
+    QualityDispute(String),
+    /// Disputes indexed by (student, course_id) for fast lookup
+    StudentCourseDispute(Address, String),
+    /// Preview enrollment configuration by course ID
+    PreviewConfig(String),
 }
+
+/// Overflow keys split out to avoid the #[contracttype] variant-count limit (DataKey3).
+#[contracttype]
+pub enum DataKey3 {
+    /// Preview enrollment record by (student, course_id)
+    PreviewEnrollment(Address, String),
+    /// Warning count per instructor for quality disputes
+    InstructorWarningCount(Address),
+    /// Index of courses by category for discovery
+    CoursesByCategory(String),
+    /// Index of courses by language for filtering
+    CoursesByLanguage(String),
+    /// Configurable validity window (in ledgers) for pending co-instructor
+    /// invitations.
+    CoInstructorInviteExpiry,
+    /// Instructor address at position `u32` in the global registry (#901).
+    InstructorRegistryIndex(u32),
+    /// Number of indexed entries in the global instructor registry (#901).
+    InstructorRegistryCount,
+    /// O(1) membership check for the global instructor registry (#901).
+    InstructorRegistryMembership(Address),
+    ReferralShareBps,
+    ReferralEarnings(Address, Address),
+    ReferralTotalEarnings(Address),
+    SubscriptionPlan(u32),
+    SubscriptionPlanCounter,
+    Subscription(Address, Address),
+    CourseCohorts(String),
+    TransferPolicy(String),
+    /// Bundled course offering keyed by bundle ID.
+    Bundle(String),
+    /// Monotonic scholarship pool counter.
+    ScholarshipPoolCounter,
+    /// Sponsor-funded scholarship pool keyed by pool ID.
+    ScholarshipPool(String),
+    /// Whether a student has already claimed a given scholarship pool.
+    ScholarshipClaimed(String, Address),
+    /// Original payer for an enrollment when different from the student.
+    EnrollmentPayer(Address, String),
+    /// Installment configuration for a course.
+    InstallmentPlan(String),
+    /// Per-enrollment installment payment state.
+    InstallmentState(Address, String),
+    /// Maps a course ID to the latest scholarship pool created for it.
+    ScholarshipPoolAlias(String),
+    /// Incremental reputation counters for an instructor (#978).
+    InstructorReputationStats(Address),
+    /// Aggregate star-rating counters for a course (#978).
+    CourseRatingStats(String),
+    /// Star rating submitted by a student for a course (#978).
+    StudentCourseRating(Address, String),
+    /// Aggregate rating (count + star sum) for a course (#962).
+    CourseRating(String),
+    /// Optional permission bits for an accepted course co-instructor (#1133).
+    CoPermissions(String, Address),
+    CompletionRebateConfig,
+    /// Unswept platform fees attributed to each instructor, by token.
+    InstructorFeeContributions(Address, Address),
+    InstructorFeeQueue(Address, u64),
+    InstructorFeeQueueBounds(Address),
+    AttributedPlatformFees(Address),
+    CertificateRevocationDetails(String),
+    /// Off-chain instructor profile commitment set by
+    /// `register_instructor()` before (or after) publishing a course (#997).
+    InstructorProfile(Address),
+    /// Course ID at position `u32` in a student's enrollment list (#996),
+    /// in first-enrollment order. Append-only: refunds, expiry, and
+    /// re-enrollment never remove or duplicate an entry, so
+    /// `get_student_overview` can page a student's courses without
+    /// scanning the catalog.
+    StudentCourseIndex(Address, u32),
+    /// Number of indexed entries in a student's enrollment list (#996).
+    StudentCourseCount(Address),
+    /// Dedupe marker: present once `course_id` is in the student's
+    /// enrollment index (#996), so re-enrolling never duplicates it.
+    StudentCourseIndexed(Address, String),
+}
+
+
 
 impl HamplardContract {
     pub(super) fn read_total_active_enrollments(env: &Env) -> u32 {

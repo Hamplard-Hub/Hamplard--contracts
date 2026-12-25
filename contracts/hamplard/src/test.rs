@@ -8506,7 +8506,7 @@ fn test_mark_completed_default_zero_delay_allows_immediate_completion() {
 }
 
 #[test]
-fn test_set_course_min_completion_ledgers_overrides_default_and_shown_in_get_course() {
+fn test_set_course_min_completion_overrides_default_and_shown_in_get_course() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
@@ -8537,7 +8537,7 @@ fn test_set_course_min_completion_ledgers_overrides_default_and_shown_in_get_cou
     let default_course_id = String::from_str(&env, "COURSE-MIN-DEFAULT");
     let override_course_id = String::from_str(&env, "COURSE-MIN-OVERRIDE");
 
-    client.set_course_min_completion_ledgers(&instructor, &override_course_id, &Some(10u32));
+    client.set_course_min_completion(&instructor, &override_course_id, &Some(10u32));
 
     assert_eq!(
         client
@@ -8606,7 +8606,7 @@ fn test_mark_completed_enforces_per_course_min_completion_ledgers() {
     );
     let course_id = String::from_str(&env, "COURSE-MIN-CUSTOM-ENFORCE");
 
-    client.set_course_min_completion_ledgers(&admin, &course_id, &Some(30u32));
+    client.set_course_min_completion(&admin, &course_id, &Some(30u32));
     assert_eq!(
         client.get_course(&course_id).unwrap().min_completion_ledgers,
         30u32
@@ -8626,7 +8626,7 @@ fn test_mark_completed_enforces_per_course_min_completion_ledgers() {
 }
 
 #[test]
-fn test_set_course_min_completion_ledgers_none_resets_to_default() {
+fn test_set_course_min_completion_none_resets_to_default() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
@@ -8643,13 +8643,13 @@ fn test_set_course_min_completion_ledgers_none_resets_to_default() {
     );
     let course_id = String::from_str(&env, "COURSE-MIN-RESET");
 
-    client.set_course_min_completion_ledgers(&instructor, &course_id, &Some(100u32));
+    client.set_course_min_completion(&instructor, &course_id, &Some(100u32));
     assert_eq!(
         client.get_course(&course_id).unwrap().min_completion_ledgers,
         100u32
     );
 
-    client.set_course_min_completion_ledgers(&instructor, &course_id, &None);
+    client.set_course_min_completion(&instructor, &course_id, &None);
     assert_eq!(
         client.get_course(&course_id).unwrap().min_completion_ledgers,
         25u32
@@ -8657,7 +8657,7 @@ fn test_set_course_min_completion_ledgers_none_resets_to_default() {
 }
 
 #[test]
-fn test_set_course_min_completion_ledgers_accepts_bounds() {
+fn test_set_course_min_completion_accepts_bounds() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
@@ -8672,13 +8672,13 @@ fn test_set_course_min_completion_ledgers_accepts_bounds() {
     );
     let course_id = String::from_str(&env, "COURSE-MIN-BOUNDS");
 
-    client.set_course_min_completion_ledgers(&instructor, &course_id, &Some(0u32));
+    client.set_course_min_completion(&instructor, &course_id, &Some(0u32));
     assert_eq!(
         client.get_course(&course_id).unwrap().min_completion_ledgers,
         0u32
     );
 
-    client.set_course_min_completion_ledgers(
+    client.set_course_min_completion(
         &instructor,
         &course_id,
         &Some(HamplardContract::MAX_MIN_COMPLETION_LEDGERS),
@@ -8691,7 +8691,7 @@ fn test_set_course_min_completion_ledgers_accepts_bounds() {
 
 #[test]
 #[should_panic(expected = "Error(Contract, #11)")]
-fn test_set_course_min_completion_ledgers_rejects_above_max() {
+fn test_set_course_min_completion_rejects_above_max() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
@@ -8706,7 +8706,7 @@ fn test_set_course_min_completion_ledgers_rejects_above_max() {
     );
     let course_id = String::from_str(&env, "COURSE-MIN-OVERFLOW");
 
-    client.set_course_min_completion_ledgers(
+    client.set_course_min_completion(
         &instructor,
         &course_id,
         &Some(HamplardContract::MAX_MIN_COMPLETION_LEDGERS + 1),
@@ -8715,7 +8715,7 @@ fn test_set_course_min_completion_ledgers_rejects_above_max() {
 
 #[test]
 #[should_panic(expected = "Error(Contract, #2)")]
-fn test_set_course_min_completion_ledgers_rejects_unauthorized_caller() {
+fn test_set_course_min_completion_rejects_unauthorized_caller() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
@@ -8731,12 +8731,12 @@ fn test_set_course_min_completion_ledgers_rejects_unauthorized_caller() {
     let course_id = String::from_str(&env, "COURSE-MIN-UNAUTH");
     let stranger = Address::generate(&env);
 
-    client.set_course_min_completion_ledgers(&stranger, &course_id, &Some(15u32));
+    client.set_course_min_completion(&stranger, &course_id, &Some(15u32));
 }
 
 #[test]
 #[should_panic(expected = "Error(Contract, #10)")]
-fn test_set_course_min_completion_ledgers_rejects_archived_course() {
+fn test_set_course_min_completion_rejects_archived_course() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
@@ -8754,12 +8754,12 @@ fn test_set_course_min_completion_ledgers_rejects_archived_course() {
     client.pause_course(&admin, &course_id);
     client.archive_course(&admin, &sec_admin, &course_id, &None);
 
-    client.set_course_min_completion_ledgers(&admin, &course_id, &Some(15u32));
+    client.set_course_min_completion(&admin, &course_id, &Some(15u32));
 }
 
 #[test]
 #[should_panic(expected = "Error(Contract, #8)")]
-fn test_set_course_min_completion_ledgers_rejects_frozen_instructor() {
+fn test_set_course_min_completion_rejects_frozen_instructor() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = HamplardContractClient::new(&env, &contract_id);
 
@@ -8775,7 +8775,7 @@ fn test_set_course_min_completion_ledgers_rejects_frozen_instructor() {
     let course_id = String::from_str(&env, "COURSE-MIN-FROZEN");
 
     client.freeze_instructor(&admin, &instructor, &String::from_str(&env, "frozen"));
-    client.set_course_min_completion_ledgers(&instructor, &course_id, &Some(15u32));
+    client.set_course_min_completion(&instructor, &course_id, &Some(15u32));
 }
 
 // ============================================================
