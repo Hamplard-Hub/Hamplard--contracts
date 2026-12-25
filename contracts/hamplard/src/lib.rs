@@ -3220,6 +3220,21 @@ impl HamplardContract {
     /// # Arguments
     /// - `caller`    — must be admin or an approved approver
     /// - `course_id` — the course to approve
+    ///
+    /// # High-value course two-approval flow
+    ///
+    /// When `set_high_value_course_threshold` has set a threshold and the
+    /// course price meets or exceeds it, two **distinct** admins or approvers
+    /// must each call `approve_course` before the course becomes Active:
+    ///
+    /// 1. The first caller's address is recorded in persistent storage.
+    ///    The function returns without changing the course status.
+    /// 2. A second, different caller completes the approval; the pending record
+    ///    is cleared and the course moves to Active.
+    ///
+    /// If the same address calls twice, the contract panics with
+    /// `Error::HighValueApprovalConflict` (code 18). Rejecting the course or
+    /// re-registering it clears the pending record so the sequence restarts.
     pub fn approve_course(env: Env, caller: Address, course_id: String) {
         Self::approve_course_internal(&env, &caller, &course_id, None, false);
     }
@@ -13197,6 +13212,16 @@ impl HamplardContract {
     /// as soon as the page is full.
     ///
     /// Returns an empty list when `offset` is beyond the last matching course.
+    ///
+    /// # Performance warning
+    ///
+    /// This function scans the **entire course catalog** from the beginning on
+    /// every call because there is no per-status index. For large catalogs the
+    /// read cost grows proportionally to the total number of registered courses
+    /// (not just the matching ones) and may approach the per-transaction read
+    /// limit. For production use at scale, maintain a filtered index off-chain
+    /// using the `course_registered`, `course_approved`, `course_archived`, and
+    /// related events, and query individual records with `get_course`.
     pub fn list_courses_by_status(
         env: Env,
         status: CourseStatus,

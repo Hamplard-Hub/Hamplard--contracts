@@ -17,13 +17,16 @@ env.events().publish(topics, data);
 ### Topics tuple
 
 ```
-topics = (event_name: Symbol, primary_id: T)
+topics = (event_name: Symbol, primary_id: T, schema_version: u32)
 ```
 
 | Slot | Type | Description |
 |---|---|---|
 | `topics.0` / slot 0 | `Symbol` | The event name, e.g. `Symbol::new(&env, "course_registered")`. |
 | `topics.1` / slot 1 | `T` | The **primary resource key** scoping this event to one resource (course ID, certificate ID, student address, admin address, etc.). Used by indexers for filtered subscriptions. |
+| `topics.2` / slot 2 | `u32` | **Schema version** — starts at `1u32` and is bumped whenever the data tuple shape changes (fields added, removed, or reordered). Indexers must check this field and reject or route events with an unexpected version rather than silently misparse the payload. |
+
+**Current schema version: `1u32`** (all events).
 
 ### Data tuple
 
@@ -195,11 +198,24 @@ resource without also deserializing `topics`. Repeating the primary ID in
 
 - [ ] `topics.0` is a `Symbol` with a descriptive, snake_case event name.
 - [ ] `topics.1` is the primary resource identifier (course ID, certificate ID, address, …).
+- [ ] `topics.2` is `1u32` (the initial schema version for a brand-new event).
 - [ ] `data.0` repeats `topics.1` exactly.
 - [ ] `data.1` is an `Address` — never a `Symbol`, `String`, or integer.
 - [ ] `data.2` is `ledger_seq: u32` (or a semantically equivalent named field like `completion_ledger`).
 - [ ] Additional fields (`data.3+`) are in a stable, documented order.
 - [ ] The new event is added to this reference table.
+
+### When to bump the schema version
+
+Bump `topics.2` from `N` to `N+1` whenever the **shape** of the data tuple changes:
+
+- A field is added, removed, or reordered.
+- A field's type changes (e.g. `u32` → `i128`).
+
+Do **not** bump for purely additive changes where old decoders still work (this
+situation does not arise with fixed-arity Soroban tuples, so in practice every
+structural change requires a bump). Document the new layout in this file and
+in the README events table when you bump.
 # Event Conventions
 
 The contract currently publishes events inline in
