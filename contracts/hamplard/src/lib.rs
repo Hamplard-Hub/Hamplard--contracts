@@ -302,6 +302,13 @@ impl From<Error> for soroban_sdk::Error {
         soroban_sdk::Error::from_contract_error(e as u32)
     }
 }
+mod errors;
+mod fees;
+mod enrollment;
+mod certificates;
+mod admin;
+mod refunds;
+
 // Embed version and source metadata into the deployed Wasm so operators can
 // identify which build is live after an upgrade.
 soroban_sdk::contractmeta!(key = "version", val = "0.1.0");
@@ -12239,84 +12246,6 @@ impl HamplardContract {
             (Symbol::new(&env, "platform_fees_swept"), token.clone()),
             (treasury, token, treasury_amount, env.ledger().sequence()),
         );
-    }
-
-    /// Pay the platform-fee share of a refund to `student` out of the
-    /// contract-held refund reserve for `token`.
-    fn pay_platform_refund(env: &Env, token: &Address, student: &Address, amount: i128) {
-        let key = DataKey2::RefundReserve(token.clone());
-        let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        if balance < amount {
-            soroban_sdk::panic_with_error!(&env, Error::InsufficientRefundReserve);
-        }
-        Self::persist(env, &key, &(balance - amount));
-        token::Client::new(env, token).transfer(&env.current_contract_address(), student, &amount);
-        Self::decrement_platform_fees_collected(env, token, amount);
-    }
-
-    /// Add `amount` of platform-fee refunds to the committed reserve for
-    /// `token`. Called when a refund request is filed so outstanding requests
-    /// are accounted for as liabilities.
-    fn commit_refund_reserve(env: &Env, token: &Address, amount: i128) {
-        if amount <= 0 {
-            return;
-        }
-        let key = DataKey2::CommittedRefundReserve(token.clone());
-        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        let updated = current
-            .checked_add(amount)
-            .unwrap_or_else(|| soroban_sdk::panic_with_error!(env, Error::ArithmeticOverflow));
-        Self::persist(env, &key, &updated);
-
-        if current == 0 {
-            let tokens_key = DataKey2::PlatformFeeTokens;
-            let mut tokens: Vec<Address> = env
-                .storage()
-                .persistent()
-                .get(&tokens_key)
-                .unwrap_or_else(|| Vec::new(env));
-            if !tokens.contains(token) {
-                tokens.push_back(token.clone());
-                Self::persist(env, &tokens_key, &tokens);
-            }
-        }
-    }
-
-    /// Release up to `amount` of previously committed refund reserve for
-    /// `token`. Called once a refund request is resolved, cancelled or
-    /// rejected so the commitment no longer blocks withdrawals.
-    fn release_refund_reserve(env: &Env, token: &Address, amount: i128) {
-        if amount <= 0 {
-            return;
-        }
-        let key = DataKey2::CommittedRefundReserve(token.clone());
-        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        let updated = current.saturating_sub(amount);
-        if updated == 0 {
-            env.storage().persistent().remove(&key);
-        } else {
-            Self::persist(env, &key, &updated);
-        }
-    }
-
-
-
-
-    /// Get a refund request record by student and course ID
-    /// Return the refund request record for `(student, course_id)`, if any.
-    ///
-    /// - **Arguments:** `student` — student address; `course_id` — course identifier
-    /// - **Auth:** Anyone (read-only query; no authorization required)
-    /// - **Errors:** None (returns `None` if no request exists)
-    /// - **Events:** None
-    pub fn get_refund_request(
-        env: Env,
-        student: Address,
-        course_id: String,
-    ) -> Option<RefundRequest> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::RefundRequest(student, course_id))
     }
 
     /// Get the number of courses an instructor has registered.
