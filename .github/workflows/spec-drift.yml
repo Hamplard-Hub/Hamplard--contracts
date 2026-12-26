@@ -1,0 +1,120 @@
+name: Contract Spec Drift
+
+# Runs on every pull request that touches lib.rs or the spec file itself.
+# Fails if the public API changed without updating CONTRACT_SPEC.md, or if
+# CONTRACT_SPEC.md changed without a CHANGELOG entry.
+on:
+  pull_request:
+    paths:
+      - "contracts/hamplard/src/lib.rs"
+      - "CONTRACT_SPEC.md"
+      - "CHANGELOG.md"
+      - ".github/workflows/spec-drift.yml"
+
+jobs:
+  spec-drift:
+    name: Check contract spec for drift
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ------------------------------------------------------------------ #
+      # 1. Extract the current public function list from source.            #
+      # ------------------------------------------------------------------ #
+      - name: Extract public API from source
+        id: extract
+        run: |
+          python3 scripts/extract_spec.py \
+            contracts/hamplard/src/lib.rs \
+            > /tmp/spec_from_source.txt
+          echo "Extracted $(wc -l < /tmp/spec_from_source.txt) function signatures"
+
+      # ------------------------------------------------------------------ #
+      # 2. Extract the same list from the committed spec file.              #
+      # ------------------------------------------------------------------ #
+      - name: Extract public API from CONTRACT_SPEC.md
+        run: |
+          # Pull every line inside a fenced code block from CONTRACT_SPEC.md
+          # that starts with "pub fn", then apply the same normalisation as
+          # extract_spec.py so the diff is purely semantic, not whitespace.
+          python3 - <<'EOF'
+          import re, sys
+
+          with open("CONTRACT_SPEC.md") as f:
+              content = f.read()
+
+          # Collect all lines inside ``` fences
+          in_fence = False
+          sigs = []
+          for line in content.splitlines():
+              if line.strip().startswith("```"):
+                  in_fence = not in_fence
+                  continue
+              if in_fence and line.strip().startswith("pub fn"):
+                  # Normalise whitespace
+                  sig = " ".join(line.split())
+                  # Remove trailing comma before closing paren
+                  sig = re.sub(r",\s*\)", ")", sig)
+                  # Normalise space after opening paren
+                  sig = re.sub(r"\(\s+", "(", sig)
+                  sig = sig.rstrip(", ")
+                  sigs.append(sig)
+
+          with open("/tmp/spec_from_file.txt", "w") as out:
+              out.write("\n".join(sorted(sigs)) + "\n")
+          print(f"Found {len(sigs)} signatures in CONTRACT_SPEC.md")
+          EOF
+
+      # ------------------------------------------------------------------ #
+      # 3. Sort both lists and diff.                                        #
+      # ------------------------------------------------------------------ #
+      - name: Sort extracted source signatures
+        run: sort /tmp/spec_from_source.txt -o /tmp/spec_from_source_sorted.txt
+
+      - name: Sort spec-file signatures
+        run: sort /tmp/spec_from_file.txt -o /tmp/spec_from_file_sorted.txt
+
+      - name: Diff source vs committed spec
+        id: diff_spec
+        run: |
+          if ! diff -u /tmp/spec_from_file_sorted.txt /tmp/spec_from_source_sorted.txt; then
+            echo ""
+            echo "❌  CONTRACT_SPEC.md is out of date with contracts/hamplard/src/lib.rs."
+            echo "    Re-run scripts/extract_spec.py and update CONTRACT_SPEC.md, then"
+            echo "    add a CHANGELOG entry under '## Unreleased' describing the API change."
+            exit 1
+          fi
+          echo "✅  CONTRACT_SPEC.md matches the source."
+
+      # ------------------------------------------------------------------ #
+      # 4. If CONTRACT_SPEC.md changed on this PR, require a CHANGELOG      #
+      #    entry.                                                           #
+      # ------------------------------------------------------------------ #
+      - name: Require CHANGELOG entry when spec changes
+        run: |
+          # Check whether CONTRACT_SPEC.md is modified in this PR by comparing
+          # against the merge base.
+          BASE=$(git merge-base HEAD origin/${{ github.base_ref }})
+          SPEC_CHANGED=$(git diff --name-only "$BASE" HEAD -- CONTRACT_SPEC.md)
+
+          if [ -z "$SPEC_CHANGED" ]; then
+            echo "CONTRACT_SPEC.md not modified — skipping CHANGELOG check."
+            exit 0
+          fi
+
+          echo "CONTRACT_SPEC.md was modified. Checking for CHANGELOG entry…"
+
+          CHANGELOG_CHANGED=$(git diff --name-only "$BASE" HEAD -- CHANGELOG.md)
+          if [ -z "$CHANGELOG_CHANGED" ]; then
+            echo ""
+            echo "❌  CONTRACT_SPEC.md changed but CHANGELOG.md was not updated."
+            echo "    Add an entry under '## Unreleased' in CHANGELOG.md that"
+            echo "    describes the public API change before merging."
+            exit 1
+          fi
+
+          echo "✅  CHANGELOG.md updated alongside CONTRACT_SPEC.md."

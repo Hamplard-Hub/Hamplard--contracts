@@ -15493,6 +15493,38 @@ impl HamplardContract {
             .unwrap_or(0)
     }
 
+    /// List the first `MAX_PAGE_SIZE` (50) certificate IDs issued for a course,
+    /// in issuance order.
+    ///
+    /// **Deprecated** — this function is capped at 50 results and will not
+    /// return all certificates once a course exceeds that number. Use
+    /// `get_course_certificates_page(course_id, offset, limit)` to iterate
+    /// over the full list page by page, and `get_course_certificate_count` to
+    /// know the total. This cap prevents unbounded reads that would fail under
+    /// high certificate volumes.
+    ///
+    /// Populated by `issue_certificate` as an append-only index and consumed by
+    /// `bulk_revoke_course_certificates()`. Returns an empty list for a course
+    /// with no issued certificates.
+    pub fn get_course_certificates(env: Env, course_id: String) -> Vec<String> {
+        let all: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CourseCertificates(course_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        let total = all.len();
+        let end = total.min(Self::MAX_PAGE_SIZE);
+        if end == total {
+            return all;
+        }
+        let mut page: Vec<String> = Vec::new(&env);
+        let mut i = 0u32;
+        while i < end {
+            page.push_back(all.get(i).unwrap());
+            i += 1;
+        }
+        page
+    }
     /// Admin enables or disables risk-based fee surcharge pricing.
     pub fn set_risk_config_enabled(env: Env, admin: Address, enabled: bool) {
         admin.require_auth();

@@ -58,6 +58,24 @@ approximate merge date until a versioned release is tagged.
 
 - Add revocation reason catalogue and optional note commitments. `get_certificate_status` now returns a structured status/metadata view; enum-only callers can migrate to `get_certificate_state`. Stored Certificate encoding is unchanged (#988).
 
+### Changed
+
+- `get_course_certificates(course_id)` now returns at most `MAX_PAGE_SIZE` (50)
+  certificate IDs instead of the full unbounded list. Callers that need the
+  complete list must switch to `get_course_certificates_page(course_id, offset,
+  limit)` and iterate until the page is empty, and may use
+  `get_course_certificate_count(course_id)` to know the total ahead of time.
+  The function is marked deprecated in its doc comment. Closes #921.
+
+### Added
+
+- `CONTRACT_SPEC.md` — a committed, human-readable record of every public
+  function signature. Added alongside `scripts/extract_spec.py` (a Python
+  helper that extracts and normalises signatures from `lib.rs`) and
+  `.github/workflows/spec-drift.yml` (a CI workflow that diffs the committed
+  spec against the source on every PR and blocks merge when they diverge
+  without an accompanying CHANGELOG entry). Closes #922.
+
 ### Storage layout change
 
 ---
