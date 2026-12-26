@@ -5,10 +5,14 @@ CONTRACT_NAME = hamplard
 WASM_PATH     = target/wasm32v1-none/release/$(CONTRACT_NAME).wasm
 WASM_OPT      = target/wasm32v1-none/release/$(CONTRACT_NAME).optimized.wasm
 
-.PHONY: test build optimize deploy-testnet deploy-and-init-testnet clean fmt fmt-check check lint snapshots
+.PHONY: test bench build optimize deploy-testnet deploy-and-init-testnet clean fmt fmt-check check lint check-events deny snapshots
 
-test:
-	cargo test
+test:		## Run the full test suite (all targets, reports every failure)
+	cargo test -p hamplard --no-fail-fast
+
+# Re-run the benchmark_* tests and regenerate the table in docs/BENCHMARKS.md.
+bench:
+	sh ./scripts/bench.sh
 
 build:
 	stellar contract build
@@ -40,12 +44,19 @@ fmt-check:
 check:
 	cargo check
 
+# Verify that the publish call sites, EVENT_TOPIC_NAMES and
+# docs/event-conventions.md list exactly the same event topics (#913).
+check-events:
+	python3 ./scripts/check_event_catalogue.py
+
 lint:
 	cargo clippy --all-targets -- -D warnings
 
-snapshots:
-	cargo clean
-	cargo test
+deny:
+	cargo deny --manifest-path ../../Cargo.toml --locked check
+
+snapshots:		## Regenerate test snapshots intentionally (never run on CI)
+	UPDATE_SNAPSHOTS=1 cargo test
 
 clean:
 	cargo clean

@@ -5,3 +5,7 @@
 .agents/
 issue.md
 skills-lock.json
+
+# Test snapshots are regenerated on purpose with `make snapshots`
+# (UPDATE_SNAPSHOTS=1 cargo test) and must not be committed.
+/contracts/hamplard/test_snapshots/
