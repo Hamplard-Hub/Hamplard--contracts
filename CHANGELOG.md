@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project does not yet use Semantic Versioning; entries below are grouped by
 approximate merge date until a versioned release is tagged.
 
+### Added
+
+- Automated instructor payouts (#969): `set_payout_config(instructor, token, payout_address, threshold)` registers an indexed payout configuration; changing the payout destination creates a delayed pending change (`PAYOUT_ADDRESS_CHANGE_DELAY_LEDGERS = 17_280`) to be finalized permissionlessly or lazily during batch processing; `process_payouts(offset, limit)` processes a page capped at 50 configurations, skips balances below threshold, transfers the full balance, and restores balances while emitting `payout_failed` when a transfer fails. Adds `PayoutConfig`, `PendingPayoutAddressChange`, `PayoutBatchResult`, `DataKey3`, errors 93–97, and payout events.
+- Organisation revenue sharing (#970): `set_course_organization(caller, course_id, organization, share_bps)` assigns an organisation share that counts toward the 10,000 bps cap with co-instructors and pending invitations, participates in enrollment credit and refund debits, and is withdrawable by the organisation without granting any co-instructor listing or course permissions. Removes with `share_bps = 0`.
+- Third-party completion verifiers (#972): `add_course_verifier`, `remove_course_verifier`, `get_course_verifiers`, and `is_course_verifier` manage a bounded (20) per-course verifier list; registered verifiers may call `mark_completed`, and the existing `course_completed` event identifies the verifier in its actor field. Adds errors 98–101 and `verifier_added`/`verifier_removed` events.
+- Platform-wide announcements (#973): primary-admin `post_announcement(hash, severity, expires_at)` validates input, retains the latest `MAX_ANNOUNCEMENTS` (5) entries in bounded storage, and emits `announcement_posted`. Getters: `get_announcements`, `get_active_announcements`, `get_latest_announcements`, `get_announcement`. Adds error 102.
+- New `DataKey3` overflow storage enum keeps existing `DataKey`/`DataKey2` encodings unchanged.
+
 - Add optional lead-managed co-instructor content, completion and certificate permissions in separate persistent entries; revenue shares retain zero permissions by default (#984).
 
 ### Added
