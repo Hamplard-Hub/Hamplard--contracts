@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project does not yet use Semantic Versioning; entries below are grouped by
 approximate merge date until a versioned release is tagged.
 
+### Added
+
+- Automated instructor payouts (#969): `set_payout_config(instructor, token, payout_address, threshold)` registers an indexed payout configuration; changing the payout destination creates a delayed pending change (`PAYOUT_ADDRESS_CHANGE_DELAY_LEDGERS = 17_280`) to be finalized permissionlessly or lazily during batch processing; `process_payouts(offset, limit)` processes a page capped at 50 configurations, skips balances below threshold, transfers the full balance, and restores balances while emitting `payout_failed` when a transfer fails. Adds `PayoutConfig`, `PendingPayoutAddressChange`, `PayoutBatchResult`, `DataKey3`, errors 93–97, and payout events.
+- Organisation revenue sharing (#970): `set_course_organization(caller, course_id, organization, share_bps)` assigns an organisation share that counts toward the 10,000 bps cap with co-instructors and pending invitations, participates in enrollment credit and refund debits, and is withdrawable by the organisation without granting any co-instructor listing or course permissions. Removes with `share_bps = 0`.
+- Third-party completion verifiers (#972): `add_course_verifier`, `remove_course_verifier`, `get_course_verifiers`, and `is_course_verifier` manage a bounded (20) per-course verifier list; registered verifiers may call `mark_completed`, and the existing `course_completed` event identifies the verifier in its actor field. Adds errors 98–101 and `verifier_added`/`verifier_removed` events.
+- Platform-wide announcements (#973): primary-admin `post_announcement(hash, severity, expires_at)` validates input, retains the latest `MAX_ANNOUNCEMENTS` (5) entries in bounded storage, and emits `announcement_posted`. Getters: `get_announcements`, `get_active_announcements`, `get_latest_announcements`, `get_announcement`. Adds error 102.
+- New `DataKey3` overflow storage enum keeps existing `DataKey`/`DataKey2` encodings unchanged.
+
 - Add optional lead-managed co-instructor content, completion and certificate permissions in separate persistent entries; revenue shares retain zero permissions by default (#984).
 
 ### Added
@@ -50,11 +58,36 @@ approximate merge date until a versioned release is tagged.
 
 - Add revocation reason catalogue and optional note commitments. `get_certificate_status` now returns a structured status/metadata view; enum-only callers can migrate to `get_certificate_state`. Stored Certificate encoding is unchanged (#988).
 
+### Changed
+
+- `get_course_certificates(course_id)` now returns at most `MAX_PAGE_SIZE` (50)
+  certificate IDs instead of the full unbounded list. Callers that need the
+  complete list must switch to `get_course_certificates_page(course_id, offset,
+  limit)` and iterate until the page is empty, and may use
+  `get_course_certificate_count(course_id)` to know the total ahead of time.
+  The function is marked deprecated in its doc comment. Closes #921.
+
+### Added
+
+- `CONTRACT_SPEC.md` — a committed, human-readable record of every public
+  function signature. Added alongside `scripts/extract_spec.py` (a Python
+  helper that extracts and normalises signatures from `lib.rs`) and
+  `.github/workflows/spec-drift.yml` (a CI workflow that diffs the committed
+  spec against the source on every PR and blocks merge when they diverge
+  without an accompanying CHANGELOG entry). Closes #922.
+
 ### Storage layout change
 
 ---
 
 ## [Unreleased]
+
+### Added
+
+- **#979** — Generic timelocked admin action queue: `queue_admin_action`, `execute_admin_action`, `cancel_admin_action`, `list_queued_admin_actions`, `get_queued_admin_action`, plus shared timelock setters/getters. Covers fee changes, treasury updates, limits, and time window settings; execution is allowed only after the timelock and either admin may cancel.
+- **#968** — Multi-token course pricing: `set_course_token_price`, `enroll_with_token`, per-token price/earnings getters. Prices are validated against approved tokens, earnings are tracked per token, and refunds are paid in the enrollment payment token.
+- **#964** — Optional certificate `metadata_hash` and `metadata_uri` (256-byte limit) at issuance, `update_certificate_metadata` for issuers with event emission, and metadata exposure through `get_certificate_metadata` / `verify_certificate_with_metadata`.
+- **#965** — Permissionless paginated `emit_expiring_certificates(course_id, within_ledgers, offset, limit)` that emits `certificate_expiring` events for unrevoked, expiring certificates without changing state.
 
 ### Breaking change
 
